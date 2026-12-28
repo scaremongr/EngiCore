@@ -11,7 +11,7 @@
 namespace
 {
 
-enum class Kind { Number, Text, Bool, Phases, Breaker, Conductor, Curve, Groups, EnvelopeItems };
+enum class Kind { Number, Text, Bool, Phases, Breaker, Conductor, Curve, Groups, EnvelopeItems, Id, Items, Object, Raw };
 
 struct Alias
 {
@@ -26,6 +26,7 @@ struct Field
     Kind kind = Kind::Number;
     std::vector<Alias> aliases;
     double tolerance = 0.005; // relative difference allowed between two spellings of one quantity
+    std::vector<Field> items = {}; // fields of the objects of Items and Object
 };
 
 Field number(const char* name, const char* unit, std::vector<Alias> aliases = {}, double tolerance = 0.005)
@@ -36,6 +37,16 @@ Field number(const char* name, const char* unit, std::vector<Alias> aliases = {}
 Field other(const char* name, Kind kind)
 {
     return Field{QString::fromLatin1(name), QString(), kind, {}, 0.0};
+}
+
+Field text(const char* name, std::vector<Alias> aliases = {}, Kind kind = Kind::Text)
+{
+    return Field{QString::fromLatin1(name), QString(), kind, std::move(aliases), 0.0};
+}
+
+Field items(const char* name, std::vector<Field> fields, std::vector<Alias> aliases = {}, Kind kind = Kind::Items)
+{
+    return Field{QString::fromLatin1(name), QString(), kind, std::move(aliases), 0.0, std::move(fields)};
 }
 
 Alias alias(const char* name, const char* unit = "")
@@ -93,8 +104,124 @@ std::vector<Field> envelopeItemFields()
     };
 }
 
+std::vector<Field> nodalLoadFields()
+{
+    return {
+        number("fx_kn", "kN", {alias("Fx")}), number("fy_kn", "kN", {alias("Fy")}), number("fz_kn", "kN", {alias("Fz")}),
+        number("mx_knm", "kN*m", {alias("Mx")}), number("my_knm", "kN*m", {alias("My")}), number("mz_knm", "kN*m", {alias("Mz")})
+    };
+}
+
+std::vector<Field> memberLoadFields()
+{
+    return {
+        number("qx_kn_m", "kN/m"), number("qy_kn_m", "kN/m", {alias("q_kn_m")}), number("qz_kn_m", "kN/m"),
+        number("q1_y_kn_m", "kN/m", {alias("qy_start_kn_m"), alias("q1_kn_m")}), number("q2_y_kn_m", "kN/m", {alias("qy_end_kn_m"), alias("q2_kn_m")}),
+        number("delta_t_c", "K"), number("delta_t_grad_c", "K")
+    };
+}
+
+std::vector<Field> frameFields()
+{
+    const std::vector<Field> steel = {number("E_gpa", "GPa"), number("G_gpa", "GPa"), number("Ry_mpa", "MPa"), number("gamma_c", "1")};
+    std::vector<Field> node = {
+        text("id", {}, Kind::Id), number("x", "m", {alias("x_m"), alias("x_mm", "mm")}), number("y", "m", {alias("y_m"), alias("y_mm", "mm")}),
+        number("z", "m", {alias("z_m"), alias("z_mm", "mm")}), text("support"),
+        other("fix_ux", Kind::Bool), other("fix_uy", Kind::Bool), other("fix_uz", Kind::Bool),
+        other("fix_rx", Kind::Bool), other("fix_ry", Kind::Bool), other("fix_rz", Kind::Bool),
+        number("kx_kn_m", "kN/m"), number("ky_kn_m", "kN/m"), number("kz_kn_m", "kN/m"),
+        number("krx_knm_rad", "kN*m/rad"), number("kry_knm_rad", "kN*m/rad"), number("krz_knm_rad", "kN*m/rad")
+    };
+    append(node, nodalLoadFields());
+    std::vector<Field> member = {
+        text("id", {}, Kind::Id), text("start", {alias("node_i"), alias("from")}, Kind::Id), text("end", {alias("node_j"), alias("to")}, Kind::Id),
+        text("type"), text("profile", {alias("section")}), text("section_shape", {alias("shape")}),
+        number("diameter_mm", "mm", {alias("d_mm"), alias("D_outer_mm")}), number("inner_diameter_mm", "mm", {alias("d_inner_mm")}), number("wall_mm", "mm"),
+        number("width_mm", "mm", {alias("b_mm")}), number("height_mm", "mm", {alias("h_mm")}),
+        number("A_cm2", "cm2"), number("Iz_cm4", "cm4", {alias("I_cm4")}), number("Iy_cm4", "cm4"), number("J_cm4", "cm4"),
+        number("Wz_cm3", "cm3", {alias("W_cm3")}), number("Wy_cm3", "cm3"), number("alpha_per_c", "1/K"),
+        other("release_i", Kind::Bool), other("release_j", Kind::Bool)
+    };
+    append(member, steel);
+    append(member, memberLoadFields());
+    std::vector<Field> nodal = {text("node", {alias("node_id")}, Kind::Id)};
+    append(nodal, nodalLoadFields());
+    std::vector<Field> load = {
+        text("member", {alias("member_id")}, Kind::Id), text("type"), text("coord_system", {alias("axes")}), number("a_m", "m", {alias("x_m"), alias("a_mm", "mm")}),
+        number("px_kn", "kN"), number("py_kn", "kN", {alias("P_kn")}), number("pz_kn", "kN"),
+        number("mx_knm", "kN*m"), number("my_knm", "kN*m"), number("mz_knm", "kN*m")
+    };
+    append(load, memberLoadFields());
+    std::vector<Field> f = {
+        text("dimension"), items("nodes", node), items("members", member), items("nodal_loads", nodal), items("member_loads", load),
+        other("auto_select_section", Kind::Bool), text("catalog"), text("profile_family"), number("deflection_limit_ratio", "1")
+    };
+    append(f, steel);
+    return f;
+}
+
+std::vector<Field> toleranceFields()
+{
+    const std::vector<Field> link = {
+        text("id", {}, Kind::Id), number("nominal_mm", "mm", {alias("nominal")}), other("direction", Kind::Raw), number("k_dist", "1", {alias("k")}),
+        text("tolerance_class", {alias("iso_class")}), number("es_mm", "mm", {alias("upper_dev_mm"), alias("es_um", "um"), alias("upper_dev_um", "um")}),
+        number("ei_mm", "mm", {alias("lower_dev_mm"), alias("ei_um", "um"), alias("lower_dev_um", "um")}), number("tolerance_mm", "mm"), number("pm_mm", "mm")
+    };
+    return {
+        items("links", link), text("fit"), number("nominal_mm", "mm", {alias("D_mm")}), text("hole_class"), text("shaft_class"), text("mode"),
+        number("risk_pct", "%"), number("t_sigma", "1"), number("target_tolerance_mm", "mm", {alias("T_delta_mm")})
+    };
+}
+
+std::vector<Field> networkFields()
+{
+    const std::vector<Field> node = {
+        text("id", {}, Kind::Id), text("role"), number("demand_ls", "l/s", {alias("demand_m3h", "m3/h"), alias("demand_m3s", "m3/s")}),
+        number("elevation_m", "m", {alias("z_m")})
+    };
+    const std::vector<Field> branch = {
+        text("id", {}, Kind::Id), text("from", {}, Kind::Id), text("to", {}, Kind::Id), number("length_m", "m", {alias("L_m"), alias("length_mm", "mm")}),
+        text("shape"), number("DN_mm", "mm", {alias("DN")}), number("diameter_mm", "mm", {alias("inner_diameter_mm"), alias("D_mm")}),
+        number("width_mm", "mm", {alias("W_mm")}), number("height_mm", "mm", {alias("H_mm")}), number("roughness_mm", "mm"),
+        number("zeta_local", "1", {alias("zeta")}), number("equipment_dp_pa", "Pa")
+    };
+    return {
+        items("nodes", node), items("branches", branch, {alias("edges"), alias("pipes"), alias("ducts")}), text("medium"),
+        number("fluid_temp_c", "C", {alias("temp_c"), alias("air_temp_c")}), number("glycol_pct", "%"), other("auto_size", Kind::Bool),
+        number("max_velocity_ms", "m/s"), number("max_unit_loss_pa_m", "Pa/m", {alias("max_unit_head_loss_pa_m")}),
+        number("pump_efficiency", "1", {alias("fan_efficiency"), alias("eta")}), number("reserve_head_factor", "1")
+    };
+}
+
+std::vector<Field> distributionTreeFields()
+{
+    const std::vector<Field> feeder = {
+        number("length_m", "m", {alias("L_m"), alias("length_mm", "mm")}), other("material", Kind::Conductor), number("S_mm2", "mm2", {alias("section_mm2")}),
+        other("auto_size", Kind::Bool), other("mcb_curve", Kind::Curve), other("mcb_a", Kind::Breaker), number("X0_ohm_per_km", "Ohm/km")
+    };
+    std::vector<Field> node = {
+        text("id", {}, Kind::Id), text("parent", {}, Kind::Id), text("kind"), number("P_kw", "kW", {alias("power_kw")}), number("cos_phi", "1"),
+        number("kd", "1", {alias("demand_factor")}), number("ks", "1", {alias("simultaneity")}), other("phases", Kind::Phases), other("phase", Kind::Text),
+        items("feeder", feeder, {}, Kind::Object)
+    };
+    append(node, feeder);
+    const std::vector<Field> source = {
+        text("id", {}, Kind::Id), number("U_line_v", "V", {alias("U_v")}), number("U_phase_v", "V"), number("transformer_kva", "kVA"),
+        number("uk_pct", "%", {alias("transformer_uk_pct")}), text("transformer_connection", {alias("connection")}),
+        number("r_sys_mohm", "mOhm"), number("x_sys_mohm", "mOhm")
+    };
+    return {
+        items("source", source, {}, Kind::Object), items("nodes", node), number("max_voltage_drop_pct", "%"), number("temp_c", "C", {alias("conductor_temp_c")}),
+        text("standard_profile")
+    };
+}
+
 std::vector<Field> fieldsFor(const QString& proc, const QString& elementType)
 {
+    if (proc == QLatin1String("frame_beam_2d_3d_fea")) return frameFields();
+    if (proc == QLatin1String("mechanical_tolerance_chain")) return toleranceFields();
+    if (proc == QLatin1String("hydraulic_duct_network_solver")) return networkFields();
+    if (proc == QLatin1String("electrical_distribution_tree")) return distributionTreeFields();
     if (proc == QLatin1String("three_phase_current") || proc == QLatin1String("single_phase_current")) {
         return {
             number("P_kw", "kW", {alias("power_kw")}),
@@ -581,12 +708,51 @@ struct Reader
             *out = id;
             return true;
         }
+        case Kind::Id:
+            if (v.isDouble()) {
+                *out = QString::number(v.toDouble(), 'g', 15);
+                return true;
+            }
+            if (!v.isString()) {
+                return unreadable(QStringLiteral("text"));
+            }
+            *out = v.toString().trimmed();
+            return true;
+        case Kind::Raw:
+            *out = v;
+            return true;
+        case Kind::Items:
+            return readArray(f.items, label, v, out);
+        case Kind::Object: {
+            if (!v.isObject()) {
+                return fail(AiCalcStatus::OutOfDomain, QStringLiteral("%1 must be a JSON object.").arg(label));
+            }
+            QJsonObject item;
+            if (!readObject(v.toObject(), f.items, label + QLatin1Char('.'), {}, &item)) {
+                return false;
+            }
+            keepName(v.toObject(), &item);
+            *out = item;
+            return true;
+        }
         case Kind::Groups:
             return readArray(groupFields(), label, v, out);
         case Kind::EnvelopeItems:
             return readArray(envelopeItemFields(), label, v, out);
         }
         return false;
+    }
+
+    static void keepName(const QJsonObject& raw, QJsonObject* item)
+    {
+        for (const QString& key : {QStringLiteral("name"), QStringLiteral("id")}) {
+            const QJsonValue text = raw.value(key);
+            if (text.isString() && !text.toString().trimmed().isEmpty()) {
+                item->insert(key, text.toString().trimmed());
+            } else if (text.isDouble()) {
+                item->insert(key, QString::number(text.toDouble()));
+            }
+        }
     }
 
     bool readArray(const std::vector<Field>& itemFields, const QString& label, const QJsonValue& v, QJsonValue* out)
@@ -605,14 +771,7 @@ struct Reader
             if (!readObject(raw, itemFields, QStringLiteral("%1[%2].").arg(label).arg(i), {}, &item)) {
                 return false;
             }
-            for (const QString& key : {QStringLiteral("name"), QStringLiteral("id")}) {
-                const QJsonValue text = raw.value(key);
-                if (text.isString() && !text.toString().trimmed().isEmpty()) {
-                    item.insert(key, text.toString().trimmed());
-                } else if (text.isDouble()) {
-                    item.insert(key, QString::number(text.toDouble()));
-                }
-            }
+            keepName(raw, &item);
             items.append(item);
         }
         *out = items;
@@ -690,6 +849,12 @@ const UnitSpelling kUnitSpellings[] = {
     {"Pa/m", u"pa/m", 1.0}, {"Pa/m", u"па/м", 1.0}, {"Pa/m", u"kpa/m", 1e3}, {"Pa/m", u"кпа/м", 1e3},
     {"kN", u"kn", 1.0}, {"kN", u"кн", 1.0}, {"kN", u"n", 1e-3}, {"kN", u"н", 1e-3},
     {"kN/m", u"kn/m", 1.0}, {"kN/m", u"кн/м", 1.0}, {"kN/m", u"n/m", 1e-3}, {"kN/m", u"н/м", 1e-3},
+    {"kN*m", u"knm", 1.0}, {"kN*m", u"кнм", 1.0}, {"kN*m", u"nm", 1e-3}, {"kN*m", u"нм", 1e-3},
+    {"kN*m/rad", u"knm/rad", 1.0}, {"kN*m/rad", u"кнм/рад", 1.0}, {"kN/m", u"n/mm", 1.0}, {"kN/m", u"н/мм", 1.0}, {"kN/m", u"kn/mm", 1e3}, {"kN/m", u"кн/мм", 1e3},
+    {"GPa", u"gpa", 1.0}, {"GPa", u"гпа", 1.0}, {"GPa", u"mpa", 1e-3}, {"GPa", u"мпа", 1e-3}, {"Pa", u"pa", 1.0}, {"Pa", u"па", 1.0}, {"Pa", u"kpa", 1e3}, {"Pa", u"кпа", 1e3},
+    {"cm2", u"cm2", 1.0}, {"cm2", u"см2", 1.0}, {"cm2", u"mm2", 1e-2}, {"cm2", u"мм2", 1e-2}, {"cm3", u"cm3", 1.0}, {"cm3", u"см3", 1.0}, {"cm3", u"mm3", 1e-3}, {"cm3", u"мм3", 1e-3},
+    {"cm4", u"cm4", 1.0}, {"cm4", u"см4", 1.0}, {"cm4", u"mm4", 1e-4}, {"cm4", u"мм4", 1e-4},
+    {"mm", u"um", 1e-3}, {"mm", u"\u00B5m", 1e-3}, {"mm", u"\u03BCm", 1e-3}, {"mm", u"мкм", 1e-3}, {"um", u"um", 1.0}, {"um", u"\u00B5m", 1.0}, {"um", u"\u03BCm", 1.0}, {"um", u"мкм", 1.0}, {"um", u"mm", 1e3}, {"um", u"мм", 1e3},
     {"m/s", u"m/s", 1.0}, {"m/s", u"м/с", 1.0},
     {"l/s", u"l/s", 1.0}, {"l/s", u"л/с", 1.0}, {"l/s", u"m3/h", 1.0 / 3.6}, {"l/s", u"м3/ч", 1.0 / 3.6}, {"l/s", u"m3/s", 1e3}, {"l/s", u"м3/с", 1e3},
     {"m3/h", u"m3/h", 1.0}, {"m3/h", u"м3/ч", 1.0}, {"m3/h", u"l/s", 3.6}, {"m3/h", u"л/с", 3.6}, {"m3/h", u"m3/s", 3600.0}, {"m3/h", u"м3/с", 3600.0},

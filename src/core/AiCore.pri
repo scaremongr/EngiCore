@@ -69,6 +69,8 @@ HEADERS += \
     $$PWD/engineering/AiBcfIssueExporter.h \
     $$PWD/engineering/AiCalcInputReader.h \
     $$PWD/engineering/AiCalcRegistry.h \
+    $$PWD/engineering/AiEngineeringTables.h \
+    $$PWD/engineering/AiIso286.h \
     $$PWD/engineering/AiEngineeringSolver.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
     $$PWD/engineering/AiIfc2dSlicer.h \
@@ -205,6 +207,7 @@ SOURCES += \
     $$PWD/engineering/AiBcfIssueExporter.cpp \
     $$PWD/engineering/AiCalcInputReader.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
+    $$PWD/engineering/AiIso286.cpp \
     $$PWD/engineering/AiEngineeringSolver.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \
     $$PWD/engineering/AiIfc2dSlicer.cpp \

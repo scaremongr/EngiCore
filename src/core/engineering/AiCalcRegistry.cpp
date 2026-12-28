@@ -1,6 +1,7 @@
 #include "engineering/AiCalcRegistry.h"
 
 #include "engineering/AiCalcInputReader.h"
+#include "engineering/AiEngineeringTables.h"
 #include "engineering/AiSystemSolvers.h"
 
 #include <QJsonArray>
@@ -13,6 +14,8 @@
 #include <numeric>
 #include <tuple>
 #include <vector>
+
+using namespace AiTables;
 
 namespace
 {
@@ -94,97 +97,6 @@ void addLimitViolation(AiCalcResult& r, const QString& text)
 {
     r.warnings.append(text);
     r.limitViolations.append(text);
-}
-
-// Nominal phase voltage of a star network (IEC 60038, GOST 29322-2014, ANSI C84.1).
-double phaseVoltageFor(double lineV)
-{
-    static constexpr std::array<std::array<double, 2>, 7> kNominal = {{
-        {{208.0, 120.0}}, {{380.0, 220.0}}, {{400.0, 230.0}}, {{415.0, 240.0}}, {{480.0, 277.0}}, {{660.0, 380.0}}, {{690.0, 400.0}}
-    }};
-    for (const std::array<double, 2>& pair : kNominal) {
-        if (std::fabs(lineV - pair[0]) < 0.5) {
-            return pair[1];
-        }
-    }
-    return lineV / std::sqrt(3.0);
-}
-
-// Insulation temperature limit of PVC cables: the resistance a loaded or short-circuited line really has.
-constexpr double kHotConductorC = 70.0;
-constexpr double kAlphaCu = 0.00393;
-constexpr double kAlphaAl = 0.00403;
-
-double conductorRho(const AiCalcProfile& profile, bool isCu)
-{
-    return isCu ? profile.rhoCuOhmMm2PerM : profile.rhoAlOhmMm2PerM;
-}
-
-double rhoAt(double rho20, double alphaPerK, double tempC)
-{
-    return rho20 * (1.0 + alphaPerK * (tempC - 20.0));
-}
-
-// Rated currents: IEC 60898-1 up to 125 A, IEC 60947-2 preferred ratings above.
-// The design current gets a 10 % margin. Returns 0 when no rating is large enough.
-int pickBreakerRating(double designA)
-{
-    static constexpr std::array<int, 30> kRatings = {
-        6, 10, 13, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400,
-        500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6300
-    };
-    for (int rating : kRatings) {
-        if (rating >= designA * 1.1) {
-            return rating;
-        }
-    }
-    return 0;
-}
-
-// PUE, continuous current of one three-core wire or cable, conductor 65 C, air 25 C, no correction factors:
-// 1.5..120 mm2 in a conduit (tables 1.3.4 copper, 1.3.5 aluminium), 150..185 mm2 in air (tables 1.3.6, 1.3.7).
-struct AmpacityRow { double sMm2; double cuA; double alA; };
-constexpr std::array<AmpacityRow, 14> kAmpacity = {{
-    {1.5, 15.0, 0.0}, {2.5, 21.0, 16.0}, {4.0, 27.0, 21.0}, {6.0, 34.0, 26.0}, {10.0, 50.0, 38.0},
-    {16.0, 70.0, 55.0}, {25.0, 85.0, 65.0}, {35.0, 100.0, 75.0}, {50.0, 135.0, 105.0}, {70.0, 175.0, 135.0},
-    {95.0, 215.0, 165.0}, {120.0, 250.0, 190.0}, {150.0, 305.0, 235.0}, {185.0, 350.0, 270.0}
-}};
-
-QString ampacitySource()
-{
-    return QStringLiteral("ПУЭ, один трёхжильный кабель: 1,5–120 мм² в трубе (табл. 1.3.4 Cu, 1.3.5 Al), 150–185 мм² в воздухе (табл. 1.3.6, 1.3.7); жила 65 °C, воздух 25 °C, без поправочных коэффициентов");
-}
-
-// Current of the largest tabulated section that does not exceed sMm2; 0 when the table has no such section.
-double ampacityOf(double sMm2, bool isCu)
-{
-    double limit = 0.0;
-    for (const AmpacityRow& row : kAmpacity) {
-        if (sMm2 >= row.sMm2 - 1e-6) {
-            limit = isCu ? row.cuA : row.alA;
-        }
-    }
-    return limit;
-}
-
-// Smallest tabulated section for the current; 0 when a single cable of the table is not enough.
-double sectionForAmpacity(double minA, bool isCu)
-{
-    for (const AmpacityRow& row : kAmpacity) {
-        if ((isCu ? row.cuA : row.alA) >= minA - 1e-9) {
-            return row.sMm2;
-        }
-    }
-    return 0.0;
-}
-
-int phaseIndex(const QString& text)
-{
-    const QString t = text.trimmed().toUpper();
-    if (t == QLatin1String("A") || t == QStringLiteral("А") || t == QLatin1String("L1") || t == QLatin1String("1")) return 0;
-    if (t == QLatin1String("B") || t == QStringLiteral("В") || t == QLatin1String("L2") || t == QLatin1String("2")) return 1;
-    if (t == QLatin1String("C") || t == QStringLiteral("С") || t == QLatin1String("L3") || t == QLatin1String("3")) return 2;
-    return -1;
 }
 
 AiCalcResult failResult(AiCalcStatus status,
@@ -1342,46 +1254,6 @@ AiCalcResult shortCircuit(const Call& c)
     return r;
 }
 
-struct WaterPoint { double tempC; double rho; double nu; };
-
-// Saturated water, IAPWS-95 density and IAPWS 2008 viscosity.
-constexpr std::array<WaterPoint, 18> kWater = {{
-    {0.0, 999.8, 1.792e-6}, {5.0, 1000.0, 1.518e-6}, {10.0, 999.7, 1.306e-6}, {15.0, 999.1, 1.139e-6}, {20.0, 998.2, 1.003e-6},
-    {30.0, 995.6, 0.801e-6}, {40.0, 992.2, 0.658e-6}, {50.0, 988.0, 0.553e-6}, {60.0, 983.2, 0.474e-6}, {70.0, 977.8, 0.413e-6},
-    {80.0, 971.8, 0.364e-6}, {90.0, 965.3, 0.325e-6}, {100.0, 958.4, 0.294e-6}, {110.0, 951.0, 0.268e-6}, {120.0, 943.1, 0.246e-6},
-    {130.0, 934.8, 0.228e-6}, {140.0, 926.1, 0.212e-6}, {150.0, 917.0, 0.199e-6}
-}};
-
-WaterPoint waterAt(double tempC)
-{
-    size_t i = 0;
-    while (i + 2 < kWater.size() && tempC > kWater[i + 1].tempC) {
-        ++i;
-    }
-    const WaterPoint& a = kWater[i];
-    const WaterPoint& b = kWater[i + 1];
-    const double f = (tempC - a.tempC) / (b.tempC - a.tempC);
-    return WaterPoint{tempC, a.rho + f * (b.rho - a.rho), a.nu + f * (b.nu - a.nu)};
-}
-
-// Outer diameter and wall; the bore follows from them.
-struct PipeSize { int dn; double outerMm; double wallMm; };
-
-// GOST 3262-75, ordinary series, up to DN150; GOST 10704-91 with the walls usual for heating networks above.
-const std::vector<PipeSize> kSteelPipes = {
-    {15, 21.3, 2.8}, {20, 26.8, 2.8}, {25, 33.5, 3.2}, {32, 42.3, 3.2}, {40, 48.0, 3.5}, {50, 60.0, 3.5}, {65, 75.5, 4.0}, {80, 88.5, 4.0},
-    {100, 114.0, 4.5}, {125, 140.0, 4.5}, {150, 165.0, 4.5}, {200, 219.0, 6.0}, {250, 273.0, 7.0}, {300, 325.0, 8.0}, {400, 426.0, 9.0}, {500, 530.0, 9.0}
-};
-// ISO 4065, SDR 7.4 (PN 20); dn is the outer diameter.
-const std::vector<PipeSize> kPolymerPipes = {
-    {16, 16.0, 2.2}, {20, 20.0, 2.8}, {25, 25.0, 3.5}, {32, 32.0, 4.4}, {40, 40.0, 5.5}, {50, 50.0, 6.9}, {63, 63.0, 8.6}, {75, 75.0, 10.3},
-    {90, 90.0, 12.3}, {110, 110.0, 15.1}, {125, 125.0, 17.1}, {160, 160.0, 21.9}, {200, 200.0, 27.4}, {250, 250.0, 34.2}, {315, 315.0, 43.1}, {400, 400.0, 54.7}
-};
-// EN 1057.
-const std::vector<PipeSize> kCopperPipes = {
-    {12, 15.0, 1.0}, {15, 18.0, 1.0}, {20, 22.0, 1.0}, {25, 28.0, 1.5}, {32, 35.0, 1.5}, {40, 42.0, 1.5}, {50, 54.0, 2.0}, {65, 76.1, 2.0}, {80, 88.9, 2.0}, {100, 108.0, 2.5}
-};
-
 AiCalcResult hydraulicSizing(const Call& c)
 {
     if (!c.has("L_m")) {
@@ -1536,17 +1408,6 @@ AiCalcResult hydraulicSizing(const Call& c)
     return r;
 }
 
-// VSN 353-86: unified outer sizes of round and rectangular ducts.
-constexpr std::array<int, 22> kRoundDucts = {
-    100, 125, 160, 200, 250, 315, 355, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1120, 1250, 1400, 1600, 1800, 2000
-};
-struct RectDuct { int h; int w; };
-constexpr std::array<RectDuct, 33> kRectDucts = {{
-    {100, 150}, {150, 150}, {150, 250}, {150, 300}, {250, 250}, {250, 300}, {250, 400}, {250, 500}, {400, 400}, {400, 500}, {400, 600}, {400, 800},
-    {500, 500}, {500, 600}, {500, 800}, {500, 1000}, {600, 600}, {600, 800}, {600, 1000}, {600, 1250}, {800, 800}, {800, 1000}, {800, 1250}, {800, 1600},
-    {1000, 1000}, {1000, 1250}, {1000, 1600}, {1000, 2000}, {1250, 1250}, {1250, 1600}, {1250, 2000}, {1600, 1600}, {1600, 2000}
-}};
-
 AiCalcResult ductSizing(const Call& c)
 {
     QStringList missing;
@@ -1588,10 +1449,8 @@ AiCalcResult ductSizing(const Call& c)
         return c.outOfDomain(QStringLiteral("Require max_velocity_ms in (0,30], max_unit_loss_pa_m > 0, roughness_mm in [0,10], air_temp_c in [-40,200], local_loss_factor in [1,10] (a multiplier), zeta_local >= 0, aspect_ratio in [1,6]."));
     }
 
-    // Dry air: ideal gas density, Sutherland viscosity.
-    const double tempK = 273.15 + airTempC;
-    const double rhoAir = 353.0 / tempK;
-    const double nuAir = 1.716e-5 * std::pow(tempK / 273.15, 1.5) * (273.15 + 110.4) / (tempK + 110.4) / rhoAir;
+    const double rhoAir = airAt(airTempC).rho;
+    const double nuAir = airAt(airTempC).nu;
 
     struct DuctState { double widthMm; double heightMm; double areaM2; double dhM; double v; double re; double lambda; double unitLoss; double pd; };
     const auto evaluate = [&](double widthMm, double heightMm) { // heightMm = 0: a round duct of diameter widthMm
@@ -2150,10 +2009,6 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                           QStringLiteral("Unknown calculation profile '%1'.").arg(profileId));
     }
 
-    if (AiSystemSolvers::handlesProcedure(canonicalProc)) {
-        return AiSystemSolvers::execute(canonicalProc, inputs, profile, inputSources);
-    }
-
     QString elementType = inputs.value(QStringLiteral("element_type")).toString().trimmed().toLower();
     if (elementType.isEmpty() && rawProc.endsWith(QStringLiteral("_sizing"))) {
         elementType = rawProc.left(rawProc.size() - 7); // beam_sizing, rafter_sizing, foundation_sizing
@@ -2161,6 +2016,8 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
     const AiCalcInput::NormalizedInputs normalized = AiCalcInput::normalizeProcedureInputs(canonicalProc, elementType, inputs, inputSources);
     AiCalcResult result = normalized.status != AiCalcStatus::Ok
         ? failResult(normalized.status, meta, profile.id, normalized.error)
+        : AiSystemSolvers::handlesProcedure(canonicalProc)
+        ? AiSystemSolvers::execute(canonicalProc, normalized.inputs, profile, normalized.sources)
         : runProcedure(Call{meta, profile, normalized.inputs, normalized.sources, rawProc});
     result.warnings += normalized.warnings;
     if (result.ok) {

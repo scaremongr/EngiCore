@@ -1,5 +1,8 @@
 #include "engineering/AiSystemSolvers.h"
 
+#include "engineering/AiEngineeringTables.h"
+#include "engineering/AiIso286.h"
+
 #include "AiToolCancellation.h"
 
 #include <QJsonArray>
@@ -10,8 +13,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <limits>
+#include <utility>
+#include <string_view>
 #include <vector>
+
+using namespace AiTables;
 
 namespace
 {
@@ -71,6 +79,33 @@ AiCalcResult makeFail(AiCalcStatus status,
         r.details.insert(QStringLiteral("cancelled"), true);
     }
     return r;
+}
+
+AiCalcResult makeOk(const AiCalcProcedureMeta& meta, const AiCalcProfile& profile)
+{
+    AiCalcResult r;
+    r.ok = true;
+    r.status = AiCalcStatus::Ok;
+    r.procedureId = meta.id;
+    r.procedureVersion = meta.version;
+    r.calcProfileId = profile.id;
+    r.methodologySource = meta.methodologySource;
+    r.roundingRule = meta.roundingRule;
+    return r;
+}
+
+// A result that is not finite stays so: the registry refuses it.
+void setOut(AiCalcResult& r, const char* name, double value, int decimals, const char* unit)
+{
+    r.outputs.insert(QLatin1String(name), std::isfinite(value) ? roundDec(value, decimals) : value);
+    r.outputUnits.insert(QLatin1String(name), QLatin1String(unit));
+}
+
+// A breached limit is a warning for the reader and a failed check for automatic verification.
+void breach(AiCalcResult& r, const QString& text)
+{
+    r.warnings.append(text);
+    r.limitViolations.append(text);
 }
 
 AiCalcProcedureMeta metaFrameBeamFea()
@@ -136,135 +171,6 @@ AiCalcProcedureMeta metaElectricalDistributionTree()
 // ============================================================================
 // PART 1: 2D/3D DIRECT STIFFNESS FEA SOLVER (frame_beam_2d_3d_fea)
 // ============================================================================
-
-struct SteelSection
-{
-    QString designation;
-    QString catalog; // gost | en | aisc
-    QString family;  // i_beam | channel | tube | ipe | hea | heb | w
-    double hMm = 0.0;
-    double bMm = 0.0;
-    double twMm = 0.0;
-    double tfMm = 0.0;
-    double areaCm2 = 0.0;
-    double izCm4 = 0.0;
-    double wzCm3 = 0.0;
-    double iyCm4 = 0.0;
-    double wyCm3 = 0.0;
-    double jCm4 = 0.0;
-    double awCm2 = 0.0;
-    double massKgM = 0.0;
-};
-
-const std::vector<SteelSection>& steelCatalog()
-{
-    static const std::vector<SteelSection> cat = {
-        // GOST I-beams (СТО АСЧМ 20-93 / ГОСТ Р 57837)
-        {QStringLiteral("10Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 100, 55, 4.1, 5.7, 10.3, 171, 34.2, 15.9, 5.8, 1.0, 4.1, 8.1},
-        {QStringLiteral("12Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 117.6, 64, 3.8, 5.1, 11.0, 257, 43.8, 22.4, 7.0, 0.9, 4.5, 8.7},
-        {QStringLiteral("14Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 137.4, 73, 3.8, 5.6, 13.4, 435, 63.3, 36.4, 10.0, 1.3, 5.2, 10.5},
-        {QStringLiteral("16Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 157, 82, 4.0, 5.9, 16.2, 689, 87.8, 54.4, 13.3, 1.8, 6.3, 12.7},
-        {QStringLiteral("18Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 177, 91, 4.3, 6.5, 19.6, 1063, 120.1, 81.9, 18.0, 2.7, 7.6, 15.4},
-        {QStringLiteral("20Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 200, 100, 5.6, 8.0, 27.2, 1844, 184.4, 134, 26.8, 5.6, 11.2, 21.3},
-        {QStringLiteral("23Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 230, 110, 5.6, 9.0, 32.9, 2970, 258, 200, 36.4, 8.3, 12.9, 25.8},
-        {QStringLiteral("25Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 248, 124, 5.0, 8.0, 32.7, 3453, 278.5, 255, 41.1, 6.9, 12.4, 25.7},
-        {QStringLiteral("25Б2"), QStringLiteral("gost"), QStringLiteral("i_beam"), 250, 125, 6.0, 9.0, 37.7, 3980, 318.4, 293, 46.9, 10.1, 15.0, 29.6},
-        {QStringLiteral("30Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 296, 149, 5.5, 8.0, 41.9, 6320, 427, 442, 59.3, 9.5, 16.3, 32.9},
-        {QStringLiteral("30Б2"), QStringLiteral("gost"), QStringLiteral("i_beam"), 299, 149, 6.0, 9.5, 46.8, 7200, 481.6, 524, 70.3, 13.7, 17.9, 36.7},
-        {QStringLiteral("35Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 346, 174, 6.0, 9.0, 52.7, 11120, 642.8, 792, 91.0, 14.3, 20.8, 41.4},
-        {QStringLiteral("35Б2"), QStringLiteral("gost"), QStringLiteral("i_beam"), 350, 175, 7.0, 11.0, 63.1, 13560, 774.9, 984, 112.5, 24.5, 24.5, 49.6},
-        {QStringLiteral("40Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 396, 199, 7.0, 11.0, 72.2, 20020, 1011, 1447, 145.4, 29.0, 27.7, 56.6},
-        {QStringLiteral("40Б2"), QStringLiteral("gost"), QStringLiteral("i_beam"), 400, 200, 8.0, 13.0, 84.1, 23720, 1186, 1736, 173.6, 46.2, 32.0, 66.0},
-        {QStringLiteral("45Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 446, 199, 8.0, 12.0, 84.3, 28700, 1287, 1580, 158.8, 39.5, 35.7, 66.2},
-        {QStringLiteral("50Б1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 496, 199, 9.0, 14.0, 93.0, 39727, 1602, 1844, 185.3, 58.0, 44.6, 73.0},
-        {QStringLiteral("50Б2"), QStringLiteral("gost"), QStringLiteral("i_beam"), 500, 200, 10.0, 16.0, 103.4, 44780, 1791, 2140, 214.0, 82.0, 50.0, 81.2},
-        // GOST Wide-flange (Ш)
-        {QStringLiteral("20Ш1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 193, 150, 6.0, 9.0, 39.0, 2652, 274.8, 507, 67.6, 11.2, 11.6, 30.6},
-        {QStringLiteral("25Ш1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 244, 175, 7.0, 11.0, 56.2, 6040, 495.1, 984, 112.5, 23.0, 17.1, 44.1},
-        {QStringLiteral("30Ш1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 294, 200, 8.0, 12.0, 72.3, 11300, 768.7, 1600, 160.0, 35.0, 23.5, 56.8},
-        {QStringLiteral("35Ш1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 338, 250, 9.0, 13.0, 95.7, 19660, 1163, 3387, 271.0, 55.0, 30.4, 75.1},
-        {QStringLiteral("40Ш1"), QStringLiteral("gost"), QStringLiteral("i_beam"), 388, 300, 9.5, 14.0, 122.4, 33700, 1737, 6300, 420.0, 82.0, 36.9, 96.1},
-        // GOST Channels (ГОСТ 8240)
-        {QStringLiteral("10П"), QStringLiteral("gost"), QStringLiteral("channel"), 100, 46, 4.5, 7.6, 10.9, 174, 34.8, 20.4, 6.5, 1.9, 4.5, 8.59},
-        {QStringLiteral("12П"), QStringLiteral("gost"), QStringLiteral("channel"), 120, 52, 4.8, 7.8, 13.3, 304, 50.6, 31.2, 8.5, 2.4, 5.8, 10.4},
-        {QStringLiteral("14П"), QStringLiteral("gost"), QStringLiteral("channel"), 140, 58, 4.9, 8.1, 15.6, 491, 70.2, 45.4, 11.0, 3.0, 6.9, 12.3},
-        {QStringLiteral("16П"), QStringLiteral("gost"), QStringLiteral("channel"), 160, 64, 5.0, 8.4, 18.1, 747, 93.4, 63.3, 13.8, 3.8, 8.0, 14.2},
-        {QStringLiteral("18П"), QStringLiteral("gost"), QStringLiteral("channel"), 180, 70, 5.1, 8.7, 20.7, 1090, 121, 86.0, 17.0, 4.6, 9.2, 16.3},
-        {QStringLiteral("20П"), QStringLiteral("gost"), QStringLiteral("channel"), 200, 76, 5.2, 9.0, 23.4, 1520, 152, 113, 20.5, 5.7, 10.4, 18.4},
-        {QStringLiteral("24П"), QStringLiteral("gost"), QStringLiteral("channel"), 240, 90, 5.6, 10.0, 30.6, 2900, 242, 208, 31.6, 9.0, 13.4, 24.0},
-        {QStringLiteral("30П"), QStringLiteral("gost"), QStringLiteral("channel"), 300, 100, 6.5, 11.0, 40.5, 5810, 387, 327, 43.6, 14.5, 19.5, 31.8},
-        // GOST Square Tubes (ГОСТ 30245)
-        {QStringLiteral("60x4"), QStringLiteral("gost"), QStringLiteral("tube"), 60, 60, 4.0, 4.0, 8.96, 47.4, 15.8, 47.4, 15.8, 72.0, 4.8, 7.03},
-        {QStringLiteral("80x4"), QStringLiteral("gost"), QStringLiteral("tube"), 80, 80, 4.0, 4.0, 12.16, 117.0, 29.2, 117.0, 29.2, 176.0, 6.4, 9.55},
-        {QStringLiteral("100x5"), QStringLiteral("gost"), QStringLiteral("tube"), 100, 100, 5.0, 5.0, 18.9, 286.0, 57.2, 286.0, 57.2, 430.0, 10.0, 14.8},
-        {QStringLiteral("120x5"), QStringLiteral("gost"), QStringLiteral("tube"), 120, 120, 5.0, 5.0, 22.9, 506.0, 84.3, 506.0, 84.3, 760.0, 12.0, 18.0},
-        {QStringLiteral("140x6"), QStringLiteral("gost"), QStringLiteral("tube"), 140, 140, 6.0, 6.0, 32.1, 962.0, 137.4, 962.0, 137.4, 1445.0, 16.8, 25.2},
-        {QStringLiteral("160x6"), QStringLiteral("gost"), QStringLiteral("tube"), 160, 160, 6.0, 6.0, 36.9, 1456.0, 182.0, 1456.0, 182.0, 2180.0, 19.2, 29.0},
-        {QStringLiteral("200x8"), QStringLiteral("gost"), QStringLiteral("tube"), 200, 200, 8.0, 8.0, 61.3, 3770.0, 377.0, 3770.0, 377.0, 5650.0, 32.0, 48.1},
-        // EN IPE (EN 10365)
-        {QStringLiteral("IPE 100"), QStringLiteral("en"), QStringLiteral("ipe"), 100, 55, 4.1, 5.7, 10.3, 171, 34.2, 15.9, 5.79, 1.2, 5.08, 8.1},
-        {QStringLiteral("IPE 120"), QStringLiteral("en"), QStringLiteral("ipe"), 120, 64, 4.4, 6.3, 13.2, 318, 53.0, 27.7, 8.65, 1.74, 6.31, 10.4},
-        {QStringLiteral("IPE 140"), QStringLiteral("en"), QStringLiteral("ipe"), 140, 73, 4.7, 6.9, 16.4, 541, 77.3, 44.9, 12.3, 2.45, 7.64, 12.9},
-        {QStringLiteral("IPE 160"), QStringLiteral("en"), QStringLiteral("ipe"), 160, 82, 5.0, 7.4, 20.1, 869, 109, 68.3, 16.7, 3.60, 9.66, 15.8},
-        {QStringLiteral("IPE 180"), QStringLiteral("en"), QStringLiteral("ipe"), 180, 91, 5.3, 8.0, 23.9, 1317, 146, 101, 22.2, 4.79, 11.3, 18.8},
-        {QStringLiteral("IPE 200"), QStringLiteral("en"), QStringLiteral("ipe"), 200, 100, 5.6, 8.5, 28.5, 1943, 194, 142, 28.5, 6.98, 14.0, 22.4},
-        {QStringLiteral("IPE 220"), QStringLiteral("en"), QStringLiteral("ipe"), 220, 110, 5.9, 9.2, 33.4, 2772, 252, 205, 37.3, 9.07, 15.9, 26.2},
-        {QStringLiteral("IPE 240"), QStringLiteral("en"), QStringLiteral("ipe"), 240, 120, 6.2, 9.8, 39.1, 3892, 324, 284, 47.3, 12.9, 19.1, 30.7},
-        {QStringLiteral("IPE 270"), QStringLiteral("en"), QStringLiteral("ipe"), 270, 135, 6.6, 10.2, 45.9, 5790, 429, 420, 62.2, 15.9, 22.1, 36.1},
-        {QStringLiteral("IPE 300"), QStringLiteral("en"), QStringLiteral("ipe"), 300, 150, 7.1, 10.7, 53.8, 8356, 557, 604, 80.5, 20.1, 25.7, 42.2},
-        {QStringLiteral("IPE 330"), QStringLiteral("en"), QStringLiteral("ipe"), 330, 160, 7.5, 11.5, 62.6, 11770, 713, 788, 98.5, 28.2, 30.8, 49.1},
-        {QStringLiteral("IPE 360"), QStringLiteral("en"), QStringLiteral("ipe"), 360, 170, 8.0, 12.7, 72.7, 16270, 904, 1043, 123, 37.3, 35.1, 57.1},
-        {QStringLiteral("IPE 400"), QStringLiteral("en"), QStringLiteral("ipe"), 400, 180, 8.6, 13.5, 84.5, 23130, 1156, 1318, 146, 51.1, 42.7, 66.3},
-        {QStringLiteral("IPE 450"), QStringLiteral("en"), QStringLiteral("ipe"), 450, 190, 9.4, 14.6, 98.8, 33740, 1500, 1676, 176, 66.9, 50.9, 77.6},
-        {QStringLiteral("IPE 500"), QStringLiteral("en"), QStringLiteral("ipe"), 500, 200, 10.2, 16.0, 116, 48200, 1928, 2142, 214, 89.3, 59.9, 90.7},
-        {QStringLiteral("IPE 550"), QStringLiteral("en"), QStringLiteral("ipe"), 550, 210, 11.1, 17.2, 134, 67120, 2441, 2668, 254, 123.0, 72.3, 106},
-        {QStringLiteral("IPE 600"), QStringLiteral("en"), QStringLiteral("ipe"), 600, 220, 12.0, 19.0, 156, 92080, 3069, 3387, 308, 165.0, 83.8, 122},
-        // EN HEA / HEB
-        {QStringLiteral("HEA 140"), QStringLiteral("en"), QStringLiteral("hea"), 133, 140, 5.5, 8.5, 31.4, 1033, 155, 389, 55.6, 8.1, 10.1, 24.7},
-        {QStringLiteral("HEA 200"), QStringLiteral("en"), QStringLiteral("hea"), 190, 200, 6.5, 10.0, 53.8, 3692, 389, 1336, 134, 21.0, 18.1, 42.3},
-        {QStringLiteral("HEA 240"), QStringLiteral("en"), QStringLiteral("hea"), 230, 240, 7.5, 12.0, 76.8, 7763, 675, 2769, 231, 41.6, 25.2, 60.3},
-        {QStringLiteral("HEA 300"), QStringLiteral("en"), QStringLiteral("hea"), 290, 300, 8.5, 14.0, 112.5, 18260, 1260, 6310, 421, 85.2, 37.3, 88.3},
-        {QStringLiteral("HEB 160"), QStringLiteral("en"), QStringLiteral("heb"), 160, 160, 8.0, 13.0, 54.3, 2492, 311, 889, 111, 31.2, 17.6, 42.6},
-        {QStringLiteral("HEB 200"), QStringLiteral("en"), QStringLiteral("heb"), 200, 200, 9.0, 15.0, 78.1, 5696, 570, 2003, 200, 59.3, 24.8, 61.3},
-        {QStringLiteral("HEB 240"), QStringLiteral("en"), QStringLiteral("heb"), 240, 240, 10.0, 17.0, 106, 11260, 938, 3923, 327, 102.7, 33.2, 83.2},
-        {QStringLiteral("HEB 300"), QStringLiteral("en"), QStringLiteral("heb"), 300, 300, 11.0, 19.0, 149, 25170, 1678, 8563, 571, 185.0, 47.4, 117},
-        // AISC W-shapes (metric equivalents)
-        {QStringLiteral("W8x18"), QStringLiteral("aisc"), QStringLiteral("w"), 207, 133, 5.8, 8.4, 33.9, 2580, 249, 332, 49.8, 7.2, 12.0, 26.8},
-        {QStringLiteral("W10x22"), QStringLiteral("aisc"), QStringLiteral("w"), 259, 146, 6.1, 9.1, 41.9, 4910, 379, 474, 65.0, 9.9, 15.8, 32.7},
-        {QStringLiteral("W12x26"), QStringLiteral("aisc"), QStringLiteral("w"), 310, 165, 5.8, 9.7, 49.4, 8490, 548, 720, 87.3, 12.5, 18.0, 38.7},
-        {QStringLiteral("W12x40"), QStringLiteral("aisc"), QStringLiteral("w"), 302, 203, 7.5, 13.1, 75.5, 12900, 854, 1835, 181, 39.5, 22.7, 59.5},
-        {QStringLiteral("W14x30"), QStringLiteral("aisc"), QStringLiteral("w"), 351, 171, 6.9, 9.8, 57.1, 12100, 689, 816, 95.4, 15.8, 24.2, 44.6},
-        {QStringLiteral("W16x36"), QStringLiteral("aisc"), QStringLiteral("w"), 404, 178, 7.5, 10.9, 68.4, 18650, 924, 1020, 115, 22.7, 30.3, 53.6},
-        {QStringLiteral("W16x57"), QStringLiteral("aisc"), QStringLiteral("w"), 417, 181, 10.9, 18.2, 108.4, 31550, 1514, 1794, 198, 92.4, 45.4, 84.8},
-        {QStringLiteral("W18x40"), QStringLiteral("aisc"), QStringLiteral("w"), 455, 153, 8.0, 13.3, 76.1, 25470, 1120, 795, 104, 33.7, 36.4, 59.5},
-        {QStringLiteral("W18x65"), QStringLiteral("aisc"), QStringLiteral("w"), 466, 193, 11.4, 19.1, 123.2, 44540, 1911, 2281, 236, 114.0, 53.1, 96.7},
-        {QStringLiteral("W21x50"), QStringLiteral("aisc"), QStringLiteral("w"), 528, 166, 9.7, 13.6, 94.8, 40960, 1551, 1036, 125, 47.4, 51.2, 74.4},
-        {QStringLiteral("W24x62"), QStringLiteral("aisc"), QStringLiteral("w"), 603, 179, 10.9, 15.0, 117.4, 64520, 2140, 1436, 160, 71.2, 65.7, 92.3},
-        {QStringLiteral("W24x84"), QStringLiteral("aisc"), QStringLiteral("w"), 612, 229, 11.9, 19.6, 159.4, 98650, 3224, 3929, 343, 154.0, 72.8, 125.0}
-    };
-    return cat;
-}
-
-QString normalizeProfileKey(const QString& s)
-{
-    QString out = s.trimmed().toUpper();
-    out.remove(QLatin1Char(' '));
-    out.remove(QLatin1Char('-'));
-    return out;
-}
-
-bool lookupSteelSection(const QString& name, SteelSection* out)
-{
-    const QString key = normalizeProfileKey(name);
-    if (key.isEmpty()) return false;
-    for (const SteelSection& sec : steelCatalog()) {
-        if (normalizeProfileKey(sec.designation) == key) {
-            *out = sec;
-            return true;
-        }
-    }
-    return false;
-}
 
 // Solve linear system A * x = b using Gaussian elimination with partial pivoting.
 // Returns false if singular / mechanism detected.
@@ -392,8 +298,12 @@ struct FeaMember
     double Wy = 0.0;        // m^3
     double J = 0.0;         // m^4
     double Wt = 0.0;        // m^3 (torsional section modulus)
-    double Aw = 0.0;        // m^2 (shear area)
-    double h = 0.2;         // m (section depth for thermal gradient)
+    double Avy = 0.0;       // m^2, tau = Qy / Avy at the neutral axis; 0 when unknown
+    double Avz = 0.0;       // m^2
+    double gammaC = 1.0;
+    double h = 0.0;         // m (section depth for thermal gradient)
+    bool stressKnown = true;
+    bool autoSection = false;
     bool releaseI = false;
     bool releaseJ = false;
 
@@ -410,7 +320,48 @@ struct FeaMember
     std::array<double, 3> ex = {1, 0, 0};
     std::array<double, 3> ey = {0, 1, 0};
     std::array<double, 3> ez = {0, 0, 1};
+
+    // Utilization of the strength of this member with section t; forces in kN and kN*m, all taken as positive.
+    double strengthRatio(const FeaMember& t, double n, double qy, double qz, double mx, double my, double mz) const
+    {
+        const double sigma = n / t.A + mz / t.Wz + my / t.Wy;
+        const double tau = std::hypot(qy / t.Avy, qz / t.Avz) + mx / t.Wt;
+        return std::sqrt(sigma * sigma + 3.0 * tau * tau) * 1000.0 / (RyPa * gammaC);
+    }
 };
+
+// A hinged bar without transverse loads carries only an axial force.
+bool isPlainBar(const FeaMember& m)
+{
+    return m.type == QLatin1String("truss") && m.pointLoads.empty()
+        && std::fabs(m.q1y) + std::fabs(m.q2y) + std::fabs(m.q1z) + std::fabs(m.q2z) + std::fabs(m.deltaTGrad) < 1e-12;
+}
+
+void applySteelSection(FeaMember& m, const SteelSection& sec)
+{
+    const double h = sec.hMm * 1e-3, b = sec.bMm * 1e-3, s = sec.twMm * 1e-3, t = sec.tfMm * 1e-3;
+    m.profileName = QString::fromUtf16(sec.designation);
+    m.A = sec.areaCm2 * 1e-4;
+    m.Iz = sec.izCm4 * 1e-8;
+    m.Iy = sec.iyCm4 * 1e-8;
+    m.Wz = sec.wzCm3 * 1e-6;
+    m.Wy = sec.wyCm3 * 1e-6;
+    m.J = sec.jCm4 * 1e-8;
+    m.h = h;
+    // Shear by Q S / (I s), torsion by Bredt for a closed tube and J / t for an open section.
+    if (std::u16string_view(sec.family) == u"tube") {
+        const double half = (b * h * h - (b - 2 * t) * (h - 2 * t) * (h - 2 * t)) / 8.0;
+        m.Avy = m.Avz = m.Iz * 2.0 * t / half;
+        m.Wt = 2.0 * t * ((b - t) * (h - t) - 2.25 * t * t * (4.0 - kPi));
+    } else {
+        const double hw = h - 2 * t;
+        const double fillets = std::max(0.0, m.A - 2 * b * t - hw * s);
+        const double half = b * t * (h - t) / 2.0 + s * hw * hw / 8.0 + fillets / 2.0 * (hw / 2.0 - 0.2234 * std::sqrt(fillets / (4.0 - kPi)));
+        m.Avy = m.Iz * s / half;
+        m.Avz = 2.0 * b * t / 1.5;
+        m.Wt = m.J / t;
+    }
+}
 
 void buildMemberAxes(FeaMember& m, const FeaNode& ni, const FeaNode& nj, bool is3d)
 {
@@ -470,9 +421,7 @@ void buildLocalElement(const FeaMember& m,
         kLoc[0][0] = eaL;  kLoc[0][3] = -eaL;
         kLoc[3][0] = -eaL; kLoc[3][3] = eaL;
 
-        const bool pureTruss = (m.type == QStringLiteral("truss"))
-            && std::fabs(m.q1y) < 1e-12 && std::fabs(m.q2y) < 1e-12 && m.pointLoads.empty()
-            && std::fabs(m.deltaTGrad) < 1e-12;
+        const bool pureTruss = isPlainBar(m);
 
         if (!pureTruss && m.Iz > 0.0) {
             const double ei = m.E * m.Iz;
@@ -531,10 +480,7 @@ void buildLocalElement(const FeaMember& m,
         kLoc[0][0] = eaL;  kLoc[0][6] = -eaL;
         kLoc[6][0] = -eaL; kLoc[6][6] = eaL;
 
-        const bool pureTruss = (m.type == QStringLiteral("truss"))
-            && std::fabs(m.q1y) < 1e-12 && std::fabs(m.q2y) < 1e-12
-            && std::fabs(m.q1z) < 1e-12 && std::fabs(m.q2z) < 1e-12
-            && m.pointLoads.empty();
+        const bool pureTruss = isPlainBar(m);
 
         if (!pureTruss) {
             // Torsion (rx)
@@ -606,6 +552,15 @@ void buildLocalElement(const FeaMember& m,
             fEqLoc[4] += -pl.pz * (a * b * b) / L2;
             fEqLoc[8] += pl.pz * (a * a * (a + 3.0 * b)) / L3;
             fEqLoc[10] += pl.pz * (a * a * b) / L2;
+
+            fEqLoc[1] += -6.0 * pl.mz * a * b / L3;
+            fEqLoc[5] += pl.mz * b * (b - 2.0 * a) / L2;
+            fEqLoc[7] += 6.0 * pl.mz * a * b / L3;
+            fEqLoc[11] += pl.mz * a * (a - 2.0 * b) / L2;
+            fEqLoc[2] += 6.0 * pl.my * a * b / L3;
+            fEqLoc[4] += pl.my * b * (b - 2.0 * a) / L2;
+            fEqLoc[8] += -6.0 * pl.my * a * b / L3;
+            fEqLoc[10] += pl.my * a * (a - 2.0 * b) / L2;
         }
 
         if (std::fabs(m.deltaT) > 1e-12) {
@@ -715,6 +670,7 @@ struct FeaSolveOutput
     std::vector<double> uGlobal;
     std::vector<double> reactionsGlobal;
     std::vector<std::array<double, 12>> memberLocalForces; // start(6), end(6)
+    std::vector<std::array<double, 12>> memberLocalMoves;  // the same order, m and rad
     struct MemberMetrics
     {
         double nMax = 0.0, nMin = 0.0;
@@ -723,8 +679,11 @@ struct FeaSolveOutput
         double mxMax = 0.0, mxMin = 0.0;
         double myMax = 0.0, myMin = 0.0;
         double mzMax = 0.0, mzMin = 0.0;
-        double maxDeflMm = 0.0;
+        double maxDeflMm = 0.0;     // largest transverse displacement in space
+        double spanLengthM = 0.0;   // straight line of members between supports or other members
+        double spanDeflMm = 0.0;    // bending measured from the chord of that line
         double deflRatio = 0.0;
+        double deflUtilY = 0.0, deflUtilZ = 0.0;
         double sigmaMaxMpa = 0.0;
         double tauMaxMpa = 0.0;
         double sigmaEqMaxMpa = 0.0;
@@ -737,6 +696,161 @@ struct FeaSolveOutput
     double eqSumMxKnm = 0.0, eqSumMyKnm = 0.0, eqSumMzKnm = 0.0;
     double eqMaxResidual = 0.0;
 };
+
+struct SectionForces { double N, Qy, Qz, Mx, My, Mz; }; // N, N*m
+
+// Internal forces at x from the start of the member; a point load standing exactly at x counts when "after" is set.
+SectionForces forcesAt(const FeaMember& m, const std::array<double, 12>& f, double x, bool after)
+{
+    const auto force = [&](double q1, double q2) { return q1 * x + 0.5 * (q2 - q1) * x * x / m.L; };
+    const auto moment = [&](double q1, double q2) { return 0.5 * q1 * x * x + (q2 - q1) * x * x * x / (6.0 * m.L); };
+    SectionForces s{-f[0] - force(m.q1x, m.q2x), f[1] + force(m.q1y, m.q2y), f[2] + force(m.q1z, m.q2z),
+                    -f[3], -f[4] - f[2] * x - moment(m.q1z, m.q2z), -f[5] + f[1] * x + moment(m.q1y, m.q2y)};
+    const double eps = 1e-9 * m.L;
+    for (const FeaPointLoad& pl : m.pointLoads) {
+        const double t = x - pl.a;
+        if (t > eps || (after && t > -eps)) {
+            s.N -= pl.px;
+            s.Qy += pl.py;
+            s.Qz += pl.pz;
+            s.Mx -= pl.mx;
+            s.Mz += pl.py * t - pl.mz;
+            s.My -= pl.pz * t + pl.my;
+        }
+    }
+    return s;
+}
+
+// Local transverse displacements at x: twice integrated moments, started from the displacement and rotation of the start node.
+std::array<double, 2> bendingAt(const FeaMember& m, const std::array<double, 12>& f, const std::array<double, 12>& u, double x)
+{
+    const double part = x / m.L;
+    std::array<double, 2> v = {u[1] + (u[7] - u[1]) * part, u[2] + (u[8] - u[2]) * part};
+    if (isPlainBar(m)) return v;
+    const double x2 = x * x, x3 = x2 * x;
+    const auto spread = [&](double q1, double q2) { return q1 * x2 * x2 / 24.0 + (q2 - q1) * x2 * x3 / (120.0 * m.L); };
+    double y = -f[5] * x2 / 2.0 + f[1] * x3 / 6.0 + spread(m.q1y, m.q2y);
+    double z = f[4] * x2 / 2.0 + f[2] * x3 / 6.0 + spread(m.q1z, m.q2z);
+    for (const FeaPointLoad& pl : m.pointLoads) {
+        const double t = x - pl.a;
+        if (t <= 0.0) continue;
+        y += pl.py * t * t * t / 6.0 - pl.mz * t * t / 2.0;
+        z += pl.pz * t * t * t / 6.0 + pl.my * t * t / 2.0;
+    }
+    if (m.Iz > 0.0) v[0] = u[1] + u[5] * x + y / (m.E * m.Iz) - (m.h > 0.0 ? m.alpha * m.deltaTGrad / m.h * x2 / 2.0 : 0.0);
+    if (m.Iy > 0.0) v[1] = u[2] - u[4] * x + z / (m.E * m.Iy);
+    return v;
+}
+
+// Even steps, both sides of every point load, and the points of zero shear, where the moment has its extremes.
+std::vector<std::pair<double, bool>> samplePoints(const FeaMember& m, const std::array<double, 12>& f)
+{
+    constexpr int kSteps = 40;
+    std::vector<std::pair<double, bool>> p;
+    for (int k = 0; k <= kSteps; ++k) p.push_back({m.L * k / kSteps, k < kSteps});
+    for (const FeaPointLoad& pl : m.pointLoads) {
+        if (pl.a > 1e-9 * m.L) p.push_back({pl.a, false});
+        if (pl.a < m.L * (1.0 - 1e-9)) p.push_back({pl.a, true});
+    }
+    std::sort(p.begin(), p.end());
+    const size_t n = p.size();
+    for (size_t i = 0; i + 1 < n; ++i) {
+        for (double SectionForces::*q : {&SectionForces::Qy, &SectionForces::Qz}) {
+            double a = p[i].first, b = p[i + 1].first;
+            const double qa = forcesAt(m, f, a, true).*q;
+            if (b - a < 1e-9 * m.L || qa * (forcesAt(m, f, b, false).*q) >= 0.0) continue;
+            for (int k = 0; k < 50; ++k) {
+                const double c = 0.5 * (a + b);
+                (qa * (forcesAt(m, f, c, true).*q) > 0.0 ? a : b) = c;
+            }
+            p.push_back({0.5 * (a + b), true});
+        }
+    }
+    std::sort(p.begin(), p.end());
+    return p;
+}
+
+// Deflection check. Members on one straight line form one span until a support or another member holds the node.
+// A span is measured from its chord, a free end from the end that is held.
+void checkSpanDeflections(const std::vector<FeaNode>& nodes, const std::vector<FeaMember>& members, bool is3d, double limitRatio, FeaSolveOutput& out)
+{
+    std::vector<std::vector<int>> at(nodes.size());
+    for (size_t mi = 0; mi < members.size(); ++mi) {
+        at[members[mi].nodeI].push_back(static_cast<int>(mi));
+        at[members[mi].nodeJ].push_back(static_cast<int>(mi));
+    }
+    const auto supported = [&](int n) {
+        for (int d = 0; d < (is3d ? 3 : 2); ++d) if (nodes[n].fixed[d] || nodes[n].spring[d] > 0.0) return true;
+        return false;
+    };
+    const auto next = [&](int n, int mi) {
+        if (supported(n) || at[n].size() != 2) return -1;
+        const int other = at[n][0] == mi ? at[n][1] : at[n][0];
+        const FeaMember& a = members[mi];
+        const FeaMember& b = members[other];
+        if (other == mi || a.type == QLatin1String("truss") || b.type == QLatin1String("truss")) return -1;
+        return std::fabs(a.ex[0] * b.ex[0] + a.ex[1] * b.ex[1] + a.ex[2] * b.ex[2]) > 0.9999 ? other : -1;
+    };
+    const int dpn = is3d ? 6 : 3;
+    const auto nodeMove = [&](int n) {
+        return std::array<double, 3>{out.uGlobal[n * dpn], out.uGlobal[n * dpn + 1], is3d ? out.uGlobal[n * dpn + 2] : 0.0};
+    };
+    std::vector<bool> done(members.size(), false);
+    for (size_t first = 0; first < members.size(); ++first) {
+        if (done[first]) continue;
+        int mi = static_cast<int>(first), start = members[first].nodeI;
+        for (int k = next(start, mi); k >= 0 && k != static_cast<int>(first); k = next(start, mi)) {
+            mi = k;
+            start = members[k].nodeI == start ? members[k].nodeJ : members[k].nodeI;
+        }
+        struct Piece { int member; bool reversed; double s0; };
+        std::vector<Piece> line;
+        double length = 0.0;
+        int end = start;
+        while (mi >= 0 && !done[mi]) {
+            const FeaMember& m = members[mi];
+            done[mi] = true;
+            const bool reversed = m.nodeI != end;
+            line.push_back({mi, reversed, length});
+            length += m.L;
+            end = reversed ? m.nodeI : m.nodeJ;
+            mi = next(end, mi);
+        }
+        const bool holdA = supported(start) || at[start].size() > 1;
+        const bool holdB = supported(end) || at[end].size() > 1;
+        const std::array<double, 3> uA = nodeMove(start), uB = nodeMove(end);
+        const FeaMember& axis = members[line.front().member];
+        double most = 0.0, mostY = 0.0, mostZ = 0.0;
+        for (const Piece& piece : line) {
+            const FeaMember& m = members[piece.member];
+            const std::array<double, 12>& u = out.memberLocalMoves[piece.member];
+            for (const std::pair<double, bool>& p : samplePoints(m, out.memberLocalForces[piece.member])) {
+                const double x = p.first;
+                const std::array<double, 2> v = bendingAt(m, out.memberLocalForces[piece.member], u, x);
+                const double along = u[0] + (u[6] - u[0]) * x / m.L;
+                const double part = holdA == holdB ? (piece.s0 + (piece.reversed ? m.L - x : x)) / length : (holdA ? 0.0 : 1.0);
+                double y = 0.0, z = 0.0;
+                for (int d = 0; d < 3; ++d) {
+                    const double move = m.ex[d] * along + m.ey[d] * v[0] + m.ez[d] * v[1] - uA[d] - (uB[d] - uA[d]) * part;
+                    y += move * axis.ey[d];
+                    z += move * axis.ez[d];
+                }
+                most = std::max(most, std::hypot(y, z));
+                mostY = std::max(mostY, std::fabs(y));
+                mostZ = std::max(mostZ, std::fabs(z));
+            }
+        }
+        for (const Piece& piece : line) {
+            FeaSolveOutput::MemberMetrics& mm = out.memberMetrics[piece.member];
+            mm.spanLengthM = length;
+            mm.spanDeflMm = most * 1000.0;
+            mm.deflRatio = most / length;
+            mm.deflUtil = most / length * limitRatio;
+            mm.deflUtilY = mostY / length * limitRatio;
+            mm.deflUtilZ = mostZ / length * limitRatio;
+        }
+    }
+}
 
 FeaSolveOutput runFeaPass(const std::vector<FeaNode>& nodes,
                           const std::vector<FeaMember>& members,
@@ -933,12 +1047,9 @@ FeaSolveOutput runFeaPass(const std::vector<FeaNode>& nodes,
         const auto& ni = nodes[m.nodeI];
         const auto addLocalDist = [&](double q1, double q2, const std::array<double, 3>& axis) {
             const double W = 0.5 * (q1 + q2) * m.L;
-            if (std::fabs(W) < 1e-12) return;
-            const double xc = m.L * (q1 + 2.0 * q2) / (3.0 * (q1 + q2));
-            const double gx = ni.x + m.ex[0] * xc;
-            const double gy = ni.y + m.ex[1] * xc;
-            const double gz = (is3d ? ni.z : 0.0) + m.ex[2] * xc;
-            addForceAt(gx, gy, gz, W * axis[0], W * axis[1], W * axis[2], 0.0, 0.0, 0.0);
+            const double M = m.L * m.L * (q1 + 2.0 * q2) / 6.0; // about the start node
+            addForceAt(ni.x, ni.y, is3d ? ni.z : 0.0, W * axis[0], W * axis[1], W * axis[2],
+                       M * (m.ex[1] * axis[2] - m.ex[2] * axis[1]), M * (m.ex[2] * axis[0] - m.ex[0] * axis[2]), M * (m.ex[0] * axis[1] - m.ex[1] * axis[0]));
         };
         addLocalDist(m.q1x, m.q2x, m.ex);
         addLocalDist(m.q1y, m.q2y, m.ey);
@@ -969,6 +1080,7 @@ FeaSolveOutput runFeaPass(const std::vector<FeaNode>& nodes,
 
     // Post-process each member: end forces, 21-point diagrams, exact deflection, stresses
     out.memberLocalForces.resize(members.size());
+    out.memberLocalMoves.resize(members.size());
     out.memberMetrics.resize(members.size());
 
     for (size_t mi = 0; mi < members.size(); ++mi) {
@@ -1024,348 +1136,405 @@ FeaSolveOutput runFeaPass(const std::vector<FeaNode>& nodes,
             for (int a = 0; a < 12; ++a) f12[a] = fLoc[a];
         }
         out.memberLocalForces[mi] = f12;
+        std::array<double, 12> u12 = {};
+        for (int a = 0; a < nd; ++a) {
+            static constexpr std::array<int, 6> kFlat = {0, 1, 5, 6, 7, 11};
+            u12[is3d ? a : kFlat[a]] = uLoc[a];
+        }
+        out.memberLocalMoves[mi] = u12;
 
-        // 21-point diagrams along x in [0, L]
         auto& mm = out.memberMetrics[mi];
         mm.nMin = mm.qyMin = mm.qzMin = mm.mxMin = mm.myMin = mm.mzMin = std::numeric_limits<double>::infinity();
         mm.nMax = mm.qyMax = mm.qzMax = mm.mxMax = mm.myMax = mm.mzMax = -std::numeric_limits<double>::infinity();
+        const auto widen = [](double v, double& lo, double& hi) {
+            lo = std::min(lo, v / 1000.0);
+            hi = std::max(hi, v / 1000.0);
+        };
+        for (const std::pair<double, bool>& p : samplePoints(m, f12)) {
+            const SectionForces s = forcesAt(m, f12, p.first, p.second);
+            widen(s.N, mm.nMin, mm.nMax);
+            widen(s.Qy, mm.qyMin, mm.qyMax);
+            widen(s.Qz, mm.qzMin, mm.qzMax);
+            widen(s.Mx, mm.mxMin, mm.mxMax);
+            widen(s.My, mm.myMin, mm.myMax);
+            widen(s.Mz, mm.mzMin, mm.mzMax);
+            const std::array<double, 2> v = bendingAt(m, f12, u12, p.first);
+            mm.maxDeflMm = std::max(mm.maxDeflMm, std::hypot(v[0], v[1]) * 1000.0);
 
-        const double L = m.L;
-        const double uyi = is3d ? uLoc[1] : uLoc[1];
-        const double rzi = is3d ? uLoc[5] : uLoc[2];
-        const double uyj = is3d ? uLoc[7] : uLoc[4];
-        const double rzj = is3d ? uLoc[11] : uLoc[5];
-        const double uzi = is3d ? uLoc[2] : 0.0;
-        const double ryi = is3d ? uLoc[4] : 0.0;
-        const double uzj = is3d ? uLoc[8] : 0.0;
-        const double ryj = is3d ? uLoc[10] : 0.0;
+            // The largest normal and shear stress of one section are combined although they stand at different points of it.
+            const double sigma = std::fabs(s.N) / m.A + (m.Wz > 0.0 ? std::fabs(s.Mz) / m.Wz : 0.0) + (m.Wy > 0.0 ? std::fabs(s.My) / m.Wy : 0.0);
+            const double tau = std::hypot(m.Avy > 0.0 ? s.Qy / m.Avy : 0.0, m.Avz > 0.0 ? s.Qz / m.Avz : 0.0) + (m.Wt > 0.0 ? std::fabs(s.Mx) / m.Wt : 0.0);
+            mm.sigmaMaxMpa = std::max(mm.sigmaMaxMpa, sigma / 1e6);
+            mm.tauMaxMpa = std::max(mm.tauMaxMpa, tau / 1e6);
+            mm.sigmaEqMaxMpa = std::max(mm.sigmaEqMaxMpa, std::sqrt(sigma * sigma + 3.0 * tau * tau) / 1e6);
+        }
+        mm.strengthUtil = mm.sigmaEqMaxMpa * 1e6 / (m.RyPa * m.gammaC);
 
         for (int k = 0; k <= 20; ++k) {
-            const double xi = static_cast<double>(k) / 20.0;
-            const double x = xi * L;
-
-            // Integrals of linear load q(s) = q1 + (q2-q1)*s/L from 0 to x
-            auto intQ = [&](double q1, double q2) {
-                return q1 * x + 0.5 * (q2 - q1) * x * x / L;
-            };
-            auto intMomentQ = [&](double q1, double q2) {
-                // integral_0^x (x - s) * (q1 + (q2-q1)*s/L) ds
-                return 0.5 * q1 * x * x + (q2 - q1) * x * x * x / (6.0 * L);
-            };
-
-            double N = -f12[0] - intQ(m.q1x, m.q2x);
-            double Qy = f12[1] + intQ(m.q1y, m.q2y);
-            double Qz = f12[2] + intQ(m.q1z, m.q2z);
-            double Mx = -f12[3];
-            double Mz = -f12[5] + f12[1] * x + intMomentQ(m.q1y, m.q2y);
-            double My = -f12[4] - f12[2] * x - intMomentQ(m.q1z, m.q2z);
-
-            for (const FeaPointLoad& pl : m.pointLoads) {
-                if (x > pl.a + 1e-9 || (k == 20 && std::fabs(pl.a - L) < 1e-9)) {
-                    N -= pl.px;
-                    Qy += pl.py;
-                    Qz += pl.pz;
-                    Mx -= pl.mx;
-                    Mz += pl.py * (x - pl.a) - pl.mz;
-                    My += -pl.pz * (x - pl.a) - pl.my;
-                }
-            }
-
-            // Deflection v_y(x) and v_z(x): Hermite + particular fixed-end beam deflection for distributed loads
-            const double h1 = 1.0 - 3.0 * xi * xi + 2.0 * xi * xi * xi;
-            const double h2 = L * (xi - 2.0 * xi * xi + xi * xi * xi);
-            const double h3 = 3.0 * xi * xi - 2.0 * xi * xi * xi;
-            const double h4 = L * (-xi * xi + xi * xi * xi);
-
-            double vy = h1 * uyi + h2 * rzi + h3 * uyj + h4 * rzj;
-            if (m.Iz > 0.0 && m.E > 0.0) {
-                const double eiz = m.E * m.Iz;
-                // Fixed-end particular deflection for uniform q1 + triangular (q2-q1)*x/L:
-                // uniform: q1 * x^2 * (L-x)^2 / (24 EI)
-                // triangular: (q2-q1) * x^2 * (L-x)^2 * (2L + x) / (120 L EI) ... check sign: positive qy -> positive vy!
-                const double omx = L - x;
-                const double vpU = m.q1y * x * x * omx * omx / (24.0 * eiz);
-                const double vpT = (m.q2y - m.q1y) * x * x * omx * omx * (2.0 * L + x) / (120.0 * L * eiz);
-                vy += vpU + vpT;
-                // Particular fixed-end deflection for point load py at a
-                for (const FeaPointLoad& pl : m.pointLoads) {
-                    if (std::fabs(pl.py) < 1e-12) continue;
-                    const double a = std::clamp(pl.a, 0.0, L);
-                    const double b = L - a;
-                    double vpP = 0.0;
-                    if (x <= a) {
-                        vpP = pl.py * b * b * x * x * (3.0 * a * L - (3.0 * a + b) * x) / (6.0 * L * L * L * eiz);
-                    } else {
-                        const double xr = L - x;
-                        vpP = pl.py * a * a * xr * xr * (3.0 * b * L - (3.0 * b + a) * xr) / (6.0 * L * L * L * eiz);
-                    }
-                    vy += vpP;
-                }
-            }
-            double vz = 0.0;
-            if (is3d) {
-                // For XZ plane, duz/dx = -ry so slope terms have minus signs
-                vz = h1 * uzi - h2 * ryi + h3 * uzj - h4 * ryj;
-                if (m.Iy > 0.0 && m.E > 0.0) {
-                    const double eiy = m.E * m.Iy;
-                    const double omx = L - x;
-                    vz += m.q1z * x * x * omx * omx / (24.0 * eiy)
-                        + (m.q2z - m.q1z) * x * x * omx * omx * (2.0 * L + x) / (120.0 * L * eiy);
-                }
-            }
-            const double deflMm = std::sqrt(vy * vy + vz * vz) * 1000.0;
-            mm.maxDeflMm = std::max(mm.maxDeflMm, deflMm);
-
-            const double nKn = N / 1000.0;
-            const double qyKn = Qy / 1000.0;
-            const double qzKn = Qz / 1000.0;
-            const double mxKnm = Mx / 1000.0;
-            const double myKnm = My / 1000.0;
-            const double mzKnm = Mz / 1000.0;
-
-            mm.nMin = std::min(mm.nMin, nKn);   mm.nMax = std::max(mm.nMax, nKn);
-            mm.qyMin = std::min(mm.qyMin, qyKn); mm.qyMax = std::max(mm.qyMax, qyKn);
-            mm.qzMin = std::min(mm.qzMin, qzKn); mm.qzMax = std::max(mm.qzMax, qzKn);
-            mm.mxMin = std::min(mm.mxMin, mxKnm); mm.mxMax = std::max(mm.mxMax, mxKnm);
-            mm.myMin = std::min(mm.myMin, myKnm); mm.myMax = std::max(mm.myMax, myKnm);
-            mm.mzMin = std::min(mm.mzMin, mzKnm); mm.mzMax = std::max(mm.mzMax, mzKnm);
-
-            const double sigmaAxial = (m.A > 0.0) ? std::fabs(N) / m.A : 0.0;
-            const double sigmaBendZ = (m.Wz > 0.0) ? std::fabs(Mz) / m.Wz : 0.0;
-            const double sigmaBendY = (m.Wy > 0.0) ? std::fabs(My) / m.Wy : 0.0;
-            const double sigmaPa = sigmaAxial + sigmaBendZ + sigmaBendY;
-            const double shearArea = (m.Aw > 0.0) ? m.Aw : (m.A * 0.5);
-            const double tauShear = (shearArea > 0.0) ? std::sqrt(Qy * Qy + Qz * Qz) / shearArea : 0.0;
-            const double tauTors = (m.Wt > 0.0) ? std::fabs(Mx) / m.Wt : 0.0;
-            const double tauPa = tauShear + tauTors;
-            const double sigmaEqPa = std::sqrt(sigmaPa * sigmaPa + 3.0 * tauPa * tauPa);
-
-            mm.sigmaMaxMpa = std::max(mm.sigmaMaxMpa, sigmaPa / 1e6);
-            mm.tauMaxMpa = std::max(mm.tauMaxMpa, tauPa / 1e6);
-            mm.sigmaEqMaxMpa = std::max(mm.sigmaEqMaxMpa, sigmaEqPa / 1e6);
-
+            const double x = m.L * k / 20.0;
+            const SectionForces s = forcesAt(m, f12, x, k < 20);
+            const std::array<double, 2> v = bendingAt(m, f12, u12, x);
             mm.diagramPoints.append(QJsonObject{
                 {QStringLiteral("x_m"), roundDec(x, 4)},
-                {QStringLiteral("xi"), roundDec(xi, 3)},
-                {QStringLiteral("N_kn"), roundDec(nKn, 3)},
-                {QStringLiteral("Qy_kn"), roundDec(qyKn, 3)},
-                {QStringLiteral("Qz_kn"), roundDec(qzKn, 3)},
-                {QStringLiteral("Mx_knm"), roundDec(mxKnm, 3)},
-                {QStringLiteral("My_knm"), roundDec(myKnm, 3)},
-                {QStringLiteral("Mz_knm"), roundDec(mzKnm, 3)},
-                {QStringLiteral("deflection_mm"), roundDec(deflMm, 4)}
+                {QStringLiteral("xi"), roundDec(k / 20.0, 3)},
+                {QStringLiteral("N_kn"), roundDec(s.N / 1000.0, 3)},
+                {QStringLiteral("Qy_kn"), roundDec(s.Qy / 1000.0, 3)},
+                {QStringLiteral("Qz_kn"), roundDec(s.Qz / 1000.0, 3)},
+                {QStringLiteral("Mx_knm"), roundDec(s.Mx / 1000.0, 3)},
+                {QStringLiteral("My_knm"), roundDec(s.My / 1000.0, 3)},
+                {QStringLiteral("Mz_knm"), roundDec(s.Mz / 1000.0, 3)},
+                {QStringLiteral("deflection_mm"), roundDec(std::hypot(v[0], v[1]) * 1000.0, 4)}
             });
         }
-
-        mm.deflRatio = (m.L > 0.0) ? (mm.maxDeflMm / 1000.0) / m.L : 0.0;
-        const double ryMpa = m.RyPa / 1e6;
-        mm.strengthUtil = (ryMpa > 0.0) ? (mm.sigmaEqMaxMpa / ryMpa) : 0.0;
-        const double allowDeflRatio = (deflLimitRatio > 0.0) ? (1.0 / deflLimitRatio) : (1.0 / 250.0);
-        mm.deflUtil = (allowDeflRatio > 0.0) ? (mm.deflRatio / allowDeflRatio) : 0.0;
     }
+    checkSpanDeflections(nodes, members, is3d, deflLimitRatio, out);
 
     out.ok = true;
     return out;
 }
 
-QJsonObject buildCadDiagramsSpec(const std::vector<FeaNode>& nodes,
-                                 const std::vector<FeaMember>& members,
-                                 const FeaSolveOutput& sol)
+// Scheme and diagrams for build_dwg_drawing. Every size below is given on paper and multiplied by the scale of the sheet.
+// A spatial frame is drawn in a cabinet projection.
+QJsonObject buildCadDiagramsSpec(const std::vector<FeaNode>& nodes, const std::vector<FeaMember>& members, const FeaSolveOutput& sol)
 {
-    QJsonArray entities;
-    // Scale meters -> mm (1000x) in ModelSpace for clean 1:50 / 1:100 CAD sheets
-    double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+    using P2 = std::array<double, 2>;
+    using V3 = std::array<double, 3>;
+    const auto project = [](double x, double y, double z) { return P2{(x - 0.35 * z) * 1000.0, (y - 0.35 * z) * 1000.0}; };
+    double minX = 1e300, maxX = -1e300, minY = 1e300, maxY = -1e300;
     for (const FeaNode& n : nodes) {
-        minX = std::min(minX, n.x * 1000.0);
-        maxX = std::max(maxX, n.x * 1000.0);
-        minY = std::min(minY, n.y * 1000.0);
-        maxY = std::max(maxY, n.y * 1000.0);
-    }
-    const double spanMm = std::max(2000.0, maxX - minX);
-    const double heightMm = std::max(1500.0, maxY - minY);
-    const double textH = std::clamp(spanMm * 0.032, 120.0, 260.0);
-    const double diagAmp = std::clamp(spanMm * 0.16, 450.0, 1200.0);
-
-    // 1. Structural geometry scheme at Y = 0 offset
-    entities.append(QJsonObject{
-        {QStringLiteral("type"), QStringLiteral("text")},
-        {QStringLiteral("pos"), QJsonArray{roundDec(minX, 1), roundDec(maxY + textH * 2.2, 1)}},
-        {QStringLiteral("text"), QStringLiteral("РАСЧЁТНАЯ СХЕМА (МКЭ)")},
-        {QStringLiteral("height"), roundDec(textH * 1.2, 1)},
-        {QStringLiteral("layer"), QStringLiteral("СПДС_Текст")}
-    });
-
-    for (size_t mi = 0; mi < members.size(); ++mi) {
-        const auto& m = members[mi];
-        const auto& ni = nodes[m.nodeI];
-        const auto& nj = nodes[m.nodeJ];
-        const double x1 = ni.x * 1000.0, y1 = ni.y * 1000.0;
-        const double x2 = nj.x * 1000.0, y2 = nj.y * 1000.0;
-        entities.append(QJsonObject{
-            {QStringLiteral("type"), QStringLiteral("line")},
-            {QStringLiteral("p1"), QJsonArray{roundDec(x1, 1), roundDec(y1, 1)}},
-            {QStringLiteral("p2"), QJsonArray{roundDec(x2, 1), roundDec(y2, 1)}},
-            {QStringLiteral("layer"), QStringLiteral("КР_Стержни")}
-        });
-        const QString lbl = m.profileName.isEmpty() ? m.id : QStringLiteral("%1 (%2)").arg(m.id, m.profileName);
-        entities.append(QJsonObject{
-            {QStringLiteral("type"), QStringLiteral("text")},
-            {QStringLiteral("pos"), QJsonArray{roundDec(0.5 * (x1 + x2), 1), roundDec(0.5 * (y1 + y2) + textH * 0.8, 1)}},
-            {QStringLiteral("text"), lbl},
-            {QStringLiteral("height"), roundDec(textH * 0.85, 1)},
-            {QStringLiteral("layer"), QStringLiteral("СПДС_Текст")}
-        });
+        const P2 p = project(n.x, n.y, n.z);
+        minX = std::min(minX, p[0]); maxX = std::max(maxX, p[0]);
+        minY = std::min(minY, p[1]); maxY = std::max(maxY, p[1]);
     }
 
-    // Nodes & supports
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const auto& n = nodes[i];
-        const double x = n.x * 1000.0, y = n.y * 1000.0;
-        entities.append(QJsonObject{
-            {QStringLiteral("type"), QStringLiteral("circle")},
-            {QStringLiteral("center"), QJsonArray{roundDec(x, 1), roundDec(y, 1)}},
-            {QStringLiteral("radius"), roundDec(textH * 0.35, 1)},
-            {QStringLiteral("layer"), QStringLiteral("КР_Узлы")}
-        });
-        if (!n.support.isEmpty()) {
-            const double s = textH * 1.1;
-            entities.append(QJsonObject{
-                {QStringLiteral("type"), QStringLiteral("polyline")},
-                {QStringLiteral("points"), QJsonArray{
-                    QJsonArray{roundDec(x, 1), roundDec(y, 1)},
-                    QJsonArray{roundDec(x - s * 0.7, 1), roundDec(y - s, 1)},
-                    QJsonArray{roundDec(x + s * 0.7, 1), roundDec(y - s, 1)}
-                }},
-                {QStringLiteral("closed"), true},
-                {QStringLiteral("layer"), QStringLiteral("КР_Опоры")}
-            });
+    struct Diagram { QString title, layer, unit; double SectionForces::*value; bool alongZ; double sign; double peak; };
+    std::vector<Diagram> diagrams = {
+        {QStringLiteral("Эпюра Mz"), QStringLiteral("КР_Эпюра_M"), QStringLiteral("кН·м"), &SectionForces::Mz, false, -1.0, 0.0}, // on the stretched side
+        {QStringLiteral("Эпюра My"), QStringLiteral("КР_Эпюра_M"), QStringLiteral("кН·м"), &SectionForces::My, true, 1.0, 0.0},
+        {QStringLiteral("Эпюра Qy"), QStringLiteral("КР_Эпюра_Q"), QStringLiteral("кН"), &SectionForces::Qy, false, 1.0, 0.0},
+        {QStringLiteral("Эпюра Qz"), QStringLiteral("КР_Эпюра_Q"), QStringLiteral("кН"), &SectionForces::Qz, true, 1.0, 0.0},
+        {QStringLiteral("Эпюра N"), QStringLiteral("КР_Эпюра_N"), QStringLiteral("кН"), &SectionForces::N, false, 1.0, 0.0}
+    };
+    for (Diagram& d : diagrams) {
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+            for (const std::pair<double, bool>& p : samplePoints(members[mi], sol.memberLocalForces[mi])) {
+                d.peak = std::max(d.peak, std::fabs(forcesAt(members[mi], sol.memberLocalForces[mi], p.first, p.second).*d.value) / 1000.0);
+            }
         }
     }
+    diagrams.erase(std::remove_if(diagrams.begin(), diagrams.end(), [](const Diagram& d) { return d.peak < 5e-4; }), diagrams.end());
 
-    // 2. Mz, Qy, N diagrams stacked below the structural scheme
-    auto emitDiagramBand = [&](const QString& title, const QString& field, const QString& unit,
-                               const QString& layer, double yOffset, double peakAbs) {
-        entities.append(QJsonObject{
-            {QStringLiteral("type"), QStringLiteral("text")},
-            {QStringLiteral("pos"), QJsonArray{roundDec(minX, 1), roundDec(yOffset + maxY + diagAmp + textH * 0.6, 1)}},
-            {QStringLiteral("text"), QStringLiteral("%1 (max = %2 %3)").arg(title).arg(roundDec(peakAbs, 2)).arg(unit)},
-            {QStringLiteral("height"), roundDec(textH, 1)},
-            {QStringLiteral("layer"), QStringLiteral("СПДС_Текст")}
-        });
-        const double scaleVal = (peakAbs > 1e-6) ? (diagAmp / peakAbs) : 0.0;
-        for (size_t mi = 0; mi < members.size(); ++mi) {
-            const auto& m = members[mi];
-            const auto& ni = nodes[m.nodeI];
-            const auto& nj = nodes[m.nodeJ];
-            const double x1 = ni.x * 1000.0, y1 = ni.y * 1000.0 + yOffset;
-            const double x2 = nj.x * 1000.0, y2 = nj.y * 1000.0 + yOffset;
-            entities.append(QJsonObject{
-                {QStringLiteral("type"), QStringLiteral("line")},
-                {QStringLiteral("p1"), QJsonArray{roundDec(x1, 1), roundDec(y1, 1)}},
-                {QStringLiteral("p2"), QJsonArray{roundDec(x2, 1), roundDec(y2, 1)}},
-                {QStringLiteral("layer"), QStringLiteral("КР_Стержни")}
-            });
-            const double nx = -m.ex[1];
-            const double ny = m.ex[0];
-            QJsonArray polyPts;
-            polyPts.append(QJsonArray{roundDec(x1, 1), roundDec(y1, 1)});
-            const QJsonArray& pts = sol.memberMetrics[mi].diagramPoints;
-            double bestVal = 0.0;
-            double bestPx = x1, bestPy = y1;
-            for (const QJsonValue& pv : pts) {
-                const QJsonObject po = pv.toObject();
-                const double xi = po.value(QStringLiteral("xi")).toDouble();
-                const double val = po.value(field).toDouble();
-                const double bx = x1 + (x2 - x1) * xi;
-                const double by = y1 + (y2 - y1) * xi;
-                const double px = bx + nx * val * scaleVal;
-                const double py = by + ny * val * scaleVal;
-                polyPts.append(QJsonArray{roundDec(px, 1), roundDec(py, 1)});
-                if (std::fabs(val) > std::fabs(bestVal)) {
-                    bestVal = val;
-                    bestPx = px;
-                    bestPy = py;
-                }
+    // A3 sheet with the result table on the right: 250 x 225 mm are left for the views.
+    constexpr double kAmpMm = 14.0, kSideMm = 24.0, kUpMm = 30.0, kDownMm = 24.0;
+    const int views = 1 + static_cast<int>(diagrams.size());
+    double scale = 0.0;
+    int columns = 1;
+    for (double s : {5.0, 10.0, 20.0, 25.0, 40.0, 50.0, 75.0, 100.0, 200.0, 250.0, 400.0, 500.0, 1000.0, 2000.0}) {
+        for (int c = 1; c <= 3 && scale == 0.0; ++c) {
+            const int rows = (views + c - 1) / c;
+            if (c * ((maxX - minX) / s + 2 * kSideMm) <= 250.0 && rows * ((maxY - minY) / s + kUpMm + kDownMm) <= 225.0) {
+                scale = s;
+                columns = c;
             }
-            polyPts.append(QJsonArray{roundDec(x2, 1), roundDec(y2, 1)});
-            entities.append(QJsonObject{
-                {QStringLiteral("type"), QStringLiteral("polyline")},
-                {QStringLiteral("points"), polyPts},
-                {QStringLiteral("closed"), false},
-                {QStringLiteral("layer"), layer}
-            });
-            if (std::fabs(bestVal) > 1e-3) {
-                entities.append(QJsonObject{
-                    {QStringLiteral("type"), QStringLiteral("text")},
-                    {QStringLiteral("pos"), QJsonArray{roundDec(bestPx, 1), roundDec(bestPy + textH * 0.4, 1)}},
-                    {QStringLiteral("text"), QString::number(roundDec(bestVal, 2))},
-                    {QStringLiteral("height"), roundDec(textH * 0.75, 1)},
-                    {QStringLiteral("layer"), QStringLiteral("СПДС_Текст")}
-                });
+        }
+        if (scale > 0.0) break;
+    }
+    if (scale == 0.0) scale = std::ceil(std::max((maxX - minX) / 200.0, (maxY - minY) * views / 100.0) / 1000.0) * 1000.0;
+    const double stepX = (maxX - minX) + 2 * kSideMm * scale;
+    const double stepY = (maxY - minY) + (kUpMm + kDownMm) * scale;
+
+    QJsonArray entities;
+    P2 origin = {0.0, 0.0};
+    const auto pt = [&](const P2& p) { return QJsonArray{roundDec(p[0] + origin[0], 1), roundDec(p[1] + origin[1], 1)}; };
+    const auto line = [&](const P2& a, const P2& b, const QString& layer) {
+        entities.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("p1"), pt(a)}, {QStringLiteral("p2"), pt(b)}, {QStringLiteral("layer"), layer}});
+    };
+    const auto poly = [&](const std::vector<P2>& points, bool closed, const QString& layer) {
+        QJsonArray a;
+        for (const P2& p : points) a.append(pt(p));
+        entities.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("polyline")}, {QStringLiteral("points"), a}, {QStringLiteral("closed"), closed}, {QStringLiteral("layer"), layer}});
+    };
+    const auto circle = [&](const P2& c, double radius, const QString& layer) {
+        entities.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")}, {QStringLiteral("center"), pt(c)}, {QStringLiteral("radius"), roundDec(radius, 1)}, {QStringLiteral("layer"), layer}});
+    };
+    struct Box { double x1, y1, x2, y2; };
+    std::vector<Box> texts;
+    const auto text = [&](const P2& p, const QString& value, double heightMm, const QString& align) {
+        const double h = heightMm * scale, w = 0.75 * h * value.size();
+        const double x = align == QLatin1String("middle_center") ? p[0] - w / 2 : align == QLatin1String("middle_right") ? p[0] - w : p[0];
+        texts.push_back({x + origin[0], p[1] - h * 0.7 + origin[1], x + w + origin[0], p[1] + h * 0.7 + origin[1]});
+        entities.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("pos"), pt(p)}, {QStringLiteral("text"), value}, {QStringLiteral("height"), roundDec(h, 1)},
+                                    {QStringLiteral("align"), align}, {QStringLiteral("layer"), QStringLiteral("СПДС_Текст")}});
+    };
+    // Puts a label beside a point in the given direction, one step further for every label already there.
+    const auto label = [&](const P2& p, P2 dir, double gapMm, const QString& value, double heightMm) {
+        const double n = std::hypot(dir[0], dir[1]);
+        dir = n > 1e-9 ? P2{dir[0] / n, dir[1] / n} : P2{0.0, 1.0};
+        const QString align = dir[0] > 0.5 ? QStringLiteral("middle_left") : dir[0] < -0.5 ? QStringLiteral("middle_right") : QStringLiteral("middle_center");
+        const double h = heightMm * scale, w = 0.75 * h * value.size();
+        for (int k = 0;; ++k) {
+            const double gap = (gapMm + k * heightMm * 0.8) * scale + (std::fabs(dir[0]) <= 0.5 ? h * 0.6 : 0.0);
+            const P2 at = {p[0] + dir[0] * gap, p[1] + dir[1] * gap};
+            const double x = origin[0] + (align == QLatin1String("middle_center") ? at[0] - w / 2 : align == QLatin1String("middle_right") ? at[0] - w : at[0]);
+            const double y = origin[1] + at[1];
+            const bool free = std::none_of(texts.begin(), texts.end(), [&](const Box& b) { return x < b.x2 && x + w > b.x1 && y - h * 0.7 < b.y2 && y + h * 0.7 > b.y1; });
+            if (free || k == 6) {
+                text(at, value, heightMm, align);
+                return;
             }
         }
     };
+    const auto arrow = [&](const P2& tip, const P2& dir, double lengthMm, const QString& layer) { // dir: from tail to tip, unit
+        const P2 tail = {tip[0] - dir[0] * lengthMm * scale, tip[1] - dir[1] * lengthMm * scale};
+        line(tail, tip, layer);
+        const double a = 2.0 * scale, b = 0.6 * scale;
+        poly({tip, {tip[0] - dir[0] * a - dir[1] * b, tip[1] - dir[1] * a + dir[0] * b}, {tip[0] - dir[0] * a + dir[1] * b, tip[1] - dir[1] * a - dir[0] * b}}, true, layer);
+        return tail;
+    };
+    const auto number = [](double v) { return QString::number(roundDec(v, std::fabs(v) < 10.0 ? 2 : 1)); };
+    const auto pointOn = [&](const FeaMember& m, double x) {
+        const FeaNode& a = nodes[m.nodeI];
+        return project(a.x + m.ex[0] * x, a.y + m.ex[1] * x, a.z + m.ex[2] * x);
+    };
+    const auto unit = [&](const V3& v) { // direction of a space vector on the sheet
+        const P2 p = project(v[0], v[1], v[2]);
+        const double n = std::hypot(p[0], p[1]);
+        return n > 1e-9 ? P2{p[0] / n, p[1] / n} : P2{0.0, 1.0};
+    };
+    const auto title = [&](const QString& value) { text({minX, maxY + (kUpMm - 6.0) * scale}, value, 3.5, QStringLiteral("middle_left")); };
+    const QString loads = QStringLiteral("КР_Нагрузки");
 
-    double maxM = 0.0, maxQ = 0.0, maxN = 0.0;
-    for (const auto& mm : sol.memberMetrics) {
-        maxM = std::max({maxM, std::fabs(mm.mzMax), std::fabs(mm.mzMin)});
-        maxQ = std::max({maxQ, std::fabs(mm.qyMax), std::fabs(mm.qyMin)});
-        maxN = std::max({maxN, std::fabs(mm.nMax), std::fabs(mm.nMin)});
+    // 1. Scheme: members, supports, loads
+    title(QStringLiteral("Расчётная схема"));
+    std::vector<P2> inward(nodes.size(), P2{0.0, 0.0}); // sum of the directions into the members
+    for (const FeaMember& m : members) {
+        const P2 a = pointOn(m, 0.0), b = pointOn(m, m.L);
+        line(a, b, QStringLiteral("КР_Стержни"));
+        const double n = std::hypot(b[0] - a[0], b[1] - a[1]);
+        if (n < 1e-6) continue;
+        const P2 d = {(b[0] - a[0]) / n, (b[1] - a[1]) / n};
+        inward[m.nodeI][0] += d[0]; inward[m.nodeI][1] += d[1];
+        inward[m.nodeJ][0] -= d[0]; inward[m.nodeJ][1] -= d[1];
     }
-    const double bandStep = heightMm + diagAmp * 2.6 + textH * 4.0;
-    emitDiagramBand(QStringLiteral("ЭПЮРА Mz"), QStringLiteral("Mz_knm"), QStringLiteral("кН*м"),
-                    QStringLiteral("КР_Эпюра_M"), -bandStep, maxM);
-    emitDiagramBand(QStringLiteral("ЭПЮРА Qy"), QStringLiteral("Qy_kn"), QStringLiteral("кН"),
-                    QStringLiteral("КР_Эпюра_Q"), -bandStep * 2.0, maxQ);
-    emitDiagramBand(QStringLiteral("ЭПЮРА N"), QStringLiteral("N_kn"), QStringLiteral("кН"),
-                    QStringLiteral("КР_Эпюра_N"), -bandStep * 3.0, maxN);
+    const QString supportLayer = QStringLiteral("КР_Опоры");
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const FeaNode& n = nodes[i];
+        const P2 c = project(n.x, n.y, n.z);
+        const double u = scale;
+        circle(c, 0.7 * u, QStringLiteral("КР_Узлы"));
+        const bool sx = n.fixed[0], sy = n.fixed[1], sr = n.fixed[5];
+        const bool spring = std::any_of(n.spring.begin(), n.spring.end(), [](double v) { return v > 0.0; });
+        P2 out = {0.0, -1.0}; // away from the structure
+        const auto ground = [&](const P2& at, double half) { // a line across "out" with ticks behind it
+            const P2 t = {-out[1], out[0]};
+            line({at[0] - t[0] * half, at[1] - t[1] * half}, {at[0] + t[0] * half, at[1] + t[1] * half}, supportLayer);
+            for (int k = -2; k <= 2; ++k) {
+                const P2 q = {at[0] + t[0] * half * k / 2.0, at[1] + t[1] * half * k / 2.0};
+                line(q, {q[0] + (out[0] - 0.7 * t[0]) * 1.5 * u, q[1] + (out[1] - 0.7 * t[1]) * 1.5 * u}, supportLayer);
+            }
+        };
+        const auto shifted = [&](double mm) { return P2{c[0] + out[0] * mm * u, c[1] + out[1] * mm * u}; };
+        const auto triangle = [&] {
+            const P2 t = {-out[1], out[0]}, base = shifted(4.0);
+            poly({c, {base[0] - t[0] * 2.3 * u, base[1] - t[1] * 2.3 * u}, {base[0] + t[0] * 2.3 * u, base[1] + t[1] * 2.3 * u}}, true, supportLayer);
+        };
+        if (sx && sy && sr) {
+            const double k = std::hypot(inward[i][0], inward[i][1]);
+            if (k > 1e-6) out = {-inward[i][0] / k, -inward[i][1] / k};
+            ground(c, 4.0 * u);
+        } else if (sx && sy) {
+            triangle();
+            ground(shifted(4.0), 3.5 * u);
+        } else if (sx || sy) {
+            if (sx) out = {-1.0, 0.0};
+            triangle();
+            ground(shifted(5.2), 3.5 * u);
+        } else if (std::any_of(n.fixed.begin(), n.fixed.end(), [](bool v) { return v; })) {
+            poly({{c[0] - 1.5 * u, c[1] - 1.5 * u}, {c[0] + 1.5 * u, c[1] - 1.5 * u}, {c[0] + 1.5 * u, c[1] + 1.5 * u}, {c[0] - 1.5 * u, c[1] + 1.5 * u}}, true, supportLayer);
+        }
+        if (spring) {
+            if (!(n.spring[1] > 0.0) && n.spring[0] > 0.0) out = {-1.0, 0.0};
+            const P2 t = {-out[1], out[0]};
+            std::vector<P2> zigzag = {c};
+            for (int k = 1; k <= 5; ++k) {
+                const P2 q = shifted(k * 1.2);
+                const double side = k % 2 ? 1.3 * u : -1.3 * u;
+                zigzag.push_back({q[0] + t[0] * side, q[1] + t[1] * side});
+            }
+            zigzag.push_back(shifted(7.0));
+            poly(zigzag, false, supportLayer);
+            ground(shifted(7.0), 3.0 * u);
+        }
+    }
+    for (const FeaMember& m : members) {
+        const P2 a = pointOn(m, 0.0), b = pointOn(m, m.L);
+        const auto spread = [&](double q1, double q2, const V3& axis) {
+            if (std::fabs(q1) + std::fabs(q2) < 1e-9) return;
+            const P2 dir = unit(axis);
+            const double most = std::max(std::fabs(q1), std::fabs(q2));
+            const int count = std::clamp(static_cast<int>(std::hypot(b[0] - a[0], b[1] - a[1]) / (8.0 * scale)), 2, 24);
+            std::vector<P2> tails;
+            for (int k = 0; k <= count; ++k) {
+                const double part = static_cast<double>(k) / count, q = q1 + (q2 - q1) * part;
+                const P2 tip = {a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part};
+                const double s = q < 0.0 ? -1.0 : 1.0;
+                const double size = 6.0 * std::fabs(q) / most;
+                tails.push_back({tip[0] - dir[0] * s * size * scale, tip[1] - dir[1] * s * size * scale});
+                if (size > 2.0) arrow(tip, {dir[0] * s, dir[1] * s}, size, loads);
+            }
+            poly(tails, false, loads);
+            const double s = q1 + q2 < 0.0 ? 1.0 : -1.0;
+            label({(a[0] + b[0]) / 2 + dir[0] * s * 6.0 * scale, (a[1] + b[1]) / 2 + dir[1] * s * 6.0 * scale}, {dir[0] * s, dir[1] * s}, 0.8,
+                  q1 == q2 ? QStringLiteral("q = %1 кН/м").arg(number(std::fabs(q1) / 1000.0))
+                           : QStringLiteral("q = %1…%2 кН/м").arg(number(std::fabs(q1) / 1000.0), number(std::fabs(q2) / 1000.0)), 2.5);
+        };
+        spread(m.q1y, m.q2y, m.ey);
+        spread(m.q1z, m.q2z, m.ez);
+        if (std::fabs(m.q1x) + std::fabs(m.q2x) > 1e-9) {
+            label({(a[0] + b[0]) / 2, (a[1] + b[1]) / 2}, unit(m.ey), 2.0, QStringLiteral("вдоль оси q = %1 кН/м").arg(number(std::fabs(m.q1x) / 1000.0)), 2.5);
+        }
+    }
+    const auto force = [&](const P2& at, const V3& f) {
+        for (int d = 0; d < 3; ++d) {
+            if (std::fabs(f[d]) < 1e-9) continue;
+            const V3 axis = {d == 0 ? f[d] : 0.0, d == 1 ? f[d] : 0.0, d == 2 ? f[d] : 0.0};
+            const P2 dir = unit(axis);
+            const P2 tail = arrow({at[0] - dir[0] * 0.9 * scale, at[1] - dir[1] * 0.9 * scale}, dir, 12.0, loads);
+            label(tail, {-dir[0], -dir[1]}, 0.8, QStringLiteral("P = %1 кН").arg(number(std::fabs(f[d]) / 1000.0)), 2.5);
+        }
+    };
+    const auto couple = [&](const P2& at, const V3& v) {
+        static const std::array<QString, 3> kAxis = {QStringLiteral("Mx"), QStringLiteral("My"), QStringLiteral("Mz")};
+        for (int d = 0; d < 3; ++d) {
+            if (std::fabs(v[d]) < 1e-9) continue;
+            std::vector<P2> arc;
+            for (int k = 0; k <= 12; ++k) { // counter-clockwise when positive
+                const double angle = (v[d] > 0.0 ? -60.0 + k * 20.0 : 240.0 - k * 20.0) * kPi / 180.0;
+                arc.push_back({at[0] + 3.5 * scale * std::cos(angle), at[1] + 3.5 * scale * std::sin(angle)});
+            }
+            const P2 tip = arc.back(), before = arc[arc.size() - 2];
+            const double n = std::hypot(tip[0] - before[0], tip[1] - before[1]);
+            poly(arc, false, loads);
+            arrow(tip, {(tip[0] - before[0]) / n, (tip[1] - before[1]) / n}, 0.1, loads);
+            label(at, {0.0, 1.0}, 4.5, QStringLiteral("%1 = %2 кН·м").arg(kAxis[d], number(v[d] / 1000.0)), 2.5);
+        }
+    };
+    for (const FeaNode& n : nodes) {
+        const P2 at = project(n.x, n.y, n.z);
+        force(at, {n.load[0], n.load[1], n.load[2]});
+        couple(at, {n.load[3], n.load[4], n.load[5]});
+    }
+    for (const FeaMember& m : members) {
+        for (const FeaPointLoad& pl : m.pointLoads) {
+            const auto global = [&](double x, double y, double z) {
+                return V3{x * m.ex[0] + y * m.ey[0] + z * m.ez[0], x * m.ex[1] + y * m.ey[1] + z * m.ez[1], x * m.ex[2] + y * m.ey[2] + z * m.ez[2]};
+            };
+            const P2 at = pointOn(m, pl.a);
+            const V3 f = global(pl.px, pl.py, pl.pz);
+            const double size = std::hypot(f[0], f[1], f[2]);
+            if (size > 1e-9) {
+                const P2 dir = unit(f);
+                const P2 tail = arrow({at[0] - dir[0] * 0.4 * scale, at[1] - dir[1] * 0.4 * scale}, dir, 12.0, loads);
+                label(tail, {-dir[0], -dir[1]}, 0.8, QStringLiteral("P = %1 кН").arg(number(size / 1000.0)), 2.5);
+            }
+            couple(at, global(pl.mx, pl.my, pl.mz));
+        }
+    }
+    for (const FeaMember& m : members) {
+        const P2 a = pointOn(m, 0.0), b = pointOn(m, m.L);
+        P2 down = unit(m.ey);
+        if (down[1] > 0.01 || (std::fabs(down[1]) <= 0.01 && down[0] < 0.0)) down = {-down[0], -down[1]};
+        label({(a[0] + b[0]) / 2, (a[1] + b[1]) / 2}, down, 1.2, m.profileName.isEmpty() ? m.id : QStringLiteral("%1, %2").arg(m.id, m.profileName), 2.5);
+    }
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const FeaNode& n = nodes[i];
+        label(project(n.x, n.y, n.z), {0.8, 0.8}, 1.2, n.id, 2.5);
+    }
 
-    // Summary table for Paper Space
+    // 2. Diagrams
+    for (size_t k = 0; k < diagrams.size(); ++k) {
+        const Diagram& d = diagrams[k];
+        const int place = static_cast<int>(k) + 1;
+        origin = {(place % columns) * stepX, -(place / columns) * stepY};
+        title(QStringLiteral("%1, %2").arg(d.title, d.unit));
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+            const FeaMember& m = members[mi];
+            const std::array<double, 12>& f = sol.memberLocalForces[mi];
+            const P2 a = pointOn(m, 0.0), b = pointOn(m, m.L);
+            line(a, b, QStringLiteral("КР_Стержни"));
+            const P2 side = unit(d.alongZ ? m.ez : m.ey);
+            const auto ordinate = [&](double x, double value) {
+                const P2 p = pointOn(m, x);
+                const double size = d.sign * value / d.peak * kAmpMm * scale;
+                return P2{p[0] + side[0] * size, p[1] + side[1] * size};
+            };
+            struct Mark { double x, value; };
+            std::vector<P2> curve = {a};
+            std::vector<Mark> marks;
+            const std::vector<std::pair<double, bool>> samples = samplePoints(m, f);
+            Mark low{0.0, 0.0}, high{0.0, 0.0};
+            for (size_t i = 0; i < samples.size(); ++i) {
+                const double x = samples[i].first, value = forcesAt(m, f, x, samples[i].second).*d.value / 1000.0;
+                curve.push_back(ordinate(x, value));
+                if (i == 0 || i + 1 == samples.size()) marks.push_back({x, value});
+                if (value < low.value - 1e-6) low = {x, value};
+                if (value > high.value + 1e-6) high = {x, value};
+            }
+            curve.push_back(b);
+            poly(curve, false, d.layer);
+            for (const Mark& extreme : {low, high}) {
+                const bool known = std::any_of(marks.begin(), marks.end(), [&](const Mark& mark) { return std::fabs(mark.value - extreme.value) < 0.03 * d.peak; });
+                if (!known) marks.push_back(extreme);
+            }
+            for (const Mark& mark : marks) {
+                if (std::fabs(mark.value) < 0.02 * d.peak) continue;
+                const double s = d.sign * mark.value < 0.0 ? -1.0 : 1.0;
+                // The value stands a little inside the member, so that the ends of two members do not write over each other.
+                const double x = std::clamp(mark.x, std::min(m.L / 2, 5e-3 * scale), std::max(m.L / 2, m.L - 5e-3 * scale));
+                const P2 p = ordinate(mark.x, mark.value), base = pointOn(m, mark.x), moved = pointOn(m, x);
+                label({p[0] + moved[0] - base[0], p[1] + moved[1] - base[1]}, {side[0] * s, side[1] * s}, 0.8, number(mark.value), 2.5);
+            }
+        }
+    }
+
     QJsonArray rows;
     for (size_t mi = 0; mi < members.size(); ++mi) {
-        const auto& m = members[mi];
-        const auto& mm = sol.memberMetrics[mi];
+        const FeaMember& m = members[mi];
+        const FeaSolveOutput::MemberMetrics& mm = sol.memberMetrics[mi];
+        const auto most = [](double a, double b, double c = 0.0, double d = 0.0) {
+            return QString::number(roundDec(std::max({std::fabs(a), std::fabs(b), std::fabs(c), std::fabs(d)}), 2));
+        };
         rows.append(QJsonArray{
-            m.id,
-            m.profileName.isEmpty() ? QStringLiteral("Задано") : m.profileName,
-            QString::number(roundDec(std::max(std::fabs(mm.mzMax), std::fabs(mm.mzMin)), 2)),
-            QString::number(roundDec(std::max(std::fabs(mm.qyMax), std::fabs(mm.qyMin)), 2)),
-            QString::number(roundDec(mm.maxDeflMm, 2)),
-            QString::number(roundDec(mm.strengthUtil, 3))
+            m.id, m.profileName.isEmpty() ? QStringLiteral("по A, I") : m.profileName, most(mm.mzMax, mm.mzMin, mm.myMax, mm.myMin), most(mm.qyMax, mm.qyMin, mm.qzMax, mm.qzMin),
+            most(mm.nMax, mm.nMin), QString::number(roundDec(mm.spanDeflMm, 2)), m.stressKnown ? QString::number(roundDec(mm.strengthUtil, 3)) : QStringLiteral("—")
         });
     }
-
+    const auto layer = [](const char16_t* name, int color, double weight) {
+        return QJsonObject{{QStringLiteral("name"), QString::fromUtf16(name)}, {QStringLiteral("color"), color}, {QStringLiteral("lineweight_mm"), weight}};
+    };
+    const QString scaleText = QStringLiteral("1:%1").arg(scale, 0, 'f', 0);
     return QJsonObject{
         {QStringLiteral("standard_profile"), QStringLiteral("RU_GOST")},
-        {QStringLiteral("scale"), QStringLiteral("1:50")},
-        {QStringLiteral("layers"), QJsonArray{
-            QJsonObject{{QStringLiteral("name"), QStringLiteral("КР_Стержни")}, {QStringLiteral("color"), 7}, {QStringLiteral("lineweight_mm"), 0.5}},
-            QJsonObject{{QStringLiteral("name"), QStringLiteral("КР_Узлы")}, {QStringLiteral("color"), 2}, {QStringLiteral("lineweight_mm"), 0.25}},
-            QJsonObject{{QStringLiteral("name"), QStringLiteral("КР_Опоры")}, {QStringLiteral("color"), 3}, {QStringLiteral("lineweight_mm"), 0.35}},
-            QJsonObject{{QStringLiteral("name"), QStringLiteral("КР_Эпюра_M")}, {QStringLiteral("color"), 1}, {QStringLiteral("lineweight_mm"), 0.35}},
-            QJsonObject{{QStringLiteral("name"), QStringLiteral("КР_Эпюра_Q")}, {QStringLiteral("color"), 5}, {QStringLiteral("lineweight_mm"), 0.35}},
-            QJsonObject{{QStringLiteral("name"), QStringLiteral("КР_Эпюра_N")}, {QStringLiteral("color"), 4}, {QStringLiteral("lineweight_mm"), 0.35}}
-        }},
+        {QStringLiteral("scale"), scaleText},
+        {QStringLiteral("layers"), QJsonArray{layer(u"КР_Стержни", 7, 0.5), layer(u"КР_Узлы", 2, 0.25), layer(u"КР_Опоры", 3, 0.35), layer(u"КР_Нагрузки", 6, 0.25),
+                                              layer(u"КР_Эпюра_M", 1, 0.35), layer(u"КР_Эпюра_Q", 5, 0.35), layer(u"КР_Эпюра_N", 4, 0.35)}},
         {QStringLiteral("entities"), entities},
-        {QStringLiteral("tables"), QJsonArray{
-            QJsonObject{
-                {QStringLiteral("title"), QStringLiteral("Результаты стержневого МКЭ")},
-                {QStringLiteral("layout"), QStringLiteral("Лист 1")},
-                {QStringLiteral("dock"), QStringLiteral("top_right")},
-                {QStringLiteral("headers"), QJsonArray{
-                    QStringLiteral("Элемент"), QStringLiteral("Профиль"), QStringLiteral("|M|max, кН*м"),
-                    QStringLiteral("|Q|max, кН"), QStringLiteral("f, мм"), QStringLiteral("Кисп")
-                }},
-                {QStringLiteral("col_widths"), QJsonArray{18, 28, 22, 20, 16, 16}},
-                {QStringLiteral("rows"), rows}
-            }
-        }},
+        {QStringLiteral("tables"), QJsonArray{QJsonObject{
+            {QStringLiteral("title"), QStringLiteral("Результаты расчёта стержней")},
+            {QStringLiteral("layout"), QStringLiteral("Лист 1")},
+            {QStringLiteral("dock"), QStringLiteral("top_right")},
+            {QStringLiteral("headers"), QJsonArray{QStringLiteral("Элемент"), QStringLiteral("Профиль"), QStringLiteral("|M|, кН·м"), QStringLiteral("|Q|, кН"),
+                                                   QStringLiteral("|N|, кН"), QStringLiteral("f, мм"), QStringLiteral("Кисп")}},
+            {QStringLiteral("col_widths"), QJsonArray{18, 24, 18, 16, 16, 14, 14}},
+            {QStringLiteral("rows"), rows}
+        }}},
         {QStringLiteral("gost_sheet"), QJsonObject{
             {QStringLiteral("name"), QStringLiteral("Лист 1")},
             {QStringLiteral("format"), QStringLiteral("A3")},
             {QStringLiteral("orientation"), QStringLiteral("landscape")},
             {QStringLiteral("form"), 3},
-            {QStringLiteral("drawing_title"), QStringLiteral("Расчётная схема и эпюры усилий N, Q, M")}
+            {QStringLiteral("scale"), scaleText},
+            {QStringLiteral("drawing_title"), QStringLiteral("Расчётная схема и эпюры усилий")}
         }}
     };
 }
@@ -1373,377 +1542,6 @@ QJsonObject buildCadDiagramsSpec(const std::vector<FeaNode>& nodes,
 // ============================================================================
 // PART 2: ISO 286-1/2 (GOST 25346/25347) & LINEAR TOLERANCE CHAINS
 // ============================================================================
-
-struct Iso286DeviationResult
-{
-    bool ok = false;
-    QString error;
-    double nominalMm = 0.0;
-    bool isHole = false;
-    QString letter;
-    int grade = 0; // -1 = IT01, 0 = IT0, 1..18 = IT1..IT18
-    double itUm = 0.0;
-    double upperUm = 0.0; // ES (hole) or es (shaft)
-    double lowerUm = 0.0; // EI (hole) or ei (shaft)
-};
-
-// 21 standard ISO 286 nominal diameter step upper bounds (mm)
-constexpr std::array<double, 21> kIso286Steps = {
-    3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400, 500,
-    630, 800, 1000, 1250, 1600, 2000, 2500, 3150
-};
-
-int iso286StepIndex(double dMm)
-{
-    if (dMm <= 0.0 || dMm > 3150.0) return -1;
-    for (int i = 0; i < static_cast<int>(kIso286Steps.size()); ++i) {
-        if (dMm <= kIso286Steps[i] + 1e-9) return i;
-    }
-    return -1;
-}
-
-// Exact ISO 286-1:2010 / ГОСТ 25346-2013 Table 1 standard tolerance values (in um)
-// gradeIdx: 0=IT01, 1=IT0, 2=IT1, ..., 19=IT18
-double iso286StandardToleranceUm(double dMm, int grade)
-{
-    const int s = iso286StepIndex(dMm);
-    if (s < 0) return -1.0;
-
-    // Columns: 21 steps (<=3 ... <=3150). Values in um.
-    // For IT01..IT4 above 500 mm ISO 286-1 leaves undefined; use formula extrapolation only if requested, else standard table
-    static const double kIT[20][21] = {
-        // IT01
-        {0.3, 0.4, 0.4, 0.5, 0.6, 0.6, 0.8, 1.0, 1.2, 2.0, 2.5, 3.0, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0},
-        // IT0
-        {0.5, 0.6, 0.6, 0.8, 1.0, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 11.0, 13.0, 16.0, 19.0, 23.0},
-        // IT1
-        {0.8, 1.0, 1.0, 1.2, 1.5, 1.5, 2.0, 2.5, 3.5, 4.5, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 13.0, 15.0, 18.0, 22.0, 26.0},
-        // IT2
-        {1.2, 1.5, 1.5, 2.0, 2.5, 2.5, 3.0, 4.0, 5.0, 7.0, 8.0, 9.0, 10.0, 11.0, 13.0, 15.0, 18.0, 21.0, 25.0, 30.0, 36.0},
-        // IT3
-        {2.0, 2.5, 2.5, 3.0, 4.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 13.0, 15.0, 16.0, 18.0, 20.0, 24.0, 29.0, 35.0, 42.0, 50.0},
-        // IT4
-        {3.0, 4.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0, 28.0, 33.0, 39.0, 46.0, 55.0, 68.0},
-        // IT5
-        {4.0, 5.0, 6.0, 8.0, 9.0, 11.0, 13.0, 15.0, 18.0, 20.0, 23.0, 25.0, 27.0, 32.0, 36.0, 40.0, 47.0, 55.0, 65.0, 78.0, 96.0},
-        // IT6
-        {6.0, 8.0, 9.0, 11.0, 13.0, 16.0, 19.0, 22.0, 25.0, 29.0, 32.0, 36.0, 40.0, 44.0, 50.0, 56.0, 66.0, 78.0, 92.0, 110.0, 135.0},
-        // IT7
-        {10.0, 12.0, 15.0, 18.0, 21.0, 25.0, 30.0, 35.0, 40.0, 46.0, 52.0, 57.0, 63.0, 70.0, 80.0, 90.0, 105.0, 125.0, 150.0, 175.0, 210.0},
-        // IT8
-        {14.0, 18.0, 22.0, 27.0, 33.0, 39.0, 46.0, 54.0, 63.0, 72.0, 81.0, 89.0, 97.0, 110.0, 125.0, 140.0, 165.0, 195.0, 230.0, 280.0, 330.0},
-        // IT9
-        {25.0, 30.0, 36.0, 43.0, 52.0, 62.0, 74.0, 87.0, 100.0, 115.0, 130.0, 140.0, 155.0, 175.0, 200.0, 230.0, 260.0, 310.0, 370.0, 440.0, 540.0},
-        // IT10
-        {40.0, 48.0, 58.0, 70.0, 84.0, 100.0, 120.0, 140.0, 160.0, 185.0, 210.0, 230.0, 250.0, 280.0, 320.0, 360.0, 420.0, 500.0, 600.0, 700.0, 860.0},
-        // IT11
-        {60.0, 75.0, 90.0, 110.0, 130.0, 160.0, 190.0, 220.0, 250.0, 290.0, 320.0, 360.0, 400.0, 440.0, 500.0, 560.0, 660.0, 780.0, 920.0, 1100.0, 1350.0},
-        // IT12
-        {100.0, 120.0, 150.0, 180.0, 210.0, 250.0, 300.0, 350.0, 400.0, 460.0, 520.0, 570.0, 630.0, 700.0, 800.0, 900.0, 1050.0, 1250.0, 1500.0, 1750.0, 2100.0},
-        // IT13
-        {140.0, 180.0, 220.0, 270.0, 330.0, 390.0, 460.0, 540.0, 630.0, 720.0, 810.0, 890.0, 970.0, 1100.0, 1250.0, 1400.0, 1650.0, 1950.0, 2300.0, 2800.0, 3300.0},
-        // IT14
-        {250.0, 300.0, 360.0, 430.0, 520.0, 620.0, 740.0, 870.0, 1000.0, 1150.0, 1300.0, 1400.0, 1550.0, 1750.0, 2000.0, 2300.0, 2600.0, 3100.0, 3700.0, 4400.0, 5400.0},
-        // IT15
-        {400.0, 480.0, 580.0, 700.0, 840.0, 1000.0, 1200.0, 1400.0, 1600.0, 1850.0, 2100.0, 2300.0, 2500.0, 2800.0, 3200.0, 3600.0, 4200.0, 5000.0, 6000.0, 7000.0, 8600.0},
-        // IT16
-        {600.0, 750.0, 900.0, 1100.0, 1300.0, 1600.0, 1900.0, 2200.0, 2500.0, 2900.0, 3200.0, 3600.0, 4000.0, 4400.0, 5000.0, 5600.0, 6600.0, 7800.0, 9200.0, 11000.0, 13500.0},
-        // IT17
-        {1000.0, 1200.0, 1500.0, 1800.0, 2100.0, 2500.0, 3000.0, 3500.0, 4000.0, 4600.0, 5200.0, 5700.0, 6300.0, 7000.0, 8000.0, 9000.0, 10500.0, 12500.0, 15000.0, 17500.0, 21000.0},
-        // IT18
-        {1400.0, 1800.0, 2200.0, 2700.0, 3300.0, 3900.0, 4600.0, 5400.0, 6300.0, 7200.0, 8100.0, 8900.0, 9700.0, 11000.0, 12500.0, 14000.0, 16500.0, 19500.0, 23000.0, 28000.0, 33000.0}
-    };
-
-    const int row = grade + 1; // -1 -> 0, 0 -> 1, 1 -> 2, ..., 18 -> 19
-    if (row < 0 || row > 19) return -1.0;
-    return kIT[row][s];
-}
-
-// Fine sub-steps for shaft fundamental deviations (up to 500 mm: 25 sub-steps; >500..3150: 8 steps -> 33 total)
-constexpr std::array<double, 33> kIsoSubSteps = {
-    3, 6, 10, 14, 18, 24, 30, 40, 50, 65, 80, 100, 120,
-    140, 160, 180, 200, 225, 250, 280, 315, 355, 400, 450, 500,
-    630, 800, 1000, 1250, 1600, 2000, 2500, 3150
-};
-
-int isoSubStepIndex(double dMm)
-{
-    if (dMm <= 0.0 || dMm > 3150.0) return -1;
-    for (int i = 0; i < static_cast<int>(kIsoSubSteps.size()); ++i) {
-        if (dMm <= kIsoSubSteps[i] + 1e-9) return i;
-    }
-    return -1;
-}
-
-// Returns fundamental shaft deviation in um (es for a..h, ei for k..zc).
-// Uses exact ISO 286-1 Table 2 values across all sub-steps and ISO 286-1 Annex A formulas for rare letters (cd, ef, fg, za, zb, zc).
-bool shaftFundamentalDeviationUm(double dMm, const QString& letterLower, int grade, double* outDevUm, bool* isUpperOut)
-{
-    const int sub = isoSubStepIndex(dMm);
-    const int step = iso286StepIndex(dMm);
-    if (sub < 0 || step < 0) return false;
-
-    const double dLow = (sub == 0) ? 1.0 : kIsoSubSteps[sub - 1];
-    const double dHigh = kIsoSubSteps[sub];
-    const double D = std::sqrt(dLow * dHigh);
-
-    // Upper deviation es <= 0 for letters a..h
-    if (letterLower == QStringLiteral("h")) { *outDevUm = 0.0; *isUpperOut = true; return true; }
-    if (letterLower == QStringLiteral("js")) { *outDevUm = 0.0; *isUpperOut = false; return true; } // handled specially
-
-    // Exact ISO 286-1 Table 2 for common shaft deviations across 21 main steps (0..12 <=500, 13..20 >500..3150)
-    // and sub-steps where ISO 286 splits steps (a,b,c,r,s,t,u,v,x,y,z)
-    static const double kG[21] = {
-        -2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20,
-        -22, -24, -26, -28, -30, -32, -34, -36
-    };
-    static const double kF[21] = {
-        -6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68,
-        -76, -80, -86, -98, -110, -120, -130, -145
-    };
-    static const double kE[21] = {
-        -14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135,
-        -145, -160, -170, -195, -220, -240, -260, -290
-    };
-    static const double kD[21] = {
-        -20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230,
-        -260, -290, -320, -350, -390, -430, -480, -520
-    };
-    static const double kC[25] = {
-        -60, -70, -80, -95, -95, -110, -110, -120, -130, -140, -150, -170, -180,
-        -200, -210, -230, -240, -260, -280, -300, -330, -360, -400, -440, -480
-    };
-    static const double kB[25] = {
-        -140, -140, -150, -150, -150, -160, -160, -170, -180, -190, -200, -220, -240,
-        -260, -280, -310, -340, -380, -420, -480, -540, -600, -680, -760, -840
-    };
-    static const double kA[25] = {
-        -270, -270, -280, -290, -290, -300, -300, -310, -320, -340, -360, -380, -410,
-        -460, -520, -580, -660, -740, -820, -920, -1050, -1200, -1350, -1500, -1650
-    };
-
-    if (letterLower == QStringLiteral("g")) { *outDevUm = kG[step]; *isUpperOut = true; return true; }
-    if (letterLower == QStringLiteral("f")) { *outDevUm = kF[step]; *isUpperOut = true; return true; }
-    if (letterLower == QStringLiteral("e")) { *outDevUm = kE[step]; *isUpperOut = true; return true; }
-    if (letterLower == QStringLiteral("d")) { *outDevUm = kD[step]; *isUpperOut = true; return true; }
-    if (letterLower == QStringLiteral("c")) {
-        *outDevUm = (sub < 25) ? kC[sub] : -std::round(95.0 * std::pow(D, 0.333));
-        *isUpperOut = true; return true;
-    }
-    if (letterLower == QStringLiteral("b")) {
-        *outDevUm = (sub < 25) ? kB[sub] : -std::round(140.0 + 1.8 * D);
-        *isUpperOut = true; return true;
-    }
-    if (letterLower == QStringLiteral("a")) {
-        *outDevUm = (sub < 25) ? kA[sub] : -std::round(265.0 + 3.5 * D);
-        *isUpperOut = true; return true;
-    }
-    if (letterLower == QStringLiteral("cd")) {
-        const double cVal = (sub < 25) ? kC[sub] : -std::round(95.0 * std::pow(D, 0.333));
-        *outDevUm = -std::round(std::sqrt(std::fabs(cVal * kD[step])));
-        *isUpperOut = true; return true;
-    }
-    if (letterLower == QStringLiteral("ef")) {
-        *outDevUm = -std::round(std::sqrt(std::fabs(kE[step] * kF[step])));
-        *isUpperOut = true; return true;
-    }
-    if (letterLower == QStringLiteral("fg")) {
-        *outDevUm = -std::round(std::sqrt(std::fabs(kF[step] * kG[step])));
-        *isUpperOut = true; return true;
-    }
-
-    // Lower deviation ei for j..zc
-    if (letterLower == QStringLiteral("j")) {
-        // ISO 286-1 Table 2 for j5/j6, j7, j8 (<=500 mm)
-        static const double kJ56[13] = {-2, -2, -2, -3, -4, -5, -7, -9, -11, -13, -16, -18, -20};
-        static const double kJ7[13]  = {-4, -4, -5, -6, -8, -10, -12, -15, -18, -21, -26, -28, -32};
-        static const double kJ8[13]  = {-6, -7, -9, -11, -13, -16, -20, -25, -29, -35, -40, -45, -50};
-        const int s13 = std::min(step, 12);
-        if (grade <= 6) *outDevUm = kJ56[s13];
-        else if (grade == 7) *outDevUm = kJ7[s13];
-        else *outDevUm = kJ8[s13];
-        *isUpperOut = false;
-        return true;
-    }
-    if (letterLower == QStringLiteral("k")) {
-        static const double kK47[21] = {
-            0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5,
-            0, 0, 0, 0, 0, 0, 0, 0
-        };
-        *outDevUm = (grade >= 4 && grade <= 7) ? kK47[step] : 0.0;
-        *isUpperOut = false;
-        return true;
-    }
-    if (letterLower == QStringLiteral("m")) {
-        static const double kM[21] = {
-            2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23,
-            26, 30, 34, 40, 48, 58, 68, 80
-        };
-        *outDevUm = kM[step]; *isUpperOut = false; return true;
-    }
-    if (letterLower == QStringLiteral("n")) {
-        static const double kN[21] = {
-            4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40,
-            44, 50, 56, 66, 78, 92, 110, 135
-        };
-        *outDevUm = kN[step]; *isUpperOut = false; return true;
-    }
-    if (letterLower == QStringLiteral("p")) {
-        static const double kP[21] = {
-            6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68,
-            78, 88, 100, 120, 140, 170, 195, 240
-        };
-        *outDevUm = kP[step]; *isUpperOut = false; return true;
-    }
-    if (letterLower == QStringLiteral("r")) {
-        static const double kR[33] = {
-            10, 15, 19, 23, 23, 28, 28, 34, 34, 41, 43, 51, 54,
-            63, 65, 68, 77, 80, 84, 94, 98, 108, 114, 126, 132,
-            150, 175, 210, 250, 300, 370, 440, 550
-        };
-        *outDevUm = kR[sub]; *isUpperOut = false; return true;
-    }
-    if (letterLower == QStringLiteral("s")) {
-        static const double kS[33] = {
-            14, 19, 23, 28, 28, 35, 35, 43, 43, 53, 59, 71, 79,
-            92, 100, 108, 122, 130, 140, 158, 170, 190, 208, 232, 252,
-            280, 340, 430, 520, 640, 780, 960, 1180
-        };
-        *outDevUm = kS[sub]; *isUpperOut = false; return true;
-    }
-    if (letterLower == QStringLiteral("t")) {
-        static const double kT[33] = {
-            14, 19, 23, 28, 28, 41, 41, 48, 54, 66, 75, 91, 104,
-            122, 134, 146, 166, 180, 196, 218, 240, 268, 294, 330, 360,
-            400, 480, 600, 740, 920, 1150, 1450, 1800
-        };
-        *outDevUm = kT[sub]; *isUpperOut = false; return true;
-    }
-    if (letterLower == QStringLiteral("u")) {
-        static const double kU[33] = {
-            18, 23, 28, 33, 33, 41, 48, 60, 70, 87, 102, 124, 144,
-            170, 190, 210, 236, 258, 284, 315, 350, 390, 435, 490, 540,
-            600, 740, 940, 1150, 1450, 1800, 2250, 2800
-        };
-        *outDevUm = kU[sub]; *isUpperOut = false; return true;
-    }
-
-    // Higher interference letters v, x, y, z, za, zb, zc via ISO 286-1 Annex A formulas
-    const double it7 = iso286StandardToleranceUm(dMm, 7);
-    if (letterLower == QStringLiteral("v"))  { *outDevUm = std::round(it7 + 1.25 * D); *isUpperOut = false; return true; }
-    if (letterLower == QStringLiteral("x"))  { *outDevUm = std::round(it7 + 1.60 * D); *isUpperOut = false; return true; }
-    if (letterLower == QStringLiteral("y"))  { *outDevUm = std::round(it7 + 2.00 * D); *isUpperOut = false; return true; }
-    if (letterLower == QStringLiteral("z"))  { *outDevUm = std::round(it7 + 2.50 * D); *isUpperOut = false; return true; }
-    if (letterLower == QStringLiteral("za")) { *outDevUm = std::round(iso286StandardToleranceUm(dMm, 8) + 3.15 * D); *isUpperOut = false; return true; }
-    if (letterLower == QStringLiteral("zb")) { *outDevUm = std::round(iso286StandardToleranceUm(dMm, 9) + 4.00 * D); *isUpperOut = false; return true; }
-    if (letterLower == QStringLiteral("zc")) { *outDevUm = std::round(iso286StandardToleranceUm(dMm, 10) + 5.00 * D); *isUpperOut = false; return true; }
-
-    return false;
-}
-
-Iso286DeviationResult computeIso286Class(double dMm, const QString& rawClass)
-{
-    Iso286DeviationResult r;
-    r.nominalMm = dMm;
-    if (dMm < 1.0 - 1e-9 || dMm > 3150.0 + 1e-9) {
-        r.error = QStringLiteral("ISO 286 nominal diameter %1 mm is out of supported range [1, 3150] mm.").arg(dMm);
-        return r;
-    }
-    const QString cls = rawClass.trimmed();
-    static const QRegularExpression re(QStringLiteral("^([A-Za-z]{1,2})(01|0|[1-9]|1[0-8])$"));
-    const QRegularExpressionMatch m = re.match(cls);
-    if (!m.hasMatch()) {
-        r.error = QStringLiteral("Invalid ISO 286 tolerance class '%1' (expected e.g. H7, g6, js7, p6).").arg(rawClass);
-        return r;
-    }
-    const QString letter = m.captured(1);
-    const QString gradeStr = m.captured(2);
-    int grade = 0;
-    if (gradeStr == QStringLiteral("01")) grade = -1;
-    else grade = gradeStr.toInt();
-
-    const bool isHole = letter.at(0).isUpper();
-    const QString lowerLetter = letter.toLower();
-    const double itUm = iso286StandardToleranceUm(dMm, grade);
-    if (itUm <= 0.0) {
-        r.error = QStringLiteral("Unsupported ISO 286 grade IT%1 for diameter %2 mm.").arg(gradeStr).arg(dMm);
-        return r;
-    }
-
-    r.isHole = isHole;
-    r.letter = letter;
-    r.grade = grade;
-    r.itUm = itUm;
-
-    if (lowerLetter == QStringLiteral("js")) {
-        // Symmetric ±IT/2 (for odd IT in grades 7..11, ISO 286 rounds down to integer; for <=6 keeps 0.5)
-        double half = itUm * 0.5;
-        if (grade >= 7 && std::fabs(half - std::floor(half)) > 1e-6) {
-            half = std::floor(half);
-        }
-        r.upperUm = half;
-        r.lowerUm = -half;
-        r.ok = true;
-        return r;
-    }
-
-    double shaftDev = 0.0;
-    bool isUpper = true;
-    if (!shaftFundamentalDeviationUm(dMm, lowerLetter, grade, &shaftDev, &isUpper)) {
-        r.error = QStringLiteral("Unsupported ISO 286 fundamental deviation '%1'.").arg(letter);
-        return r;
-    }
-
-    if (!isHole) {
-        if (isUpper) {
-            r.upperUm = shaftDev;
-            r.lowerUm = shaftDev - itUm;
-        } else {
-            r.lowerUm = shaftDev;
-            r.upperUm = shaftDev + itUm;
-        }
-    } else {
-        // Hole mirror rules per ISO 286-1 Table 3
-        if (lowerLetter == QStringLiteral("h")) {
-            r.lowerUm = 0.0;
-            r.upperUm = itUm;
-        } else if (isUpper) {
-            // A..G: EI = -es, ES = EI + IT
-            r.lowerUm = -shaftDev;
-            r.upperUm = r.lowerUm + itUm;
-        } else if (lowerLetter == QStringLiteral("j")) {
-            // J6, J7, J8: ES = -ei_shaft + IT_hole? ISO 286-1 Table 3 gives exact J6/J7/J8 ES values
-            const int s13 = std::min(iso286StepIndex(dMm), 12);
-            static const double kJ6Es[13] = {2, 5, 5, 6, 8, 10, 13, 16, 18, 22, 25, 29, 33};
-            static const double kJ7Es[13] = {4, 6, 8, 10, 12, 14, 18, 22, 26, 30, 36, 39, 43};
-            static const double kJ8Es[13] = {6, 10, 12, 15, 20, 24, 28, 34, 41, 47, 55, 60, 66};
-            double esVal = (grade <= 6) ? kJ6Es[s13] : (grade == 7 ? kJ7Es[s13] : kJ8Es[s13]);
-            r.upperUm = esVal;
-            r.lowerUm = esVal - itUm;
-        } else {
-            // K..ZC: ES = -ei + Delta (for d <= 500 and grade <= 8; for K/M/N with grade <= 8; N>8 has ES=0)
-            double delta = 0.0;
-            const bool applyDelta = (dMm <= 500.0 + 1e-9) && (grade >= 3 && grade <= 8);
-            if (applyDelta && (lowerLetter != QStringLiteral("k") || grade <= 8)) {
-                const double itPrev = iso286StandardToleranceUm(dMm, grade - 1);
-                if (itPrev > 0.0) delta = itUm - itPrev;
-            }
-            if (lowerLetter == QStringLiteral("k") && grade > 8) {
-                r.upperUm = 0.0;
-                r.lowerUm = -itUm;
-            } else if (lowerLetter == QStringLiteral("n") && grade > 8 && dMm <= 500.0 + 1e-9) {
-                r.upperUm = 0.0;
-                r.lowerUm = -itUm;
-            } else {
-                r.upperUm = -shaftDev + delta;
-                r.lowerUm = r.upperUm - itUm;
-            }
-        }
-    }
-
-    r.ok = true;
-    return r;
-}
 
 bool parseFitString(const QString& fitStr, double* nominalOut, QString* holeOut, QString* shaftOut)
 {
@@ -1869,12 +1667,14 @@ AiCalcResult AiSystemSolvers::solveFrameBeamFea(const QJsonObject& inputs,
 {
     Q_UNUSED(inputSources);
     const AiCalcProcedureMeta meta = metaFrameBeamFea();
-    if (AiToolCancellation::isCancelled()) {
-        return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
-    }
+    const auto refuse = [&](const QString& text) { return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id, text); };
+    const auto cancelled = [&] { return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled.")); };
+    if (AiToolCancellation::isCancelled()) return cancelled();
 
     const QJsonArray nodesArr = inputs.value(QStringLiteral("nodes")).toArray();
     const QJsonArray membersArr = inputs.value(QStringLiteral("members")).toArray();
+    const QJsonArray nodalLoadsArr = inputs.value(QStringLiteral("nodal_loads")).toArray();
+    const QJsonArray memberLoadsArr = inputs.value(QStringLiteral("member_loads")).toArray();
     QStringList missing;
     if (nodesArr.size() < 2) missing.append(QStringLiteral("nodes (min 2)"));
     if (membersArr.isEmpty()) missing.append(QStringLiteral("members (min 1)"));
@@ -1883,453 +1683,389 @@ AiCalcResult AiSystemSolvers::solveFrameBeamFea(const QJsonObject& inputs,
                         QStringLiteral("frame_beam_2d_3d_fea requires at least 2 nodes and 1 member."), missing);
     }
 
-    const QString dimRaw = inputs.value(QStringLiteral("dimension")).toString().trimmed().toLower();
-    bool is3d = (dimRaw == QStringLiteral("3d"));
+    // A flat scheme becomes spatial by an explicit "3d" or by any coordinate or load out of its plane.
+    const QString dimension = inputs.value(QStringLiteral("dimension")).toString().trimmed().toLower();
+    if (!dimension.isEmpty() && dimension != QLatin1String("2d") && dimension != QLatin1String("3d")) {
+        return refuse(QStringLiteral("Unknown dimension '%1' (expected 2d or 3d).").arg(dimension));
+    }
+    QString spatial;
+    for (const QJsonArray& array : {nodesArr, membersArr, nodalLoadsArr, memberLoadsArr}) {
+        for (const QJsonValue& v : array) {
+            for (const char* key : {"z", "fz_kn", "mx_knm", "my_knm", "qz_kn_m", "pz_kn"}) {
+                if (std::fabs(v.toObject().value(QLatin1String(key)).toDouble()) > 1e-12) spatial = QLatin1String(key);
+            }
+        }
+    }
+    if (dimension == QLatin1String("2d") && !spatial.isEmpty()) {
+        return refuse(QStringLiteral("'%1' acts out of the plane of a 2d scheme. Pass dimension = 3d.").arg(spatial));
+    }
+    const bool is3d = dimension == QLatin1String("3d") || !spatial.isEmpty();
+    const int dpn = is3d ? 6 : 3;
+    if (nodesArr.size() * dpn > 2400) return refuse(QStringLiteral("The scheme is too large: %1 nodes, at most %2.").arg(nodesArr.size()).arg(2400 / dpn));
+
+    QStringList assumptions, warnings;
+    const auto addLoads = [](FeaNode& n, const QJsonObject& o) {
+        static const std::array<QString, 6> kKeys = {QStringLiteral("fx_kn"), QStringLiteral("fy_kn"), QStringLiteral("fz_kn"),
+                                                     QStringLiteral("mx_knm"), QStringLiteral("my_knm"), QStringLiteral("mz_knm")};
+        for (int d = 0; d < 6; ++d) n.load[d] += o.value(kKeys[d]).toDouble() * 1000.0;
+    };
 
     std::vector<FeaNode> nodes;
     QMap<QString, int> nodeIndex;
-    nodes.reserve(nodesArr.size());
-
     for (int i = 0; i < nodesArr.size(); ++i) {
         const QJsonObject no = nodesArr.at(i).toObject();
         FeaNode n;
-        n.id = no.value(QStringLiteral("id")).toString(QStringLiteral("N%1").arg(i + 1)).trimmed();
-        readNum(no, {QStringLiteral("x"), QStringLiteral("x_m")}, &n.x);
-        readNum(no, {QStringLiteral("y"), QStringLiteral("y_m")}, &n.y);
-        if (readNum(no, {QStringLiteral("z"), QStringLiteral("z_m")}, &n.z) && std::fabs(n.z) > 1e-9) {
-            if (dimRaw.isEmpty()) is3d = true;
+        n.id = no.value(QStringLiteral("id")).toString(QStringLiteral("N%1").arg(i + 1));
+        if (nodeIndex.contains(n.id)) return refuse(QStringLiteral("Two nodes have the id '%1'.").arg(n.id));
+        if (!no.contains(QStringLiteral("x")) || !no.contains(QStringLiteral("y"))) {
+            return makeFail(AiCalcStatus::IncompleteInputs, meta, profile.id, QStringLiteral("Node '%1' needs both coordinates x and y.").arg(n.id),
+                            {QStringLiteral("nodes[%1].x|y").arg(i)});
         }
+        n.x = no.value(QStringLiteral("x")).toDouble();
+        n.y = no.value(QStringLiteral("y")).toDouble();
+        n.z = no.value(QStringLiteral("z")).toDouble();
         n.support = no.value(QStringLiteral("support")).toString().trimmed().toLower();
-        if (n.support == QStringLiteral("fixed") || n.support == QStringLiteral("clamped") || n.support == QStringLiteral("encastre")) {
+        const QString& s = n.support;
+        if (s == QLatin1String("fixed") || s == QLatin1String("clamped") || s == QLatin1String("encastre") || s == QStringLiteral("заделка") || s == QStringLiteral("жёсткая") || s == QStringLiteral("жесткая")) {
             n.fixed = {true, true, true, true, true, true};
-        } else if (n.support == QStringLiteral("pinned") || n.support == QStringLiteral("hinge") || n.support == QStringLiteral("pin")) {
+        } else if (s == QLatin1String("pinned") || s == QLatin1String("hinge") || s == QLatin1String("pin") || s == QStringLiteral("шарнир") || s == QStringLiteral("шарнирная")) {
             n.fixed = {true, true, true, false, false, false};
-        } else if (n.support == QStringLiteral("roller") || n.support == QStringLiteral("roller_y")) {
+        } else if (s == QLatin1String("roller") || s == QLatin1String("roller_y") || s == QStringLiteral("каток") || s == QStringLiteral("подвижная")) {
             n.fixed = {false, true, true, false, false, false};
-        } else if (n.support == QStringLiteral("roller_x")) {
+        } else if (s == QLatin1String("roller_x")) {
             n.fixed = {true, false, true, false, false, false};
-        } else if (n.support == QStringLiteral("roller_z")) {
+        } else if (s == QLatin1String("roller_z")) {
             n.fixed = {false, false, true, false, false, false};
+        } else if (!s.isEmpty() && s != QLatin1String("free") && s != QLatin1String("none")) {
+            return refuse(QStringLiteral("Node '%1' has an unknown support '%2' (expected fixed, pinned, roller, roller_x, roller_z, free, or fix_ux..fix_rz).").arg(n.id, s));
         }
-        // Custom DOF restraint overrides
-        const std::array<QString, 6> fixKeys = {
-            QStringLiteral("fix_ux"), QStringLiteral("fix_uy"), QStringLiteral("fix_uz"),
-            QStringLiteral("fix_rx"), QStringLiteral("fix_ry"), QStringLiteral("fix_rz")
-        };
+        static const std::array<QString, 6> kFix = {QStringLiteral("fix_ux"), QStringLiteral("fix_uy"), QStringLiteral("fix_uz"),
+                                                    QStringLiteral("fix_rx"), QStringLiteral("fix_ry"), QStringLiteral("fix_rz")};
+        static const std::array<QString, 6> kSpring = {QStringLiteral("kx_kn_m"), QStringLiteral("ky_kn_m"), QStringLiteral("kz_kn_m"),
+                                                       QStringLiteral("krx_knm_rad"), QStringLiteral("kry_knm_rad"), QStringLiteral("krz_knm_rad")};
         for (int d = 0; d < 6; ++d) {
-            if (no.contains(fixKeys[d])) n.fixed[d] = no.value(fixKeys[d]).toBool();
+            if (no.contains(kFix[d])) n.fixed[d] = no.value(kFix[d]).toBool();
+            n.spring[d] = no.value(kSpring[d]).toDouble() * 1000.0;
+            if (n.spring[d] < 0.0) return refuse(QStringLiteral("Node '%1' has a negative stiffness %2.").arg(n.id, kSpring[d]));
         }
-        // Elastic springs (kN/m -> N/m, kN*m/rad -> N*m/rad)
-        double sv = 0.0;
-        if (readNum(no, {QStringLiteral("kx_kn_m")}, &sv) && sv > 0.0) n.spring[0] = sv * 1000.0;
-        if (readNum(no, {QStringLiteral("ky_kn_m")}, &sv) && sv > 0.0) n.spring[1] = sv * 1000.0;
-        if (readNum(no, {QStringLiteral("kz_kn_m")}, &sv) && sv > 0.0) n.spring[2] = sv * 1000.0;
-        if (readNum(no, {QStringLiteral("krx_knm_rad")}, &sv) && sv > 0.0) n.spring[3] = sv * 1000.0;
-        if (readNum(no, {QStringLiteral("kry_knm_rad")}, &sv) && sv > 0.0) n.spring[4] = sv * 1000.0;
-        if (readNum(no, {QStringLiteral("krz_knm_rad")}, &sv) && sv > 0.0) n.spring[5] = sv * 1000.0;
-
-        // Inline nodal loads if specified directly on node
-        double lv = 0.0;
-        if (readNum(no, {QStringLiteral("fx_kn"), QStringLiteral("Fx")}, &lv)) n.load[0] += lv * 1000.0;
-        if (readNum(no, {QStringLiteral("fy_kn"), QStringLiteral("Fy")}, &lv)) n.load[1] += lv * 1000.0;
-        if (readNum(no, {QStringLiteral("fz_kn"), QStringLiteral("Fz")}, &lv)) { n.load[2] += lv * 1000.0; if (dimRaw.isEmpty() && std::fabs(lv) > 1e-9) is3d = true; }
-        if (readNum(no, {QStringLiteral("mx_knm"), QStringLiteral("Mx")}, &lv)) { n.load[3] += lv * 1000.0; if (dimRaw.isEmpty() && std::fabs(lv) > 1e-9) is3d = true; }
-        if (readNum(no, {QStringLiteral("my_knm"), QStringLiteral("My")}, &lv)) { n.load[4] += lv * 1000.0; if (dimRaw.isEmpty() && std::fabs(lv) > 1e-9) is3d = true; }
-        if (readNum(no, {QStringLiteral("mz_knm"), QStringLiteral("Mz")}, &lv)) n.load[5] += lv * 1000.0;
-
+        addLoads(n, no);
         nodeIndex.insert(n.id, i);
         nodes.push_back(n);
     }
-
-    // Separate nodal_loads array
-    const QJsonArray nodalLoadsArr = inputs.value(QStringLiteral("nodal_loads")).toArray();
-    for (const QJsonValue& nv : nodalLoadsArr) {
-        const QJsonObject lo = nv.toObject();
-        const QString nid = lo.value(QStringLiteral("node")).toString(lo.value(QStringLiteral("node_id")).toString()).trimmed();
-        if (!nodeIndex.contains(nid)) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Nodal load references unknown node '%1'.").arg(nid));
-        }
-        FeaNode& n = nodes[nodeIndex.value(nid)];
-        double lv = 0.0;
-        if (readNum(lo, {QStringLiteral("fx_kn"), QStringLiteral("Fx")}, &lv)) n.load[0] += lv * 1000.0;
-        if (readNum(lo, {QStringLiteral("fy_kn"), QStringLiteral("Fy")}, &lv)) n.load[1] += lv * 1000.0;
-        if (readNum(lo, {QStringLiteral("fz_kn"), QStringLiteral("Fz")}, &lv)) { n.load[2] += lv * 1000.0; if (dimRaw.isEmpty() && std::fabs(lv) > 1e-9) is3d = true; }
-        if (readNum(lo, {QStringLiteral("mx_knm"), QStringLiteral("Mx")}, &lv)) { n.load[3] += lv * 1000.0; if (dimRaw.isEmpty() && std::fabs(lv) > 1e-9) is3d = true; }
-        if (readNum(lo, {QStringLiteral("my_knm"), QStringLiteral("My")}, &lv)) { n.load[4] += lv * 1000.0; if (dimRaw.isEmpty() && std::fabs(lv) > 1e-9) is3d = true; }
-        if (readNum(lo, {QStringLiteral("mz_knm"), QStringLiteral("Mz")}, &lv)) n.load[5] += lv * 1000.0;
+    for (const QJsonValue& v : nodalLoadsArr) {
+        const QJsonObject lo = v.toObject();
+        const QString id = lo.value(QStringLiteral("node")).toString();
+        if (!nodeIndex.contains(id)) return refuse(QStringLiteral("Nodal load references unknown node '%1'.").arg(id));
+        addLoads(nodes[nodeIndex.value(id)], lo);
     }
 
-    double defaultEGpa = 210.0;
-    double defaultGGpa = 81.0;
-    double defaultRyMpa = 240.0;
-    double deflLimitRatio = 250.0;
-    readNum(inputs, {QStringLiteral("E_gpa")}, &defaultEGpa);
-    readNum(inputs, {QStringLiteral("G_gpa")}, &defaultGGpa);
-    readNum(inputs, {QStringLiteral("Ry_mpa")}, &defaultRyMpa);
-    readNum(inputs, {QStringLiteral("deflection_limit_ratio")}, &deflLimitRatio);
-
+    const double deflLimitRatio = inputs.value(QStringLiteral("deflection_limit_ratio")).toDouble(250.0);
+    if (deflLimitRatio <= 0.0) return refuse(QStringLiteral("deflection_limit_ratio must be > 0: 250 means L/250."));
     const bool autoSelect = inputs.value(QStringLiteral("auto_select_section")).toBool(false);
-    const QString reqCatalog = inputs.value(QStringLiteral("catalog")).toString(QStringLiteral("gost")).trimmed().toLower();
-    const QString reqFamily = inputs.value(QStringLiteral("profile_family")).toString().trimmed().toLower();
-
-    auto applySteelSection = [](FeaMember& m, const SteelSection& sec) {
-        m.profileName = sec.designation;
-        m.A = sec.areaCm2 * 1e-4;
-        m.Iz = sec.izCm4 * 1e-8;
-        m.Iy = sec.iyCm4 * 1e-8;
-        m.Wz = sec.wzCm3 * 1e-6;
-        m.Wy = sec.wyCm3 * 1e-6;
-        m.J = sec.jCm4 * 1e-8;
-        m.Wt = (sec.tfMm > 0.0) ? (m.J / (sec.tfMm * 1e-3)) : (m.Wz * 0.5);
-        m.Aw = sec.awCm2 * 1e-4;
-        m.h = sec.hMm * 1e-3;
-    };
+    const QString catalog = inputs.value(QStringLiteral("catalog")).toString(QStringLiteral("gost")).trimmed().toLower();
+    const QString family = inputs.value(QStringLiteral("profile_family")).toString().trimmed().toLower();
+    std::vector<const SteelSection*> candidates;
+    for (const SteelSection& c : steelCatalog()) {
+        if (catalog == QString::fromUtf16(c.catalog) && (family.isEmpty() || family == QString::fromUtf16(c.family))) candidates.push_back(&c);
+    }
+    if (candidates.empty()) {
+        return refuse(QStringLiteral("No profiles in catalog '%1'%2 (catalogs gost, en, aisc; families i_beam, channel, tube, ipe, hea, heb, w).")
+                          .arg(catalog, family.isEmpty() ? QString() : QStringLiteral(", profile_family '%1'").arg(family)));
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const SteelSection* a, const SteelSection* b) { return a->massKgM < b->massKgM; });
 
     std::vector<FeaMember> members;
     QMap<QString, int> memberIndex;
-    members.reserve(membersArr.size());
-
+    QStringList noModulus;
     for (int i = 0; i < membersArr.size(); ++i) {
         const QJsonObject mo = membersArr.at(i).toObject();
+        const auto value = [&](const char* key) { return mo.value(QLatin1String(key)).toDouble(); };
+        const auto has = [&](const char* key) { return mo.contains(QLatin1String(key)); };
         FeaMember m;
-        m.id = mo.value(QStringLiteral("id")).toString(QStringLiteral("M%1").arg(i + 1)).trimmed();
-        const QString sId = mo.value(QStringLiteral("start")).toString(mo.value(QStringLiteral("node_i")).toString()).trimmed();
-        const QString eId = mo.value(QStringLiteral("end")).toString(mo.value(QStringLiteral("node_j")).toString()).trimmed();
-        if (!nodeIndex.contains(sId) || !nodeIndex.contains(eId)) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Member '%1' references unknown node(s) '%2' -> '%3'.").arg(m.id, sId, eId));
+        m.id = mo.value(QStringLiteral("id")).toString(QStringLiteral("M%1").arg(i + 1));
+        if (memberIndex.contains(m.id)) return refuse(QStringLiteral("Two members have the id '%1'.").arg(m.id));
+        const QString start = mo.value(QStringLiteral("start")).toString(), end = mo.value(QStringLiteral("end")).toString();
+        if (!nodeIndex.contains(start) || !nodeIndex.contains(end)) {
+            return refuse(QStringLiteral("Member '%1' references unknown node(s) '%2' -> '%3'.").arg(m.id, start, end));
         }
-        m.nodeI = nodeIndex.value(sId);
-        m.nodeJ = nodeIndex.value(eId);
-        if (m.nodeI == m.nodeJ) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Member '%1' has identical start and end node.").arg(m.id));
-        }
+        m.nodeI = nodeIndex.value(start);
+        m.nodeJ = nodeIndex.value(end);
+        if (m.nodeI == m.nodeJ) return refuse(QStringLiteral("Member '%1' has identical start and end node.").arg(m.id));
         buildMemberAxes(m, nodes[m.nodeI], nodes[m.nodeJ], is3d);
-        if (m.L <= 1e-9) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Member '%1' has zero length.").arg(m.id));
-        }
+        if (m.L <= 1e-9) return refuse(QStringLiteral("Member '%1' has zero length.").arg(m.id));
 
         m.type = mo.value(QStringLiteral("type")).toString(QStringLiteral("frame")).trimmed().toLower();
+        static const QStringList kTypes = {QStringLiteral("frame"), QStringLiteral("beam"), QStringLiteral("column"), QStringLiteral("shaft"), QStringLiteral("truss")};
+        if (!kTypes.contains(m.type)) return refuse(QStringLiteral("Member '%1' has an unknown type '%2' (expected %3).").arg(m.id, m.type, kTypes.join(QStringLiteral(", "))));
         m.releaseI = mo.value(QStringLiteral("release_i")).toBool(false);
         m.releaseJ = mo.value(QStringLiteral("release_j")).toBool(false);
+        if (has("alpha_per_c")) m.alpha = value("alpha_per_c");
 
-        double eGpa = defaultEGpa, gGpa = defaultGGpa, ryMpa = defaultRyMpa;
-        readNum(mo, {QStringLiteral("E_gpa")}, &eGpa);
-        readNum(mo, {QStringLiteral("G_gpa")}, &gGpa);
-        readNum(mo, {QStringLiteral("Ry_mpa")}, &ryMpa);
-        if (eGpa <= 0.0 || gGpa <= 0.0 || ryMpa <= 0.0) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Member '%1' requires positive E_gpa, G_gpa, Ry_mpa.").arg(m.id));
-        }
-        m.E = eGpa * 1e9;
-        m.G = gGpa * 1e9;
-        m.RyPa = ryMpa * 1e6;
-        readNum(mo, {QStringLiteral("alpha_per_c")}, &m.alpha);
-
-        // Section resolution: profile catalog | section_shape | explicit properties | auto_select seed
-        const QString profStr = mo.value(QStringLiteral("profile")).toString().trimmed();
-        const QString shapeStr = mo.value(QStringLiteral("section_shape")).toString().trimmed().toLower();
-        SteelSection sec;
-        if (!profStr.isEmpty() && lookupSteelSection(profStr, &sec)) {
-            applySteelSection(m, sec);
-        } else if (shapeStr == QStringLiteral("circle") || shapeStr == QStringLiteral("solid_shaft")) {
-            double dMm = 0.0;
-            readNum(mo, {QStringLiteral("diameter_mm"), QStringLiteral("d_mm")}, &dMm);
-            if (dMm <= 0.0) {
-                return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                                QStringLiteral("Member '%1' circular section requires diameter_mm > 0.").arg(m.id));
+        const QString profileText = mo.value(QStringLiteral("profile")).toString().trimmed();
+        const QString shape = mo.value(QStringLiteral("section_shape")).toString().trimmed().toLower();
+        QString sectionCatalog;
+        if (!profileText.isEmpty()) {
+            const SteelSection* section = findSteelSection(profileText);
+            if (!section) {
+                return refuse(QStringLiteral("Member '%1': profile '%2' is not in the catalogue. Give another profile, or A_cm2, Iz_cm4, Wz_cm3 of this one.").arg(m.id, profileText));
             }
-            const double d = dMm * 1e-3;
+            applySteelSection(m, *section);
+            sectionCatalog = QString::fromUtf16(section->catalog);
+            if (has("A_cm2") || has("Iz_cm4") || !shape.isEmpty()) {
+                warnings.append(QStringLiteral("Стержень %1: взяты данные профиля %2 из каталога, другие заданные размеры сечения не учтены.").arg(m.id, m.profileName));
+            }
+        } else if (shape == QLatin1String("circle") || shape == QLatin1String("solid_shaft")) {
+            const double d = value("diameter_mm") * 1e-3;
+            if (d <= 0.0) return refuse(QStringLiteral("Member '%1' circular section requires diameter_mm > 0.").arg(m.id));
             m.A = kPi * d * d / 4.0;
             m.Iz = m.Iy = kPi * std::pow(d, 4) / 64.0;
             m.Wz = m.Wy = kPi * std::pow(d, 3) / 32.0;
-            m.J = kPi * std::pow(d, 4) / 32.0;
-            m.Wt = kPi * std::pow(d, 3) / 16.0;
-            m.Aw = 0.9 * m.A;
+            m.J = 2.0 * m.Iz;
+            m.Wt = 2.0 * m.Wz;
+            m.Avy = m.Avz = 0.75 * m.A;
             m.h = d;
-            m.profileName = QStringLiteral("Ø%1").arg(roundDec(dMm, 1));
-        } else if (shapeStr == QStringLiteral("pipe") || shapeStr == QStringLiteral("hollow_shaft")) {
-            double dOutMm = 0.0, wallMm = 0.0, dInMm = 0.0;
-            readNum(mo, {QStringLiteral("diameter_mm"), QStringLiteral("D_outer_mm")}, &dOutMm);
-            if (readNum(mo, {QStringLiteral("wall_mm")}, &wallMm)) {
-                dInMm = dOutMm - 2.0 * wallMm;
-            } else {
-                readNum(mo, {QStringLiteral("inner_diameter_mm"), QStringLiteral("d_inner_mm")}, &dInMm);
+            m.profileName = QStringLiteral("Ø%1").arg(roundDec(d * 1e3, 1));
+        } else if (shape == QLatin1String("pipe") || shape == QLatin1String("hollow_shaft")) {
+            const double D = value("diameter_mm") * 1e-3;
+            const double d = has("wall_mm") ? D - 2e-3 * value("wall_mm") : value("inner_diameter_mm") * 1e-3;
+            if (D <= 0.0 || d < 0.0 || d >= D || (!has("wall_mm") && !has("inner_diameter_mm"))) {
+                return refuse(QStringLiteral("Member '%1' hollow section requires diameter_mm and wall_mm or inner_diameter_mm, D > d >= 0.").arg(m.id));
             }
-            if (dOutMm <= 0.0 || dInMm < 0.0 || dInMm >= dOutMm) {
-                return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                                QStringLiteral("Member '%1' hollow shaft/pipe requires D_outer > d_inner >= 0.").arg(m.id));
-            }
-            const double D = dOutMm * 1e-3, d = dInMm * 1e-3;
             m.A = kPi * (D * D - d * d) / 4.0;
             m.Iz = m.Iy = kPi * (std::pow(D, 4) - std::pow(d, 4)) / 64.0;
             m.Wz = m.Wy = 2.0 * m.Iz / D;
             m.J = 2.0 * m.Iz;
             m.Wt = 2.0 * m.J / D;
-            m.Aw = 0.5 * m.A;
+            // tau = Q S / (I s) at the neutral axis, S = (D^3 - d^3) / 12, s = D - d
+            m.Avy = m.Avz = m.Iz * (D - d) * 12.0 / (std::pow(D, 3) - std::pow(d, 3));
             m.h = D;
-            m.profileName = QStringLiteral("Ø%1x%2").arg(roundDec(dOutMm, 1)).arg(roundDec((dOutMm - dInMm) * 0.5, 1));
-        } else if (shapeStr == QStringLiteral("rect") || shapeStr == QStringLiteral("rectangle")) {
-            double bMm = 0.0, hMm = 0.0;
-            readNum(mo, {QStringLiteral("width_mm"), QStringLiteral("b_mm")}, &bMm);
-            readNum(mo, {QStringLiteral("height_mm"), QStringLiteral("h_mm")}, &hMm);
-            if (bMm <= 0.0 || hMm <= 0.0) {
-                return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                                QStringLiteral("Member '%1' rectangular section requires width_mm > 0 and height_mm > 0.").arg(m.id));
-            }
-            const double b = bMm * 1e-3, h = hMm * 1e-3;
+            m.profileName = QStringLiteral("Ø%1x%2").arg(roundDec(D * 1e3, 1)).arg(roundDec((D - d) * 500.0, 1));
+        } else if (shape == QLatin1String("rect") || shape == QLatin1String("rectangle")) {
+            const double b = value("width_mm") * 1e-3, h = value("height_mm") * 1e-3;
+            if (b <= 0.0 || h <= 0.0) return refuse(QStringLiteral("Member '%1' rectangular section requires width_mm > 0 and height_mm > 0.").arg(m.id));
             m.A = b * h;
             m.Iz = b * h * h * h / 12.0;
             m.Wz = b * h * h / 6.0;
             m.Iy = h * b * b * b / 12.0;
             m.Wy = h * b * b / 6.0;
-            const double aMax = std::max(b, h), bMin = std::min(b, h);
-            const double r = bMin / aMax;
-            m.J = aMax * bMin * bMin * bMin * (1.0 / 3.0 - 0.21 * r * (1.0 - std::pow(r, 4) / 12.0));
-            m.Wt = m.J / bMin;
-            m.Aw = (5.0 / 6.0) * m.A;
+            const double most = std::max(b, h), least = std::min(b, h), r = least / most;
+            m.J = most * least * least * least * (1.0 / 3.0 - 0.21 * r * (1.0 - std::pow(r, 4) / 12.0));
+            m.Wt = most * least * least / (3.0 + 1.8 * r);
+            m.Avy = m.Avz = m.A / 1.5;
             m.h = h;
-            m.profileName = QStringLiteral("%1x%2").arg(roundDec(bMm, 0)).arg(roundDec(hMm, 0));
-        } else {
-            double aCm2 = 0.0, izCm4 = 0.0, iyCm4 = 0.0, wzCm3 = 0.0, wyCm3 = 0.0, jCm4 = 0.0;
-            const bool hasA = readNum(mo, {QStringLiteral("A_cm2")}, &aCm2);
-            const bool hasIz = readNum(mo, {QStringLiteral("Iz_cm4"), QStringLiteral("I_cm4")}, &izCm4);
-            if (!hasA && !hasIz && autoSelect) {
-                // Seed with mid-range catalog profile before iterative auto-selection
-                for (const auto& cand : steelCatalog()) {
-                    if (cand.catalog == reqCatalog && (reqFamily.isEmpty() || cand.family == reqFamily)) {
-                        applySteelSection(m, cand);
-                        break;
-                    }
-                }
-            } else {
-                if (hasA) m.A = aCm2 * 1e-4;
-                if (hasIz) m.Iz = izCm4 * 1e-8;
-                if (readNum(mo, {QStringLiteral("Iy_cm4")}, &iyCm4)) m.Iy = iyCm4 * 1e-8; else m.Iy = m.Iz * 0.2;
-                if (readNum(mo, {QStringLiteral("Wz_cm3"), QStringLiteral("W_cm3")}, &wzCm3)) m.Wz = wzCm3 * 1e-6;
-                else if (m.Iz > 0.0) m.Wz = m.Iz / 0.1;
-                if (readNum(mo, {QStringLiteral("Wy_cm3")}, &wyCm3)) m.Wy = wyCm3 * 1e-6;
-                else if (m.Iy > 0.0) m.Wy = m.Iy / 0.05;
-                if (readNum(mo, {QStringLiteral("J_cm4")}, &jCm4)) m.J = jCm4 * 1e-8; else m.J = (m.Iz + m.Iy) * 0.05;
-                m.Wt = (m.Wz > 0.0) ? m.Wz : 1e-6;
-                m.Aw = m.A * 0.45;
+            m.profileName = QStringLiteral("%1x%2").arg(roundDec(b * 1e3, 0)).arg(roundDec(h * 1e3, 0));
+        } else if (!shape.isEmpty()) {
+            return refuse(QStringLiteral("Member '%1' has an unknown section_shape '%2' (expected circle, pipe, rect).").arg(m.id, shape));
+        } else if (has("A_cm2") || has("Iz_cm4")) {
+            m.A = value("A_cm2") * 1e-4;
+            m.Iz = value("Iz_cm4") * 1e-8;
+            m.Iy = value("Iy_cm4") * 1e-8;
+            m.J = value("J_cm4") * 1e-8;
+            m.Wz = value("Wz_cm3") * 1e-6;
+            m.Wy = value("Wy_cm3") * 1e-6;
+            m.h = value("height_mm") * 1e-3;
+            const bool bar = m.type == QLatin1String("truss");
+            if (m.A <= 0.0 || (!bar && m.Iz <= 0.0)) return refuse(QStringLiteral("Member '%1' needs A_cm2 > 0%2.").arg(m.id, bar ? QString() : QStringLiteral(" and Iz_cm4 > 0")));
+            if (is3d && !bar && (m.Iy <= 0.0 || m.J <= 0.0)) {
+                return makeFail(AiCalcStatus::IncompleteInputs, meta, profile.id, QStringLiteral("Member '%1' of a spatial scheme also needs Iy_cm4 > 0 and J_cm4 > 0.").arg(m.id),
+                                {QStringLiteral("Iy_cm4"), QStringLiteral("J_cm4")});
             }
+            m.stressKnown = m.Wz > 0.0 && (!is3d || m.Wy > 0.0);
+        } else if (autoSelect) {
+            applySteelSection(m, *candidates[candidates.size() / 2]);
+            sectionCatalog = catalog;
+            m.autoSection = true;
+        } else {
+            return makeFail(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                            QStringLiteral("Member '%1' has no section: give profile, section_shape with sizes, A_cm2 + Iz_cm4, or auto_select_section = true.").arg(m.id),
+                            {QStringLiteral("members[%1].profile").arg(i)});
         }
 
-        if (m.A <= 0.0 || (m.type != QStringLiteral("truss") && m.Iz <= 0.0)) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Member '%1' has zero or negative section properties (A=%2, Iz=%3).")
-                                .arg(m.id).arg(m.A).arg(m.Iz));
-        }
+        const bool aisc = sectionCatalog == QLatin1String("aisc"), en = sectionCatalog == QLatin1String("en") || sectionCatalog.isEmpty();
+        const auto material = [&](const char* key, double fallback) {
+            const QString name = QLatin1String(key);
+            return mo.contains(name) ? mo.value(name).toDouble() : inputs.value(name).toDouble(fallback);
+        };
+        m.E = material("E_gpa", aisc ? 200.0 : en ? 210.0 : 206.0) * 1e9;
+        m.G = material("G_gpa", aisc ? 77.2 : en ? 81.0 : 79.0) * 1e9;
+        m.RyPa = material("Ry_mpa", 240.0) * 1e6;
+        m.gammaC = material("gamma_c", 0.95);
+        if (m.E <= 0.0 || m.G <= 0.0 || m.RyPa <= 0.0 || m.gammaC <= 0.0) return refuse(QStringLiteral("Member '%1' requires positive E_gpa, G_gpa, Ry_mpa, gamma_c.").arg(m.id));
+        const auto assume = [&](const QString& text) { if (!assumptions.contains(text)) assumptions.append(text); };
+        const auto given = [&](const char* key) { return has(key) || inputs.contains(QLatin1String(key)); };
+        if (!given("E_gpa")) assume(QStringLiteral("Модуль упругости принят E = %1 ГПа%2.").arg(m.E / 1e9).arg(sectionCatalog.isEmpty() ? QString() : QStringLiteral(" для каталога ") + sectionCatalog));
+        if (!given("Ry_mpa")) assume(QStringLiteral("Расчётное сопротивление стали принято Ry = 240 МПа."));
+        if (!given("gamma_c")) assume(QStringLiteral("Коэффициент условий работы принят γc = 0,95."));
 
-        // Inline member distributed & thermal loads
-        double qv = 0.0;
-        if (readNum(mo, {QStringLiteral("qy_kn_m"), QStringLiteral("q_kn_m")}, &qv)) {
-            m.q1y += qv * 1000.0; m.q2y += qv * 1000.0;
-        }
-        if (readNum(mo, {QStringLiteral("q1_y_kn_m"), QStringLiteral("qy_start_kn_m")}, &qv)) m.q1y += qv * 1000.0;
-        if (readNum(mo, {QStringLiteral("q2_y_kn_m"), QStringLiteral("qy_end_kn_m")}, &qv)) m.q2y += qv * 1000.0;
-        if (readNum(mo, {QStringLiteral("qx_kn_m")}, &qv)) { m.q1x += qv * 1000.0; m.q2x += qv * 1000.0; }
-        if (readNum(mo, {QStringLiteral("qz_kn_m")}, &qv)) { m.q1z += qv * 1000.0; m.q2z += qv * 1000.0; }
-        readNum(mo, {QStringLiteral("delta_t_c")}, &m.deltaT);
-        readNum(mo, {QStringLiteral("delta_t_grad_c")}, &m.deltaTGrad);
-
+        m.q1y = (value("qy_kn_m") + value("q1_y_kn_m")) * 1000.0;
+        m.q2y = (value("qy_kn_m") + value("q2_y_kn_m")) * 1000.0;
+        m.q1x = m.q2x = value("qx_kn_m") * 1000.0;
+        m.q1z = m.q2z = value("qz_kn_m") * 1000.0;
+        m.deltaT = value("delta_t_c");
+        m.deltaTGrad = value("delta_t_grad_c");
         memberIndex.insert(m.id, i);
         members.push_back(m);
     }
 
-    // Separate member_loads array
-    const QJsonArray memberLoadsArr = inputs.value(QStringLiteral("member_loads")).toArray();
-    for (const QJsonValue& mv : memberLoadsArr) {
-        const QJsonObject lo = mv.toObject();
-        const QString mid = lo.value(QStringLiteral("member")).toString(lo.value(QStringLiteral("member_id")).toString()).trimmed();
-        if (!memberIndex.contains(mid)) {
-            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
-                            QStringLiteral("Member load references unknown member '%1'.").arg(mid));
-        }
-        FeaMember& m = members[memberIndex.value(mid)];
-        const QString ltype = lo.value(QStringLiteral("type")).toString(QStringLiteral("distributed")).trimmed().toLower();
-        if (ltype == QStringLiteral("point")) {
+    for (const QJsonValue& v : memberLoadsArr) {
+        const QJsonObject lo = v.toObject();
+        const auto value = [&](const char* key) { return lo.value(QLatin1String(key)).toDouble() * 1000.0; };
+        const auto hasAny = [&](std::initializer_list<const char*> keys) {
+            return std::any_of(keys.begin(), keys.end(), [&](const char* key) { return lo.contains(QLatin1String(key)); });
+        };
+        const QString id = lo.value(QStringLiteral("member")).toString();
+        if (!memberIndex.contains(id)) return refuse(QStringLiteral("Member load references unknown member '%1'.").arg(id));
+        FeaMember& m = members[memberIndex.value(id)];
+        const QString axes = lo.value(QStringLiteral("coord_system")).toString(QStringLiteral("local")).trimmed().toLower();
+        if (axes != QLatin1String("local") && axes != QLatin1String("global")) return refuse(QStringLiteral("Load on '%1' has unknown axes '%2' (expected local or global).").arg(id, axes));
+        const auto local = [&](double x, double y, double z) {
+            if (axes == QLatin1String("local")) return std::array<double, 3>{x, y, z};
+            const auto along = [&](const std::array<double, 3>& e) { return x * e[0] + y * e[1] + z * e[2]; };
+            return std::array<double, 3>{along(m.ex), along(m.ey), along(m.ez)};
+        };
+        const bool pointKeys = hasAny({"px_kn", "py_kn", "pz_kn", "mx_knm", "my_knm", "mz_knm", "a_m"});
+        const bool spreadKeys = hasAny({"qx_kn_m", "qy_kn_m", "qz_kn_m", "q1_y_kn_m", "q2_y_kn_m"});
+        const QString type = lo.value(QStringLiteral("type")).toString(pointKeys ? QStringLiteral("point") : QStringLiteral("distributed")).trimmed().toLower();
+        if (type == QLatin1String("point") && !spreadKeys) {
             FeaPointLoad pl;
-            readNum(lo, {QStringLiteral("a_m"), QStringLiteral("x_m")}, &pl.a);
-            double v = 0.0;
-            if (readNum(lo, {QStringLiteral("px_kn"), QStringLiteral("Px_kn")}, &v)) pl.px = v * 1000.0;
-            if (readNum(lo, {QStringLiteral("py_kn"), QStringLiteral("Py_kn"), QStringLiteral("P_kn")}, &v)) pl.py = v * 1000.0;
-            if (readNum(lo, {QStringLiteral("pz_kn"), QStringLiteral("Pz_kn")}, &v)) pl.pz = v * 1000.0;
-            if (readNum(lo, {QStringLiteral("mx_knm"), QStringLiteral("Mx_knm")}, &v)) pl.mx = v * 1000.0;
-            if (readNum(lo, {QStringLiteral("my_knm"), QStringLiteral("My_knm")}, &v)) pl.my = v * 1000.0;
-            if (readNum(lo, {QStringLiteral("mz_knm"), QStringLiteral("Mz_knm")}, &v)) pl.mz = v * 1000.0;
+            pl.a = lo.value(QStringLiteral("a_m")).toDouble(-1.0);
+            if (pl.a < 0.0 || pl.a > m.L * (1.0 + 1e-9)) {
+                return refuse(QStringLiteral("Point load on '%1' needs a_m from its start within 0..%2 m.").arg(id).arg(roundDec(m.L, 4)));
+            }
+            pl.a = std::min(pl.a, m.L);
+            const std::array<double, 3> p = local(value("px_kn"), value("py_kn"), value("pz_kn"));
+            const std::array<double, 3> c = is3d ? local(value("mx_knm"), value("my_knm"), value("mz_knm")) : std::array<double, 3>{0.0, 0.0, value("mz_knm")};
+            pl.px = p[0]; pl.py = p[1]; pl.pz = p[2];
+            pl.mx = c[0]; pl.my = c[1]; pl.mz = c[2];
             m.pointLoads.push_back(pl);
-        } else if (ltype == QStringLiteral("thermal")) {
-            double dt = 0.0;
-            if (readNum(lo, {QStringLiteral("delta_t_c")}, &dt)) m.deltaT += dt;
-            if (readNum(lo, {QStringLiteral("delta_t_grad_c")}, &dt)) m.deltaTGrad += dt;
+        } else if ((type == QLatin1String("distributed") || type == QLatin1String("uniform") || type == QLatin1String("thermal")) && !pointKeys) {
+            const double qy = value("qy_kn_m");
+            const std::array<double, 3> q1 = local(value("qx_kn_m"), qy + value("q1_y_kn_m"), value("qz_kn_m"));
+            const std::array<double, 3> q2 = local(value("qx_kn_m"), qy + value("q2_y_kn_m"), value("qz_kn_m"));
+            m.q1x += q1[0]; m.q2x += q2[0];
+            m.q1y += q1[1]; m.q2y += q2[1];
+            m.q1z += q1[2]; m.q2z += q2[2];
+            m.deltaT += lo.value(QStringLiteral("delta_t_c")).toDouble();
+            m.deltaTGrad += lo.value(QStringLiteral("delta_t_grad_c")).toDouble();
         } else {
-            double q1 = 0.0, q2 = 0.0;
-            const bool isGlobal = (lo.value(QStringLiteral("coord_system")).toString().trimmed().toLower() == QStringLiteral("global"));
-            if (readNum(lo, {QStringLiteral("qy_kn_m"), QStringLiteral("q_kn_m")}, &q1)) {
-                q2 = q1;
-            } else {
-                readNum(lo, {QStringLiteral("q1_y_kn_m"), QStringLiteral("q1_kn_m")}, &q1);
-                readNum(lo, {QStringLiteral("q2_y_kn_m"), QStringLiteral("q2_kn_m")}, &q2);
-            }
-            if (isGlobal) {
-                // Project global Y load onto local X and local Y
-                m.q1x += q1 * 1000.0 * m.ex[1];
-                m.q2x += q2 * 1000.0 * m.ex[1];
-                m.q1y += q1 * 1000.0 * m.ey[1];
-                m.q2y += q2 * 1000.0 * m.ey[1];
-            } else {
-                m.q1y += q1 * 1000.0;
-                m.q2y += q2 * 1000.0;
-            }
-            double qx = 0.0, qz = 0.0;
-            if (readNum(lo, {QStringLiteral("qx_kn_m")}, &qx)) { m.q1x += qx * 1000.0; m.q2x += qx * 1000.0; }
-            if (readNum(lo, {QStringLiteral("qz_kn_m")}, &qz)) { m.q1z += qz * 1000.0; m.q2z += qz * 1000.0; }
+            return refuse(QStringLiteral("Load on '%1': type '%2' does not match its values. Use point with a_m, px/py/pz_kn, mx/my/mz_knm, or distributed with qx/qy/qz_kn_m "
+                                         "over the whole member (split the member for a partial load), or thermal with delta_t_c.").arg(id, type));
         }
     }
 
-    // Solve (with iterative optimal profile selection if auto_select_section is enabled)
+    bool loaded = false;
+    for (const FeaNode& n : nodes) loaded = loaded || std::any_of(n.load.begin(), n.load.end(), [](double v) { return v != 0.0; });
+    for (FeaMember& m : members) {
+        if (std::fabs(m.deltaTGrad) > 1e-12 && m.h <= 0.0) return refuse(QStringLiteral("Member '%1': a temperature gradient needs height_mm of the section.").arg(m.id));
+        if (isPlainBar(m)) m.stressKnown = true; // axial force only
+        if (!m.stressKnown) noModulus.append(m.id);
+        loaded = loaded || !m.pointLoads.empty() || m.deltaT != 0.0 || m.deltaTGrad != 0.0
+            || std::fabs(m.q1x) + std::fabs(m.q2x) + std::fabs(m.q1y) + std::fabs(m.q2y) + std::fabs(m.q1z) + std::fabs(m.q2z) > 0.0;
+    }
+    if (!loaded) warnings.append(QStringLiteral("Нагрузки не заданы: все усилия и перемещения равны нулю."));
+
     FeaSolveOutput sol = runFeaPass(nodes, members, is3d, deflLimitRatio);
-    if (!sol.ok) {
-        if (AiToolCancellation::isCancelled()) {
-            return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
+    // Lightest profile that carries the forces of the last pass; from the fourth pass on a profile may only grow.
+    std::vector<size_t> chosen(members.size(), candidates.size() / 2);
+    QStringList noFit;
+    for (int pass = 0; sol.ok && pass < 40 && std::any_of(members.begin(), members.end(), [](const FeaMember& m) { return m.autoSection; }); ++pass) {
+        bool changed = false;
+        noFit.clear();
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+            FeaMember& m = members[mi];
+            if (!m.autoSection) continue;
+            const FeaSolveOutput::MemberMetrics& mm = sol.memberMetrics[mi];
+            size_t pick = pass < 4 ? 0 : chosen[mi];
+            for (; pick < candidates.size(); ++pick) {
+                FeaMember t = m;
+                applySteelSection(t, *candidates[pick]);
+                // Extremes of different sections are added, which is on the safe side; the next pass gives the exact value.
+                const double stress = m.strengthRatio(t, std::max(mm.nMax, -mm.nMin), std::max(mm.qyMax, -mm.qyMin), std::max(mm.qzMax, -mm.qzMin),
+                                                      std::max(mm.mxMax, -mm.mxMin), std::max(mm.myMax, -mm.myMin), std::max(mm.mzMax, -mm.mzMin));
+                const bool own = pick == chosen[mi];
+                const double strength = own ? mm.strengthUtil : stress;
+                const double bend = std::max(mm.deflUtilY * m.Iz / t.Iz, mm.deflUtilZ * m.Iy / t.Iy);
+                if (strength <= 1.0 && bend <= 1.0 && (!own || mm.deflUtil <= 1.0)) break;
+            }
+            if (pick == candidates.size()) {
+                noFit.append(m.id);
+                pick = candidates.size() - 1;
+            }
+            if (pick != chosen[mi] || pass == 0) {
+                changed = changed || pick != chosen[mi];
+                chosen[mi] = pick;
+                applySteelSection(m, *candidates[pick]);
+            }
         }
-        return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id, sol.error);
+        if (!changed) break;
+        sol = runFeaPass(nodes, members, is3d, deflLimitRatio);
+    }
+    if (!sol.ok) return AiToolCancellation::isCancelled() ? cancelled() : refuse(sol.error);
+
+    AiCalcResult r = makeOk(meta, profile);
+    r.warnings = warnings;
+    if (!noModulus.isEmpty()) {
+        r.warnings.append(QStringLiteral("Стержни %1: не задан Wz_cm3%2, поэтому прочность не проверена.").arg(noModulus.join(QStringLiteral(", ")), is3d ? QStringLiteral(" или Wy_cm3") : QString()));
     }
 
-    if (autoSelect) {
-        std::vector<SteelSection> candidates;
-        for (const SteelSection& sec : steelCatalog()) {
-            if (sec.catalog == reqCatalog && (reqFamily.isEmpty() || sec.family == reqFamily)) {
-                candidates.push_back(sec);
-            }
-        }
-        std::sort(candidates.begin(), candidates.end(), [](const SteelSection& a, const SteelSection& b) {
-            return a.massKgM < b.massKgM;
-        });
-
-        for (int iter = 0; iter < 6 && !candidates.empty(); ++iter) {
-            if (AiToolCancellation::isCancelled()) {
-                return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
-            }
-            bool changed = false;
-            for (size_t mi = 0; mi < members.size(); ++mi) {
-                const auto& mm = sol.memberMetrics[mi];
-                const double reqM = std::max(std::fabs(mm.mzMax), std::fabs(mm.mzMin)) * 1000.0; // N*m
-                const double reqN = std::max(std::fabs(mm.nMax), std::fabs(mm.nMin)) * 1000.0;   // N
-                const double reqQ = std::max(std::fabs(mm.qyMax), std::fabs(mm.qyMin)) * 1000.0; // N
-                const double reqW = reqM / members[mi].RyPa;
-                const double curIz = members[mi].Iz;
-                const double reqIz = (mm.deflUtil > 1e-6) ? (curIz * mm.deflUtil * 1.02) : 0.0;
-
-                const SteelSection* chosen = &candidates.back();
-                for (const SteelSection& c : candidates) {
-                    const double cA = c.areaCm2 * 1e-4;
-                    const double cW = c.wzCm3 * 1e-6;
-                    const double cIz = c.izCm4 * 1e-8;
-                    const double cAw = c.awCm2 * 1e-4;
-                    const double sig = (cA > 0 ? reqN / cA : 0.0) + (cW > 0 ? reqM / cW : 0.0);
-                    const double tau = (cAw > 0 ? reqQ / cAw : 0.0);
-                    const double seq = std::sqrt(sig * sig + 3.0 * tau * tau);
-                    if (seq <= members[mi].RyPa * 0.99 && cW >= reqW * 0.99 && cIz >= reqIz) {
-                        chosen = &c;
-                        break;
-                    }
-                }
-                if (members[mi].profileName != chosen->designation) {
-                    applySteelSection(members[mi], *chosen);
-                    changed = true;
-                }
-            }
-            if (!changed) break;
-            sol = runFeaPass(nodes, members, is3d, deflLimitRatio);
-            if (!sol.ok) {
-                return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id, sol.error);
-            }
-        }
-    }
-
-    // Build structured result
-    AiCalcResult r;
-    r.ok = true;
-    r.status = AiCalcStatus::Ok;
-    r.procedureId = meta.id;
-    r.procedureVersion = meta.version;
-    r.calcProfileId = profile.id;
-    r.methodologySource = meta.methodologySource;
-    r.roundingRule = meta.roundingRule;
-
-    const int dpn = is3d ? 6 : 3;
     QJsonArray dispArr;
     QJsonArray reactArr;
     for (size_t i = 0; i < nodes.size(); ++i) {
-        const auto& n = nodes[i];
-        QJsonObject uObj{{QStringLiteral("node"), n.id}};
-        if (!is3d) {
-            uObj.insert(QStringLiteral("ux_mm"), roundDec(sol.uGlobal[i * 3 + 0] * 1000.0, 4));
-            uObj.insert(QStringLiteral("uy_mm"), roundDec(sol.uGlobal[i * 3 + 1] * 1000.0, 4));
-            uObj.insert(QStringLiteral("rz_mrad"), roundDec(sol.uGlobal[i * 3 + 2] * 1000.0, 4));
-        } else {
-            uObj.insert(QStringLiteral("ux_mm"), roundDec(sol.uGlobal[i * 6 + 0] * 1000.0, 4));
-            uObj.insert(QStringLiteral("uy_mm"), roundDec(sol.uGlobal[i * 6 + 1] * 1000.0, 4));
-            uObj.insert(QStringLiteral("uz_mm"), roundDec(sol.uGlobal[i * 6 + 2] * 1000.0, 4));
-            uObj.insert(QStringLiteral("rx_mrad"), roundDec(sol.uGlobal[i * 6 + 3] * 1000.0, 4));
-            uObj.insert(QStringLiteral("ry_mrad"), roundDec(sol.uGlobal[i * 6 + 4] * 1000.0, 4));
-            uObj.insert(QStringLiteral("rz_mrad"), roundDec(sol.uGlobal[i * 6 + 5] * 1000.0, 4));
-        }
-        dispArr.append(uObj);
-
-        bool hasSupport = false;
-        for (int d = 0; d < 6; ++d) {
-            if (n.fixed[d] || n.spring[d] > 0.0) hasSupport = true;
-        }
-        if (hasSupport) {
-            QJsonObject rObj{{QStringLiteral("node"), n.id}, {QStringLiteral("support"), n.support}};
-            if (!is3d) {
-                rObj.insert(QStringLiteral("Rx_kn"), roundDec(sol.reactionsGlobal[i * 3 + 0] / 1000.0, 3));
-                rObj.insert(QStringLiteral("Ry_kn"), roundDec(sol.reactionsGlobal[i * 3 + 1] / 1000.0, 3));
-                rObj.insert(QStringLiteral("Mz_knm"), roundDec(sol.reactionsGlobal[i * 3 + 2] / 1000.0, 3));
-            } else {
-                rObj.insert(QStringLiteral("Rx_kn"), roundDec(sol.reactionsGlobal[i * 6 + 0] / 1000.0, 3));
-                rObj.insert(QStringLiteral("Ry_kn"), roundDec(sol.reactionsGlobal[i * 6 + 1] / 1000.0, 3));
-                rObj.insert(QStringLiteral("Rz_kn"), roundDec(sol.reactionsGlobal[i * 6 + 2] / 1000.0, 3));
-                rObj.insert(QStringLiteral("Mx_knm"), roundDec(sol.reactionsGlobal[i * 6 + 3] / 1000.0, 3));
-                rObj.insert(QStringLiteral("My_knm"), roundDec(sol.reactionsGlobal[i * 6 + 4] / 1000.0, 3));
-                rObj.insert(QStringLiteral("Mz_knm"), roundDec(sol.reactionsGlobal[i * 6 + 5] / 1000.0, 3));
-            }
-            reactArr.append(rObj);
-        }
+        const FeaNode& n = nodes[i];
+        const auto move = [&](int d) { return roundDec(sol.uGlobal[i * dpn + d] * 1000.0, 4); };
+        const auto react = [&](int d) { return roundDec(sol.reactionsGlobal[i * dpn + d] / 1000.0, 3); };
+        dispArr.append(is3d ? QJsonObject{{QStringLiteral("node"), n.id}, {QStringLiteral("ux_mm"), move(0)}, {QStringLiteral("uy_mm"), move(1)}, {QStringLiteral("uz_mm"), move(2)},
+                                          {QStringLiteral("rx_mrad"), move(3)}, {QStringLiteral("ry_mrad"), move(4)}, {QStringLiteral("rz_mrad"), move(5)}}
+                            : QJsonObject{{QStringLiteral("node"), n.id}, {QStringLiteral("ux_mm"), move(0)}, {QStringLiteral("uy_mm"), move(1)}, {QStringLiteral("rz_mrad"), move(2)}});
+        bool held = false;
+        for (int d = 0; d < 6; ++d) held = held || n.fixed[d] || n.spring[d] > 0.0;
+        if (!held) continue;
+        reactArr.append(is3d ? QJsonObject{{QStringLiteral("node"), n.id}, {QStringLiteral("support"), n.support}, {QStringLiteral("Rx_kn"), react(0)}, {QStringLiteral("Ry_kn"), react(1)},
+                                           {QStringLiteral("Rz_kn"), react(2)}, {QStringLiteral("Mx_knm"), react(3)}, {QStringLiteral("My_knm"), react(4)}, {QStringLiteral("Mz_knm"), react(5)}}
+                             : QJsonObject{{QStringLiteral("node"), n.id}, {QStringLiteral("support"), n.support}, {QStringLiteral("Rx_kn"), react(0)}, {QStringLiteral("Ry_kn"), react(1)},
+                                           {QStringLiteral("Mz_knm"), react(2)}});
     }
 
     QJsonArray membersOut;
-    double gMmax = 0.0, gQmax = 0.0, gNmax = 0.0, gDeflMax = 0.0;
-    double gSigMax = 0.0, gTauMax = 0.0, gSigEqMax = 0.0;
-    double gStrUtilMax = 0.0, gDeflUtilMax = 0.0;
-
+    double gM = 0.0, gQ = 0.0, gN = 0.0, gDefl = 0.0, gSigma = 0.0, gTau = 0.0, gEq = 0.0, gStrength = 0.0, gBend = 0.0;
+    bool anyStress = false;
+    QStringList squeezed;
     for (size_t mi = 0; mi < members.size(); ++mi) {
-        const auto& m = members[mi];
-        const auto& mm = sol.memberMetrics[mi];
-        const double mAbs = std::max({std::fabs(mm.mzMax), std::fabs(mm.mzMin), std::fabs(mm.myMax), std::fabs(mm.myMin)});
-        const double qAbs = std::max({std::fabs(mm.qyMax), std::fabs(mm.qyMin), std::fabs(mm.qzMax), std::fabs(mm.qzMin)});
-        const double nAbs = std::max(std::fabs(mm.nMax), std::fabs(mm.nMin));
-        gMmax = std::max(gMmax, mAbs);
-        gQmax = std::max(gQmax, qAbs);
-        gNmax = std::max(gNmax, nAbs);
-        gDeflMax = std::max(gDeflMax, mm.maxDeflMm);
-        gSigMax = std::max(gSigMax, mm.sigmaMaxMpa);
-        gTauMax = std::max(gTauMax, mm.tauMaxMpa);
-        gSigEqMax = std::max(gSigEqMax, mm.sigmaEqMaxMpa);
-        gStrUtilMax = std::max(gStrUtilMax, mm.strengthUtil);
-        gDeflUtilMax = std::max(gDeflUtilMax, mm.deflUtil);
-
-        membersOut.append(QJsonObject{
+        const FeaMember& m = members[mi];
+        const FeaSolveOutput::MemberMetrics& mm = sol.memberMetrics[mi];
+        gM = std::max({gM, mm.mzMax, -mm.mzMin, mm.myMax, -mm.myMin});
+        gQ = std::max({gQ, mm.qyMax, -mm.qyMin, mm.qzMax, -mm.qzMin});
+        gN = std::max({gN, mm.nMax, -mm.nMin});
+        gDefl = std::max(gDefl, mm.maxDeflMm);
+        gBend = std::max(gBend, mm.deflUtil);
+        if (m.stressKnown) {
+            anyStress = true;
+            gSigma = std::max(gSigma, mm.sigmaMaxMpa);
+            gTau = std::max(gTau, mm.tauMaxMpa);
+            gEq = std::max(gEq, mm.sigmaEqMaxMpa);
+            gStrength = std::max(gStrength, mm.strengthUtil);
+            if (mm.strengthUtil > 1.0 + 1e-9) {
+                breach(r, QStringLiteral("Стержень %1 (%2): прочность не обеспечена, σэкв = %3 МПа больше Ry·γc = %4 МПа.")
+                              .arg(m.id, m.profileName).arg(roundDec(mm.sigmaEqMaxMpa, 1)).arg(roundDec(m.RyPa * m.gammaC / 1e6, 1)));
+            }
+        }
+        if (mm.deflUtil > 1.0 + 1e-9) {
+            breach(r, QStringLiteral("Стержень %1 (%2): прогиб %3 мм больше предела L/%4 = %5 мм.")
+                          .arg(m.id, m.profileName).arg(roundDec(mm.spanDeflMm, 2)).arg(deflLimitRatio).arg(roundDec(mm.spanLengthM * 1000.0 / deflLimitRatio, 2)));
+        }
+        double slenderness = 0.0;
+        const double iMin = m.Iy > 0.0 ? std::min(m.Iy, m.Iz) : m.Iz;
+        if (mm.nMin < -1e-3) {
+            if (iMin > 0.0) slenderness = m.L / std::sqrt(iMin / m.A);
+            squeezed.append(iMin > 0.0 ? QStringLiteral("%1 (N = %2 кН, λ = %3)").arg(m.id).arg(roundDec(mm.nMin, 1)).arg(roundDec(slenderness, 0))
+                                       : QStringLiteral("%1 (N = %2 кН)").arg(m.id).arg(roundDec(mm.nMin, 1)));
+        }
+        const auto stress = [&](double v, int digits) { return m.stressKnown ? QJsonValue(roundDec(v, digits)) : QJsonValue(); };
+        QJsonObject out{
             {QStringLiteral("id"), m.id},
             {QStringLiteral("length_m"), roundDec(m.L, 4)},
             {QStringLiteral("selected_profile"), m.profileName},
+            {QStringLiteral("auto_selected"), m.autoSection},
             {QStringLiteral("N_max_kn"), roundDec(mm.nMax, 3)},
             {QStringLiteral("N_min_kn"), roundDec(mm.nMin, 3)},
             {QStringLiteral("Qy_max_kn"), roundDec(mm.qyMax, 3)},
@@ -2337,43 +2073,55 @@ AiCalcResult AiSystemSolvers::solveFrameBeamFea(const QJsonObject& inputs,
             {QStringLiteral("Qz_max_kn"), roundDec(mm.qzMax, 3)},
             {QStringLiteral("Qz_min_kn"), roundDec(mm.qzMin, 3)},
             {QStringLiteral("Mx_max_knm"), roundDec(mm.mxMax, 3)},
+            {QStringLiteral("Mx_min_knm"), roundDec(mm.mxMin, 3)},
             {QStringLiteral("My_max_knm"), roundDec(mm.myMax, 3)},
+            {QStringLiteral("My_min_knm"), roundDec(mm.myMin, 3)},
             {QStringLiteral("Mz_max_knm"), roundDec(mm.mzMax, 3)},
             {QStringLiteral("Mz_min_knm"), roundDec(mm.mzMin, 3)},
             {QStringLiteral("max_deflection_mm"), roundDec(mm.maxDeflMm, 4)},
+            {QStringLiteral("span_length_m"), roundDec(mm.spanLengthM, 4)},
+            {QStringLiteral("span_deflection_mm"), roundDec(mm.spanDeflMm, 4)},
             {QStringLiteral("deflection_ratio"), roundDec(mm.deflRatio, 6)},
-            {QStringLiteral("sigma_max_mpa"), roundDec(mm.sigmaMaxMpa, 2)},
-            {QStringLiteral("tau_max_mpa"), roundDec(mm.tauMaxMpa, 2)},
-            {QStringLiteral("sigma_eq_max_mpa"), roundDec(mm.sigmaEqMaxMpa, 2)},
-            {QStringLiteral("strength_utilization"), roundDec(mm.strengthUtil, 3)},
+            {QStringLiteral("sigma_max_mpa"), stress(mm.sigmaMaxMpa, 2)},
+            {QStringLiteral("tau_max_mpa"), stress(mm.tauMaxMpa, 2)},
+            {QStringLiteral("sigma_eq_max_mpa"), stress(mm.sigmaEqMaxMpa, 2)},
+            {QStringLiteral("strength_utilization"), stress(mm.strengthUtil, 3)},
             {QStringLiteral("deflection_utilization"), roundDec(mm.deflUtil, 3)},
             {QStringLiteral("diagram"), mm.diagramPoints}
-        });
+        };
+        if (slenderness > 0.0) out.insert(QStringLiteral("slenderness"), roundDec(slenderness, 1));
+        membersOut.append(out);
+    }
+    if (!noFit.isEmpty()) {
+        breach(r, QStringLiteral("Автоподбор: в каталоге %1 нет профиля, который проходит для стержней %2; показан самый тяжёлый.").arg(catalog, noFit.join(QStringLiteral(", "))));
+    }
+    if (!squeezed.isEmpty()) {
+        r.warnings.append(QStringLiteral("Сжатые стержни: %1. Их устойчивость не проверена.").arg(squeezed.join(QStringLiteral("; "))));
     }
 
-    r.outputs.insert(QStringLiteral("M_max_knm"), roundDec(gMmax, 3));
-    r.outputUnits.insert(QStringLiteral("M_max_knm"), QStringLiteral("kN*m"));
-    r.outputs.insert(QStringLiteral("Q_max_kn"), roundDec(gQmax, 3));
-    r.outputUnits.insert(QStringLiteral("Q_max_kn"), QStringLiteral("kN"));
-    r.outputs.insert(QStringLiteral("N_max_kn"), roundDec(gNmax, 3));
-    r.outputUnits.insert(QStringLiteral("N_max_kn"), QStringLiteral("kN"));
-    r.outputs.insert(QStringLiteral("max_deflection_mm"), roundDec(gDeflMax, 4));
-    r.outputUnits.insert(QStringLiteral("max_deflection_mm"), QStringLiteral("mm"));
-    r.outputs.insert(QStringLiteral("sigma_max_mpa"), roundDec(gSigMax, 2));
-    r.outputUnits.insert(QStringLiteral("sigma_max_mpa"), QStringLiteral("MPa"));
-    r.outputs.insert(QStringLiteral("tau_max_mpa"), roundDec(gTauMax, 2));
-    r.outputUnits.insert(QStringLiteral("tau_max_mpa"), QStringLiteral("MPa"));
-    r.outputs.insert(QStringLiteral("sigma_eq_max_mpa"), roundDec(gSigEqMax, 2));
-    r.outputUnits.insert(QStringLiteral("sigma_eq_max_mpa"), QStringLiteral("MPa"));
-    r.outputs.insert(QStringLiteral("max_strength_utilization"), roundDec(gStrUtilMax, 3));
-    r.outputUnits.insert(QStringLiteral("max_strength_utilization"), QStringLiteral("1"));
-    r.outputs.insert(QStringLiteral("max_deflection_utilization"), roundDec(gDeflUtilMax, 3));
-    r.outputUnits.insert(QStringLiteral("max_deflection_utilization"), QStringLiteral("1"));
+    setOut(r, "M_max_knm", gM, 3, "kN*m");
+    setOut(r, "Q_max_kn", gQ, 3, "kN");
+    setOut(r, "N_max_kn", gN, 3, "kN");
+    setOut(r, "max_deflection_mm", gDefl, 4, "mm");
+    if (anyStress) {
+        setOut(r, "sigma_max_mpa", gSigma, 2, "MPa");
+        setOut(r, "tau_max_mpa", gTau, 2, "MPa");
+        setOut(r, "sigma_eq_max_mpa", gEq, 2, "MPa");
+        setOut(r, "max_strength_utilization", gStrength, 3, "1");
+    }
+    setOut(r, "max_deflection_utilization", gBend, 3, "1");
 
-    const bool balanced = (sol.eqMaxResidual < 1e-3);
+    const bool balanced = sol.eqMaxResidual < 1e-3 * std::max(1.0, 1e-3 * (gQ + gN + gM));
+    if (!balanced) breach(r, QStringLiteral("Равновесие не сошлось: остаток %1 кН. Результатом пользоваться нельзя.").arg(sol.eqMaxResidual));
+    assumptions.append(QStringLiteral("Линейно-упругий расчёт по недеформированной схеме. Нагрузки взяты как заданы: собственный вес стержней и коэффициенты надёжности не добавлены."));
+    assumptions.append(QStringLiteral("Прогиб пролёта сравнивается с L/%1 от его хорды; консоль — от закреплённого конца, с её вылетом.").arg(deflLimitRatio));
+    assumptions.append(QStringLiteral("Нагрузка на стержень в глобальных осях задаётся на метр его длины, а не проекции."));
     r.details = QJsonObject{
         {QStringLiteral("dimension"), is3d ? QStringLiteral("3d") : QStringLiteral("2d")},
         {QStringLiteral("dof_count"), static_cast<int>(nodes.size()) * dpn},
+        {QStringLiteral("assumptions"), QJsonArray::fromStringList(assumptions)},
+        {QStringLiteral("not_checked"), QStringLiteral("устойчивость (общая, плоской формы изгиба, местная), узлы и соединения, расчёт второго порядка, усталость, "
+                                                       "горизонтальные перемещения узлов рамы, прогиб фермы в целом")},
         {QStringLiteral("displacements"), dispArr},
         {QStringLiteral("reactions"), reactArr},
         {QStringLiteral("members"), membersOut},
@@ -2391,6 +2139,10 @@ AiCalcResult AiSystemSolvers::solveFrameBeamFea(const QJsonObject& inputs,
     };
     return r;
 }
+
+// ============================================================================
+// PART 2 (public): tolerance chains
+// ============================================================================
 
 AiCalcResult AiSystemSolvers::solveMechanicalToleranceChain(const QJsonObject& inputs,
                                                             const AiCalcProfile& profile,

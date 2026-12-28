@@ -101,6 +101,8 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiBcfIssueExporter.h
     src/core/engineering/AiCalcInputReader.h
     src/core/engineering/AiCalcRegistry.h
+    src/core/engineering/AiEngineeringTables.h
+    src/core/engineering/AiIso286.h
     src/core/engineering/AiEngineeringSolver.h
     src/core/engineering/AiCrossSourceLinker.h
     src/core/engineering/AiIfc2dSlicer.h
@@ -238,6 +240,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiBcfIssueExporter.cpp
     src/core/engineering/AiCalcInputReader.cpp
     src/core/engineering/AiCalcRegistry.cpp
+    src/core/engineering/AiIso286.cpp
     src/core/engineering/AiEngineeringSolver.cpp
     src/core/engineering/AiCrossSourceLinker.cpp
     src/core/engineering/AiIfc2dSlicer.cpp
