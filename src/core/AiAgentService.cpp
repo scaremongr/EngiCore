@@ -2847,7 +2847,8 @@ QJsonObject execRunEngineeringCalcTool(const QJsonObject &arguments)
             || k == QLatin1String("calc_profile")
             || k == QLatin1String("inputs")
             || k == QLatin1String("params")
-            || k == QLatin1String("input_sources")) {
+            || k == QLatin1String("input_sources")
+            || k.startsWith(QLatin1Char('_'))) { // stamped by executeTool() itself
             continue;
         }
         if (!inputs.contains(k)) {
