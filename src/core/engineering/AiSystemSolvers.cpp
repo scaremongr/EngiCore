@@ -3438,7 +3438,7 @@ AiCalcResult AiSystemSolvers::solveElectricalDistributionTree(const QJsonObject&
         {QStringLiteral("id"), symbolId[0]},
         {QStringLiteral("symbol"), QStringLiteral("transformer")},
         {QStringLiteral("tag"), tree[0].id},
-        {QStringLiteral("label"), tree[0].name},
+        {QStringLiteral("label"), tree[0].name == tree[0].id ? QString() : tree[0].name},
         {QStringLiteral("level"), 0}
     };
     if (trKva > 0.0) sourceSymbol.insert(QStringLiteral("rating"), QStringLiteral("%1 кВА").arg(roundDec(trKva, 1)));
@@ -3485,6 +3485,8 @@ AiCalcResult AiSystemSolvers::solveElectricalDistributionTree(const QJsonObject&
         const size_t parent = static_cast<size_t>(en.parentIdx);
         level[i] = level[parent] + 2;
         const bool isPanel = en.kind == QLatin1String("panel");
+        // The tag already shows the id: a name is added only when there is one.
+        const QString ownName = en.name == en.id ? QString() : en.name + QLatin1Char(' ');
         const QString breakerId = drawingId(QStringLiteral("QF_%1").arg(en.id));
         symbolId[i] = drawingId(isPanel ? QStringLiteral("BUS_%1").arg(en.id) : en.id);
         const QString breaker = QStringLiteral("%1%2А").arg(en.mcbCurve).arg(en.inA);
@@ -3507,7 +3509,7 @@ AiCalcResult AiSystemSolvers::solveElectricalDistributionTree(const QJsonObject&
                 {QStringLiteral("id"), symbolId[i]},
                 {QStringLiteral("symbol"), QStringLiteral("busbar")},
                 {QStringLiteral("tag"), en.id},
-                {QStringLiteral("label"), QStringLiteral("%1 (P=%2кВт, Iк3=%3кА)").arg(en.name).arg(roundDec(en.pKw, 1)).arg(roundDec(en.ik3Ka, 2))},
+                {QStringLiteral("label"), QStringLiteral("%1(P=%2кВт, Iк3=%3кА)").arg(ownName).arg(roundDec(en.pKw, 1)).arg(roundDec(en.ik3Ka, 2))},
                 {QStringLiteral("taps"), std::max(1, static_cast<int>(en.children.size()))},
                 {QStringLiteral("level"), level[i]}
             });
@@ -3520,14 +3522,14 @@ AiCalcResult AiSystemSolvers::solveElectricalDistributionTree(const QJsonObject&
                 {QStringLiteral("id"), symbolId[i]},
                 {QStringLiteral("symbol"), isMotor ? QStringLiteral("motor") : QStringLiteral("load")},
                 {QStringLiteral("tag"), en.id},
-                {QStringLiteral("label"), QStringLiteral("%1 (%2кВт, %3А)").arg(en.name).arg(roundDec(en.pKw, 1)).arg(roundDec(en.ibA, 1))},
+                {QStringLiteral("label"), QStringLiteral("%1(%2кВт, %3А)").arg(ownName).arg(roundDec(en.pKw, 1)).arg(roundDec(en.ibA, 1))},
                 {QStringLiteral("level"), level[i]}
             });
         }
         sgConns.append(QJsonObject{
             {QStringLiteral("from"), breakerId + QStringLiteral(".out")},
             {QStringLiteral("to"), symbolId[i] + QStringLiteral(".in")},
-            {QStringLiteral("label"), QStringLiteral("%1 L=%2м ΔU=%3%").arg(en.cable()).arg(roundDec(en.lengthM, 1)).arg(roundDec(en.cumDuPct, 2))}
+            {QStringLiteral("label"), QStringLiteral("%1 L=%2м ΣΔU=%3%").arg(en.cable()).arg(roundDec(en.lengthM, 1)).arg(roundDec(en.cumDuPct, 2))}
         });
         sgRows.append(QJsonArray{
             QString::number(k),
