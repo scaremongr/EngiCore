@@ -6452,8 +6452,12 @@ void tst_AiCore::testDeliverablesSlotRegistryAndGoldenReplay()
     QStandardPaths::setTestModeEnabled(true);
     auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
 
-    const QString fixturePath = QDir(QStringLiteral(QT_TESTCASE_BUILDDIR))
+    QString fixturePath = QFileInfo(QString::fromUtf8(__FILE__)).dir()
         .filePath(QStringLiteral("fixtures/ux_regressions/ten_turn_deliverable_replay.json"));
+    if (!QFileInfo::exists(fixturePath)) {
+        fixturePath = QDir(QStringLiteral(QT_TESTCASE_BUILDDIR))
+            .filePath(QStringLiteral("fixtures/ux_regressions/ten_turn_deliverable_replay.json"));
+    }
     QFile fxFile(fixturePath);
     QVERIFY2(fxFile.open(QIODevice::ReadOnly), qPrintable(QStringLiteral("Missing fixture: %1").arg(fixturePath)));
     QString fxRaw = QString::fromUtf8(fxFile.readAll());
