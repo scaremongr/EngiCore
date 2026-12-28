@@ -8,7 +8,10 @@ param(
     [string[]]$Scenario = @('All'),
     [string]$BuildDir = '',
     [string]$OutDir = '',
-    [string]$QtRoot = 'C:\Qt\6.9.1\msvc2022_64',
+    [string]$QtRoot = 'C:\Qt\6.10.1\msvc2022_64',
+    [string]$DwgCore = '',
+    [string]$VProjectDir = '',
+    [switch]$GuiSmoke,
     [string[]]$RequireLevels = @('Contracts'),
     [int]$Seed = 20261228
 )
@@ -36,12 +39,31 @@ $levelResults = [ordered]@{}
 $checks = New-Object 'System.Collections.Generic.List[object]'
 $missingSources = New-Object 'System.Collections.Generic.List[object]'
 
+function Resolve-PythonExe {
+    foreach ($cand in @('python3', 'python')) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    throw 'Neither python3 nor python found in PATH'
+}
+$PythonExe = Resolve-PythonExe
+
+$ResolvedDwgCore = $DwgCore
+if (-not $ResolvedDwgCore) {
+    foreach ($cand in @(
+        (Join-Path $root 'dwg_core\bin\Release\net48\AiDwgCore.exe'),
+        (Join-Path $root 'dwg_core\bin\Release\AiDwgCore.exe')
+    )) {
+        if (Test-Path -LiteralPath $cand) { $ResolvedDwgCore = $cand; break }
+    }
+}
+
 function Invoke-LoggedPython {
     param([string]$ScriptPath, [string[]]$ArgsList, [string]$LogFile)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $output = & python3 $ScriptPath @ArgsList 2>&1
+    $output = & $PythonExe $ScriptPath @ArgsList 2>&1
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = $prev
     $sw.Stop()
@@ -157,12 +179,72 @@ foreach ($lvl in $allLevels) {
             }
         }
         'QTest' {
-            $exe = if ($BuildDir) { Join-Path $BuildDir 'bin\Release\AiCoreTests.exe' } else { Join-Path $root 'build_cmake\bin\Release\AiCoreTests.exe' }
+            $exe = if ($BuildDir) {
+                $cand1 = Join-Path $BuildDir 'AiCoreTests.exe'
+                $cand2 = Join-Path $BuildDir 'bin\Release\AiCoreTests.exe'
+                if (Test-Path -LiteralPath $cand1) { $cand1 } else { $cand2 }
+            } else {
+                Join-Path $root 'build_cmake\bin\Release\AiCoreTests.exe'
+            }
+            $log = Join-Path $OutDir 'qtest_w7.log'
             if (-not (Test-Path -LiteralPath $exe)) {
                 $levelResults[$lvl] = [ordered]@{ status = 'BLOCKED'; mandatory = $isMandatory; reason = "AiCoreTests.exe not found at $exe"; duration_ms = 0 }
                 $missingSources.Add([ordered]@{ source = 'AiCoreTests.exe'; reason = "Not built at $exe" })
             } else {
-                $levelResults[$lvl] = [ordered]@{ status = 'NOT RUN'; mandatory = $isMandatory; reason = 'GitLab baseline 4 tests unavailable on GitHub main; run targeted QTest explicitly'; duration_ms = 0 }
+                $prevPath = $env:PATH
+                $prevQpa = $env:QT_QPA_PLATFORM
+                $prevFontDir = $env:QT_QPA_FONTDIR
+                $prevDwg = $env:AICORE_DWG_CORE
+                $prevTel = $env:AICORE_TELEMETRY_PATH
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                try {
+                    $qtBin = Join-Path $QtRoot 'bin'
+                    $env:PATH = "$qtBin;$prevPath"
+                    $env:QT_QPA_PLATFORM = 'offscreen'
+                    $env:QT_QPA_FONTDIR = 'C:\Windows\Fonts'
+                    if ($ResolvedDwgCore) { $env:AICORE_DWG_CORE = $ResolvedDwgCore }
+                    $telDir = Join-Path $OutDir 'telemetry'
+                    New-Item -ItemType Directory -Path $telDir -Force | Out-Null
+                    $env:AICORE_TELEMETRY_PATH = Join-Path $telDir 'qtest_flight.jsonl'
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    $testArgs = @(
+                        'testUserJourneyStartupPreviewAndTenIterations',
+                        'testDeliverablesSlotRegistryAndGoldenReplay',
+                        'testLiveDwgBuildNoGuiFreezeAndTelemetry',
+                        'testVisionWiringAndUnifiedScenarios',
+                        'testW7TelemetryPipelineTel01To08',
+                        'testIteration8PromptsTelemetryAndAutocadHang',
+                        '-o', "$log,txt"
+                    )
+                    $out = & $exe @testArgs 2>&1
+                    $rc = $LASTEXITCODE
+                    $ErrorActionPreference = $prevEap
+                } finally {
+                    $env:PATH = $prevPath
+                    $env:QT_QPA_PLATFORM = $prevQpa
+                    $env:QT_QPA_FONTDIR = $prevFontDir
+                    $env:AICORE_DWG_CORE = $prevDwg
+                    $env:AICORE_TELEMETRY_PATH = $prevTel
+                    $sw.Stop()
+                }
+                $totalsLine = ''
+                if (Test-Path -LiteralPath $log) {
+                    $totalsLine = (Get-Content -LiteralPath $log -Encoding UTF8 | Select-String '^Totals:' | Select-Object -Last 1).Line
+                }
+                $st = if ($rc -eq 0) { 'PASS' } else { 'FAIL' }
+                $obs = if ($totalsLine) { $totalsLine } else { "exit=$rc" }
+                $levelResults[$lvl] = [ordered]@{ status = $st; mandatory = $isMandatory; reason = $obs; duration_ms = [int]$sw.ElapsedMilliseconds }
+                $checks.Add([ordered]@{
+                    check_id = 'W7-1-qtest-suite'
+                    level = 'QTest'
+                    expected = '4 baseline UX/DWG/Vision QTests + TEL-01..08 + telemetry/hang QTest pass'
+                    observed = $obs
+                    status = $st
+                    duration_ms = [int]$sw.ElapsedMilliseconds
+                    evidence_refs = @('qtest_w7.log')
+                    uncovered_levels = @('Live-GUI-Input')
+                })
             }
         }
         'Gui' {
@@ -171,12 +253,26 @@ foreach ($lvl in $allLevels) {
                 $levelResults[$lvl] = [ordered]@{ status = 'NOT RUN'; mandatory = $isMandatory; reason = 'qa/gui/run_gui_pqa.py not yet integrated'; duration_ms = 0 }
                 $missingSources.Add([ordered]@{ source = 'qa/gui/run_gui_pqa.py'; reason = 'Not present in checkout' })
             } else {
+                $guiOutDir = Join-Path $OutDir 'gui_run'
+                New-Item -ItemType Directory -Path $guiOutDir -Force | Out-Null
                 $log = Join-Path $OutDir 'gui_pqa.log'
-                $argsList = @('--out-dir', $OutDir)
+                $argsList = @('--out-dir', $guiOutDir, '--qt-bin', (Join-Path $QtRoot 'bin'))
                 if ($BuildDir) { $argsList += @('--build-dir', $BuildDir) }
+                if ($ResolvedDwgCore) { $argsList += @('--dwg-core', $ResolvedDwgCore) }
+                if ($GuiSmoke) { $argsList += @('--smoke-test', '--skip-first-run') }
                 $r = Invoke-LoggedPython -ScriptPath $script -ArgsList $argsList -LogFile $log
                 $st = if ($r.ExitCode -eq 0) { 'PASS' } elseif ($r.ExitCode -eq 2) { 'BLOCKED' } else { 'FAIL' }
                 $levelResults[$lvl] = [ordered]@{ status = $st; mandatory = $isMandatory; reason = $r.Output; duration_ms = $r.DurationMs }
+                $checks.Add([ordered]@{
+                    check_id = 'W7-2-gui-uia'
+                    level = 'Gui'
+                    expected = 'Live AiEngineer.exe UIA startup, screenshot, restart & telemetry checks pass'
+                    observed = "exit=$($r.ExitCode); smoke=$GuiSmoke"
+                    status = $st
+                    duration_ms = $r.DurationMs
+                    evidence_refs = @('gui_pqa.log')
+                    uncovered_levels = if ($GuiSmoke) { @('Interactive-PQA-01-02-03-05') } else { @() }
+                })
             }
         }
     }
@@ -218,6 +314,25 @@ Get-ChildItem -LiteralPath $OutDir -Recurse -File | Where-Object { $_.Name -ne '
     })
 }
 
+$vprojectSha = 'unavailable'
+$vpCandidate = if ($VProjectDir) { $VProjectDir } elseif (Test-Path -LiteralPath 'C:\2_WORK\vproject-w7') { 'C:\2_WORK\vproject-w7' } else { '' }
+if ($vpCandidate -and (Test-Path -LiteralPath $vpCandidate)) {
+    $vpOut = (& git -C $vpCandidate rev-parse --short HEAD 2>$null | Out-String).Trim()
+    if ($vpOut) { $vprojectSha = $vpOut }
+}
+$artHashes = [ordered]@{}
+foreach ($pair in @(
+    @{ k = 'AiCore.dll'; p = (Join-Path $root 'build_cmake\bin\Release\AiCore.dll') },
+    @{ k = 'AiCoreUi.dll'; p = (Join-Path $root 'build_cmake\bin\Release\AiCoreUi.dll') },
+    @{ k = 'AiCoreTests.exe'; p = (Join-Path $root 'build_cmake\bin\Release\AiCoreTests.exe') },
+    @{ k = 'AiEngineer.exe'; p = (Join-Path $root 'build_cmake\bin\Release\AiEngineer.exe') },
+    @{ k = 'AiDwgCore.exe'; p = $ResolvedDwgCore }
+)) {
+    if ($pair.p -and (Test-Path -LiteralPath $pair.p)) {
+        $artHashes[$pair.k] = (Get-FileHash -LiteralPath $pair.p -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+}
+
 $manifestObj = [ordered]@{
     schema_version = 1
     qa_run_id = $runId
@@ -227,9 +342,9 @@ $manifestObj = [ordered]@{
         aicore_sha = if ($aicoreSha) { $aicoreSha } else { 'unknown' }
         aicore_branch = if ($aicoreBranch) { $aicoreBranch } else { 'unknown' }
         aicore_dirty = [bool](& git -C $root status --short 2>$null)
-        vproject_sha = 'unavailable'
+        vproject_sha = $vprojectSha
     }
-    artifacts_hashes = [ordered]@{}
+    artifacts_hashes = $artHashes
     data_profile = 'synthetic'
     environment = [ordered]@{
         os = [Environment]::OSVersion.VersionString
