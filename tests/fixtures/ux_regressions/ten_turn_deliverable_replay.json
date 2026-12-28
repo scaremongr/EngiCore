@@ -1,0 +1,124 @@
+{
+  "name": "ten_turn_deliverable_replay",
+  "description": "Golden UX regression fixture reproducing 10 realistic multi-turn editing, renaming, Python script rewriting, PDF conversion, composite album + auxiliary page_pdfs, and distinct sibling drawings.",
+  "turns": [
+    {
+      "turn": 1,
+      "tool": "build_gost_docx",
+      "args": { "title": "Пояснительная записка", "output_path": "${DIR}/draft_a1b2c3.docx" },
+      "create_files": ["draft_a1b2c3.docx"],
+      "result": { "ok": true, "result": { "output_path": "${DIR}/draft_a1b2c3.docx" } }
+    },
+    {
+      "turn": 2,
+      "tool": "edit_word_document",
+      "args": { "file_path": "${DIR}/draft_a1b2c3.docx", "output_path": "${DIR}/report_v2.docx" },
+      "create_files": ["report_v2.docx"],
+      "result": { "ok": true, "result": { "output_path": "${DIR}/report_v2.docx" } }
+    },
+    {
+      "turn": 3,
+      "tool": "run_python_script",
+      "args": { "code": "doc = Document('${DIR}/report_v2.docx')\ndoc.save('${DIR}/report_py_patched.docx')" },
+      "create_files": ["report_py_patched.docx"],
+      "result": { "ok": true, "result": { "output_path": "${DIR}/report_py_patched.docx" } }
+    },
+    {
+      "turn": 4,
+      "tool": "build_gost_docx",
+      "args": { "deliverable_slot_id": "doc_1", "title": "ПЗ раздел КР", "output_path": "${DIR}/ПЗ_раздел_КР_Итог.docx" },
+      "create_files": ["ПЗ_раздел_КР_Итог.docx"],
+      "result": { "ok": true, "result": { "output_path": "${DIR}/ПЗ_раздел_КР_Итог.docx" } }
+    },
+    {
+      "turn": 5,
+      "tool": "convert_word_to_pdf",
+      "args": { "docx_path": "${DIR}/ПЗ_раздел_КР_Итог.docx", "output_path": "${DIR}/ПЗ_v1.pdf" },
+      "create_files": ["ПЗ_v1.pdf"],
+      "result": { "ok": true, "result": { "pdf_output_path": "${DIR}/ПЗ_v1.pdf" } }
+    },
+    {
+      "turn": 6,
+      "steps": [
+        {
+          "tool": "edit_word_document",
+          "args": { "file_path": "${DIR}/ПЗ_раздел_КР_Итог.docx", "output_path": "${DIR}/ПЗ_раздел_КР_финал.docx" },
+          "create_files": ["ПЗ_раздел_КР_финал.docx"],
+          "result": { "ok": true, "result": { "output_path": "${DIR}/ПЗ_раздел_КР_финал.docx" } }
+        },
+        {
+          "tool": "convert_word_to_pdf",
+          "args": { "docx_path": "${DIR}/ПЗ_раздел_КР_финал.docx", "output_path": "${DIR}/Совсем_Другое_Имя.pdf" },
+          "create_files": ["Совсем_Другое_Имя.pdf"],
+          "result": { "ok": true, "result": { "pdf_output_path": "${DIR}/Совсем_Другое_Имя.pdf" } }
+        }
+      ]
+    },
+    {
+      "turn": 7,
+      "tool": "publish_dwg_album",
+      "args": { "project_id": 42, "section": "АР" },
+      "create_files": ["album_1111aaaa.pdf", "page_1.pdf", "page_2.pdf", "page_3.pdf", "page_4.pdf"],
+      "result": {
+        "ok": true,
+        "result": {
+          "album_pdf_path": "${DIR}/album_1111aaaa.pdf",
+          "page_pdfs": [
+            "${DIR}/page_1.pdf",
+            "${DIR}/page_2.pdf",
+            "${DIR}/page_3.pdf",
+            "${DIR}/page_4.pdf"
+          ]
+        }
+      }
+    },
+    {
+      "turn": 8,
+      "tool": "publish_dwg_album",
+      "args": { "project_id": 42, "section": "АР" },
+      "create_files": ["album_9999ffff.pdf", "page_1_v2.pdf", "page_2_v2.pdf"],
+      "result": {
+        "ok": true,
+        "result": {
+          "album_pdf_path": "${DIR}/album_9999ffff.pdf",
+          "page_pdfs": [
+            "${DIR}/page_1_v2.pdf",
+            "${DIR}/page_2_v2.pdf"
+          ]
+        }
+      }
+    },
+    {
+      "turn": 9,
+      "steps": [
+        {
+          "tool": "build_dwg_drawing",
+          "args": { "name": "План 1 этажа", "output_path": "${DIR}/floor_1.dwg" },
+          "create_files": ["floor_1.dwg"],
+          "result": { "ok": true, "result": { "output_path": "${DIR}/floor_1.dwg" } }
+        },
+        {
+          "tool": "build_dwg_drawing",
+          "args": { "name": "План 2 этажа", "output_path": "${DIR}/floor_2.dwg" },
+          "create_files": ["floor_2.dwg"],
+          "result": { "ok": true, "result": { "output_path": "${DIR}/floor_2.dwg" } }
+        }
+      ]
+    },
+    {
+      "turn": 10,
+      "tool": "build_gost_docx",
+      "args": { "title": "Ведомость объёмов работ", "output_path": "${DIR}/Ведомость_объёмов.docx" },
+      "create_files": ["Ведомость_объёмов.docx"],
+      "result": { "ok": true, "result": { "output_path": "${DIR}/Ведомость_объёмов.docx" } }
+    }
+  ],
+  "expected_final_files": [
+    "ПЗ_раздел_КР_финал.docx",
+    "Ведомость_объёмов.docx",
+    "Совсем_Другое_Имя.pdf",
+    "album_9999ffff.pdf",
+    "floor_1.dwg",
+    "floor_2.dwg"
+  ]
+}

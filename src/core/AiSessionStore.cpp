@@ -926,6 +926,73 @@ void AiSessionStore::loadWorkflowUsage(QHash<QString, int> &countsOut, QHash<QSt
     s.endGroup();
 }
 
+void AiSessionStore::loadWorkflowPreferences(QSet<QString> &pinnedIdsOut,
+                                             QSet<QString> &unpinnedIdsOut,
+                                             QSet<QString> &hiddenIdsOut)
+{
+    pinnedIdsOut.clear();
+    unpinnedIdsOut.clear();
+    hiddenIdsOut.clear();
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
+    s.beginGroup(QStringLiteral("workflowPrefs"));
+    for (const QString &id : s.value(QStringLiteral("pinned")).toStringList()) {
+        if (!id.trimmed().isEmpty()) pinnedIdsOut.insert(id.trimmed());
+    }
+    for (const QString &id : s.value(QStringLiteral("unpinned")).toStringList()) {
+        if (!id.trimmed().isEmpty()) unpinnedIdsOut.insert(id.trimmed());
+    }
+    for (const QString &id : s.value(QStringLiteral("hidden")).toStringList()) {
+        if (!id.trimmed().isEmpty()) hiddenIdsOut.insert(id.trimmed());
+    }
+    s.endGroup();
+}
+
+void AiSessionStore::setWorkflowPinned(const QString &workflowId, bool pinned)
+{
+    const QString id = workflowId.trimmed();
+    if (id.isEmpty()) return;
+    QSet<QString> pinnedIds, unpinnedIds, hiddenIds;
+    loadWorkflowPreferences(pinnedIds, unpinnedIds, hiddenIds);
+    if (pinned) {
+        pinnedIds.insert(id);
+        unpinnedIds.remove(id);
+    } else {
+        pinnedIds.remove(id);
+        unpinnedIds.insert(id);
+    }
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
+    s.beginGroup(QStringLiteral("workflowPrefs"));
+    s.setValue(QStringLiteral("pinned"), QStringList(pinnedIds.cbegin(), pinnedIds.cend()));
+    s.setValue(QStringLiteral("unpinned"), QStringList(unpinnedIds.cbegin(), unpinnedIds.cend()));
+    s.endGroup();
+    s.sync();
+}
+
+void AiSessionStore::setWorkflowHidden(const QString &workflowId, bool hidden)
+{
+    const QString id = workflowId.trimmed();
+    if (id.isEmpty()) return;
+    QSet<QString> pinnedIds, unpinnedIds, hiddenIds;
+    loadWorkflowPreferences(pinnedIds, unpinnedIds, hiddenIds);
+    if (hidden) {
+        hiddenIds.insert(id);
+        pinnedIds.remove(id);
+        unpinnedIds.remove(id);
+    } else {
+        hiddenIds.remove(id);
+    }
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
+    s.beginGroup(QStringLiteral("workflowPrefs"));
+    s.setValue(QStringLiteral("hidden"), QStringList(hiddenIds.cbegin(), hiddenIds.cend()));
+    s.setValue(QStringLiteral("pinned"), QStringList(pinnedIds.cbegin(), pinnedIds.cend()));
+    s.setValue(QStringLiteral("unpinned"), QStringList(unpinnedIds.cbegin(), unpinnedIds.cend()));
+    s.endGroup();
+    s.sync();
+}
+
 QStringList AiSessionStore::rankQuickStartIds(const QStringList &candidateIds,
                                               const QHash<QString, int> &counts,
                                               const QHash<QString, qint64> &lastUsed,

@@ -40,6 +40,10 @@ struct AiChatFileCard {
     int versionNum = 0;      // 1, 2, 3... when regenerated across turns
     bool isInput = false;    // the tool only read this file: a link to it is fine, a result it is not
     bool superseded = false; // true when a newer version of the same deliverable exists later in the chat
+    QString sourceInputPath; // Canonical path of the input document this file was derived/edited from (cross-turn lineage)
+    QString slotId;          // Authoritative AiSessionDeliverables slot ID ("doc_1", "doc_2", ...)
+    QString sourceTool;      // Tool that produced this revision
+    QString replacesFile;    // Explicit replaces_file hint from tool arguments (if any)
 };
 
 struct AiStagedAction {

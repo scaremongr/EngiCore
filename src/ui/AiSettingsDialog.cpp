@@ -740,7 +740,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         fl->setRowWrapPolicy(QFormLayout::DontWrapRows);
         fl->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
         fl->setVerticalSpacing(7);
-        fl->setHorizontalSpacing(8);
+        fl->setHorizontalSpacing(6);
     };
 
     const QJsonObject enterprisePolicy = AiHostRegistry::host()
@@ -799,7 +799,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     // ── Left Column: Profiles List (resizable, stretches vertically) ──
     auto *leftCol = new QWidget(splitter);
-    leftCol->setMinimumWidth(166);
+    leftCol->setMinimumWidth(174);
     leftCol->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *listGroupLay = new QVBoxLayout(leftCol);
     listGroupLay->setContentsMargins(0, 0, 4, 0);
@@ -867,14 +867,14 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *moveUpBtn = new QPushButton(leftCol);
     moveUpBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowUp, darkTheme, false, 13));
     moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
-    moveUpBtn->setFixedWidth(25);
+    moveUpBtn->setFixedWidth(22);
     moveUpBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
 
     auto *moveDownBtn = new QPushButton(leftCol);
     moveDownBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowDown, darkTheme, false, 13));
     moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
-    moveDownBtn->setFixedWidth(25);
+    moveDownBtn->setFixedWidth(22);
     moveDownBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
 
@@ -882,7 +882,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     delProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, darkTheme, false, 13));
     delProfileBtn->setProperty("aiRole", QStringLiteral("danger"));
     delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
-    delProfileBtn->setFixedWidth(26);
+    delProfileBtn->setFixedWidth(22);
     delProfileBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
 
@@ -906,7 +906,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     rightScroll->setFrameShape(QFrame::NoFrame);
     rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     rightScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    splitter->setSizes({172, 580});
+    splitter->setSizes({174, 580});
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
     auto *rightPane = new QWidget(rightScroll);
@@ -1078,7 +1078,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     tempSpin->setRange(0.0, 1.5);
     tempSpin->setSingleStep(0.1);
     tempSpin->setDecimals(2);
-    tempSpin->setFixedWidth(74);
+    tempSpin->setFixedWidth(64);
     tempSpin->setToolTip(tempTip);
 
     tempRow->addWidget(tempPresetCombo, 1);
@@ -1546,11 +1546,65 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     termsCardLay->setContentsMargins(0, 0, 0, 0);
     termsCardLay->setSpacing(6);
 
+    auto *termsHdrRow = new QHBoxLayout();
+    termsHdrRow->setContentsMargins(0, 0, 0, 0);
+    termsHdrRow->setSpacing(6);
+    auto *termsHintLbl = new QLabel(tr("Можно развернуть редактор для удобной работы с длинным списком."), termsCard);
+    termsHintLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(mutedColor));
+    termsHintLbl->setWordWrap(true);
+    termsHintLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    auto *expandTermsBtn = new QPushButton(tr("Развернуть…"), termsCard);
+    expandTermsBtn->setObjectName(QStringLiteral("aiSettingsExpandTermsBtn"));
+    expandTermsBtn->setToolTip(tr("Открыть список стоп-слов DLP в большом окне редактирования"));
+    configureCompactButton(expandTermsBtn);
+    termsHdrRow->addWidget(termsHintLbl, 1);
+    termsHdrRow->addWidget(expandTermsBtn, 0);
+    termsCardLay->addLayout(termsHdrRow, 0);
+
     auto *termsEdit = new QPlainTextEdit(mData.privacy.customProtectedTerms.join(QLatin1Char('\n')), termsCard);
     termsEdit->setPlaceholderText(tr("Например:\nСпецобъект Северный-5\nООО «Заказчик»\nШифр-2026-Секрет"));
-    termsEdit->setMinimumHeight(68);
+    termsEdit->setMinimumHeight(96);
     termsEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     termsCardLay->addWidget(termsEdit, 1);
+
+    auto openExpandedTextEditor = [this, darkTheme](const QString &title, QPlainTextEdit *target, int w, int h) {
+        if (!target) return;
+        QDialog dlg(this);
+        dlg.setWindowTitle(title);
+        dlg.setModal(true);
+        dlg.resize(w, h);
+        dlg.setMinimumSize(480, 340);
+        auto *dl = new QVBoxLayout(&dlg);
+        dl->setContentsMargins(10, 10, 10, 10);
+        dl->setSpacing(8);
+        auto *edit = new QPlainTextEdit(target->toPlainText(), &dlg);
+        edit->setPlaceholderText(target->placeholderText());
+        dl->addWidget(edit, 1);
+        auto *stats = new QLabel(&dlg);
+        auto updateStats = [edit, stats]() {
+            const QString txt = edit->toPlainText();
+            const int lines = txt.isEmpty() ? 0 : txt.split(QLatin1Char('\n')).size();
+            stats->setText(QObject::tr("Строк: %1 · Символов: %2").arg(lines).arg(txt.size()));
+        };
+        updateStats();
+        connect(edit, &QPlainTextEdit::textChanged, &dlg, updateStats);
+        auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+        if (auto *okBtn = bb->button(QDialogButtonBox::Ok)) okBtn->setText(tr("Применить"));
+        if (auto *cancelBtn = bb->button(QDialogButtonBox::Cancel)) cancelBtn->setText(tr("Отмена"));
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        auto *bottom = new QHBoxLayout();
+        bottom->addWidget(stats, 1);
+        bottom->addWidget(bb, 0);
+        dl->addLayout(bottom, 0);
+        AiDialogTheme::apply(&dlg, darkTheme);
+        if (dlg.exec() == QDialog::Accepted) {
+            target->setPlainText(edit->toPlainText());
+        }
+    };
+    connect(expandTermsBtn, &QPushButton::clicked, this, [openExpandedTextEditor, termsEdit]() {
+        openExpandedTextEditor(tr("Корпоративные и личные стоп-слова DLP"), termsEdit, 820, 560);
+    });
 
     auto *dpapiLabel = new QLabel(tr("Хранение секретов: все API-ключи провайдеров, веб-поиска и пароль прокси шифруются через Windows DPAPI."), termsCard);
     dpapiLabel->setWordWrap(true);
@@ -1696,19 +1750,27 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     promptLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(mutedColor));
     promptLabel->setWordWrap(true);
     promptLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    auto *expandPromptBtn = new QPushButton(tr("Развернуть…"), promptCard);
+    expandPromptBtn->setObjectName(QStringLiteral("aiSettingsExpandPromptBtn"));
+    expandPromptBtn->setToolTip(tr("Открыть системный промпт в большом окне редактирования"));
+    configureCompactButton(expandPromptBtn);
     auto *resetPromptBtn = new QPushButton(tr("Сбросить"), promptCard);
     resetPromptBtn->setToolTip(tr("Сбросить системный промпт к встроенному инженерному гайду"));
     configureCompactButton(resetPromptBtn);
     promptHeaderRow->addWidget(promptLabel, 1);
+    promptHeaderRow->addWidget(expandPromptBtn, 0);
     promptHeaderRow->addWidget(resetPromptBtn, 0);
     promptCardLay->addLayout(promptHeaderRow, 0);
 
     auto *promptEdit = new QPlainTextEdit(mData.systemPrompt, promptCard);
-    promptEdit->setMinimumHeight(110);
+    promptEdit->setMinimumHeight(150);
     promptEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     promptCardLay->addWidget(promptEdit, 1);
     agentLayout->addWidget(promptCard, 1);
 
+    connect(expandPromptBtn, &QPushButton::clicked, this, [openExpandedTextEditor, promptEdit]() {
+        openExpandedTextEditor(tr("Системный промпт"), promptEdit, 920, 640);
+    });
     connect(resetPromptBtn, &QPushButton::clicked, this, [promptEdit]() {
         promptEdit->setPlainText(AiDomainGuide::loadFullGuide());
     });

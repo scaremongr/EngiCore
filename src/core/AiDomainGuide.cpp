@@ -82,6 +82,9 @@ QString sectionIntroRu(bool compact, bool supportsVision, bool dynamicToolGroups
         if (!supportsVision) {
             s += QStringLiteral(
                 "\n7. Режим модели — только текст: PNG-рендеры не передаются в диалог. Опирайся на структурированный вывод `inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`; визуальные превью и OCR запрашивай только по явному требованию пользователя.");
+        } else {
+            s += QStringLiteral(
+                "\n7. Визуальная сверка (Vision): если инструмент приложил превью чертежа/документа — обязательно осмотри его глазами до финального ответа (наложения текстов, обрезки, штамп, компоновка), не опирайся только на score.");
         }
         if (dynamicToolGroups) {
             s += QStringLiteral(
@@ -107,6 +110,11 @@ QString sectionIntroRu(bool compact, bool supportsVision, bool dynamicToolGroups
             "\n\n## РЕЖИМ МОДЕЛИ: ТОЛЬКО ТЕКСТ\n"
             "- PNG-рендеры не передаются в диалог этой модели. Для анализа и проверки DWG/PDF/Office опирайся на структурированные инструменты (`inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`).\n"
             "- Визуальные превью чертежей и OCR сканов выполняй только если пользователь явно попросил выгрузить превью или распознать скан.");
+    } else {
+        s += QStringLiteral(
+            "\n\n## ВИЗУАЛЬНАЯ СВЕРКА (VISION)\n"
+            "- Модель поддерживает зрение (Vision). Когда инструмент построения или правки чертежа/документа прикладывает превью, ОБЯЗАТЕЛЬНО осматривай изображение глазами до финального ответа.\n"
+            "- Проверяй наложения и обрезки текстов/размеров, читаемость штампа, пропорции и компоновку. Не завершай работу по одному `score >= 85`, если на картинке видны дефекты — исправь их точечной правкой.");
     }
     if (dynamicToolGroups) {
         s += QStringLiteral(
@@ -134,6 +142,9 @@ QString sectionIntroEn(bool compact, bool supportsVision, bool dynamicToolGroups
         if (!supportsVision) {
             s += QStringLiteral(
                 "\n7. Text-only model mode: rendered PNG images are not passed into the dialog. Rely on structured outputs from `inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`; export previews or run OCR only when explicitly requested.");
+        } else {
+            s += QStringLiteral(
+                "\n7. Visual verification (Vision): whenever a tool attaches rendered drawing/document previews, inspect them visually before finishing (text overlaps, clipping, title block, layout) — do not rely on score alone.");
         }
         if (dynamicToolGroups) {
             s += QStringLiteral(
@@ -159,6 +170,11 @@ QString sectionIntroEn(bool compact, bool supportsVision, bool dynamicToolGroups
             "\n\n## MODEL MODE: TEXT ONLY\n"
             "- Rendered PNG images are not attached to this model's conversation. Rely on structured inspection tools (`inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`).\n"
             "- Request drawing preview exports or scan OCR only when the user explicitly asks for them.");
+    } else {
+        s += QStringLiteral(
+            "\n\n## VISUAL VERIFICATION (VISION)\n"
+            "- This model supports Vision. When a drawing/document build or edit tool attaches preview images, ALWAYS inspect them visually before your final answer.\n"
+            "- Check for overlapping or clipped text/dimensions, title block readability, layout, and proportions. Do not stop on `score >= 85` alone when visual defects are visible.");
     }
     if (dynamicToolGroups) {
         s += QStringLiteral(
@@ -298,12 +314,19 @@ QString dwgAnalysisSection(bool en, bool compact, bool supportsVision)
         .arg(zoomNoteRu);
 }
 
-QString dwgEditSection(bool en, bool compact)
+QString dwgEditSection(bool en, bool compact, bool supportsVision)
 {
     if (en) {
+        const QString visionRuleEn = supportsVision
+            ? QStringLiteral("\n- Visual self-check (Vision): ALWAYS inspect the attached preview PNGs and `auto_zoom_issues` crops before finishing — do NOT rely solely on `score >= 85` if overlapping labels, clipped text, bad layout, or broken proportions are visible; fix them with targeted `modify_dwg_geometry` edits.")
+            : QString();
+        const QString visionCompactEn = supportsVision
+            ? QStringLiteral(" Visually inspect attached preview PNGs before finishing (do not stop on score alone).")
+            : QString();
         if (compact) {
             return QStringLiteral(
-                "- DWG edit: `build_dwg_drawing` (JS `cad_script` + 2D CSG + macros; API via `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (geometry/text/layer ops + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_layer_state` (.las incl. XRef), `manage_dwg_tables` (PURGE/styles), `publish_dwg_album`, `write_workspace_file`.");
+                "- DWG edit: `build_dwg_drawing` (JS `cad_script` + 2D CSG + macros; API via `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (geometry/text/layer ops + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_layer_state` (.las incl. XRef), `manage_dwg_tables` (PURGE/styles), `publish_dwg_album`, `write_workspace_file`.%1")
+                .arg(visionCompactEn);
         }
         return QStringLiteral(
             "## DWG / DXF AUTHORING & EDITING (AiDwgCore)\n"
@@ -311,11 +334,19 @@ QString dwgEditSection(bool en, bool compact)
             "- `build_dwg_drawing(...)`: procedural `cad_script` with 2D CSG (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), parametric macros, `sheet` / `sheets`, and `auto_zoom_issues`. Call `get_domain_guide(topic=\"cad_script\")` for full `cad.*` reference and examples.\n"
             "- `modify_dwg_geometry` (`move`/`copy`/`rotate`/`scale`/`mirror`/`stretch`/`offset`/`trim`/`extend`/`fillet`/`chamfer`/`join`/`pedit_join`/`explode`/`burst`/`align`/`replace_text`/`add_entity` + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_tables` (multi-pass PURGE & styles), `publish_dwg_album` (`output_mode=\"per_layout\"|\"both\"`).\n"
             "- Layer states & workspace files: `manage_dwg_layer_state` (`.las` export/inspect/apply/save_to_dwg, incl. XRef layers `XrefName|LayerName` and UTF-8 BOM default) and `write_workspace_file` (any extension strictly inside the attached folder; inline scripts instead of temp files when calling `run_autocad_script`).\n"
-            "- DWG iteration cap: max 2 targeted edits via `modify_dwg_geometry` using `handles`/`bbox` from `quality_report.top_issues[]` (no trial rebuilds); finish cleanly when `score >= 85` and `paper_space_collisions == 0`.");
+            "- DWG iteration cap: max 2 targeted edits via `modify_dwg_geometry` using `handles`/`bbox` from `quality_report.top_issues[]` (no trial rebuilds); finish cleanly when `score >= 85` and `paper_space_collisions == 0`.%1")
+            .arg(visionRuleEn);
     }
+    const QString visionRuleRu = supportsVision
+        ? QStringLiteral("\n- Визуальная сверка (Vision): после построения/правки ОБЯЗАТЕЛЬНО осмотри приложенные превью PNG и кропы `auto_zoom_issues` глазами до финального ответа. Не останавливайся только из-за `score >= 85`, если на картинке видны наложения текстов/размеров, обрезки, кривой штамп или неудачная компоновка — выполни точечную правку через `modify_dwg_geometry`.")
+        : QString();
+    const QString visionCompactRu = supportsVision
+        ? QStringLiteral(" Обязательно сверяй приложенные превью PNG глазами до ответа (не ориентируйся только на score).")
+        : QString();
     if (compact) {
         return QStringLiteral(
-            "- Правка DWG: `build_dwg_drawing` (JS `cad_script` + 2D CSG + макросы; API: `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (геометрия/текст/слои + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_layer_state` (.las с XRef), `manage_dwg_tables` (PURGE/стили), `publish_dwg_album`, `write_workspace_file`.");
+            "- Правка DWG: `build_dwg_drawing` (JS `cad_script` + 2D CSG + макросы; API: `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (геометрия/текст/слои + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_layer_state` (.las с XRef), `manage_dwg_tables` (PURGE/стили), `publish_dwg_album`, `write_workspace_file`.%1")
+            .arg(visionCompactRu);
     }
     return QStringLiteral(
         "## СОЗДАНИЕ И ПРАВКА DWG / DXF (AiDwgCore)\n"
@@ -323,7 +354,8 @@ QString dwgEditSection(bool en, bool compact)
         "- `build_dwg_drawing(...)`: процедурный `cad_script` с 2D CSG (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), параметрические макросы, форматы листов `sheet` / `sheets` и `auto_zoom_issues`. Полный справочник `cad.*` и примеры: `get_domain_guide(topic=\"cad_script\")`.\n"
         "- `modify_dwg_geometry` (`move`/`copy`/`rotate`/`scale`/`mirror`/`stretch`/`offset`/`trim`/`extend`/`fillet`/`chamfer`/`join`/`pedit_join`/`explode`/`burst`/`align`/`replace_text`/`add_entity` + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_tables` (многопроходный PURGE и стили), `publish_dwg_album` (`output_mode=\"per_layout\"|\"both\"`).\n"
         "- Состояния слоёв и файлы папки: `manage_dwg_layer_state` (`.las` export/inspect/apply/save_to_dwg, включая слои XRef `XrefName|LayerName` и UTF-8 BOM по умолчанию) и `write_workspace_file` (любые расширения строго внутри прикреплённой папки; для `run_autocad_script` передавай код напрямую в `script_content`/`lisp_content`).\n"
-        "- Правило итераций DWG: максимум 2 точечные правки через `modify_dwg_geometry` по `handles`/`bbox` из `quality_report.top_issues[]` (без пробных копий); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.");
+        "- Правило итераций DWG: максимум 2 точечные правки через `modify_dwg_geometry` по `handles`/`bbox` из `quality_report.top_issues[]` (без пробных копий); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.%1")
+        .arg(visionRuleRu);
 }
 
 QString cadUtilitiesSection(bool en, bool compact)
@@ -409,7 +441,7 @@ QString buildCoreLayer(bool compact,
             blocks.append(wordSection(en, false));
             blocks.append(excelSection(en, false));
             blocks.append(dwgAnalysisSection(en, false, supportsVision));
-            blocks.append(dwgEditSection(en, false));
+            blocks.append(dwgEditSection(en, false, supportsVision));
             blocks.append(cadUtilitiesSection(en, false));
             blocks.append(bimTwinSection(en, false, supportsVision));
             blocks.append(pdfAndMiscSection(en, false));
@@ -419,7 +451,7 @@ QString buildCoreLayer(bool compact,
             tools.append(wordSection(en, true));
             tools.append(excelSection(en, true));
             tools.append(dwgAnalysisSection(en, true, supportsVision));
-            tools.append(dwgEditSection(en, true));
+            tools.append(dwgEditSection(en, true, supportsVision));
             tools.append(cadUtilitiesSection(en, true));
             tools.append(bimTwinSection(en, true, supportsVision));
             tools.append(pdfAndMiscSection(en, true));
@@ -442,7 +474,7 @@ QString buildCoreLayer(bool compact,
         activeWorkflows.append(dwgAnalysisSection(en, compact, supportsVision));
     }
     if (active.contains(QStringLiteral("dwg_edit"))) {
-        activeWorkflows.append(dwgEditSection(en, compact));
+        activeWorkflows.append(dwgEditSection(en, compact, supportsVision));
     }
     if (active.contains(QStringLiteral("cad_utilities"))) {
         activeWorkflows.append(cadUtilitiesSection(en, compact));

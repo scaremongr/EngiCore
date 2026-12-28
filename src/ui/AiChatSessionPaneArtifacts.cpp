@@ -6,7 +6,9 @@
 #include "runtime/AiSpecialistDelegator.h"
 #include "AiAgentService.h"
 #include "AiAgentTelemetryBar.h"
+#include "AiArtifactPreviewPane.h"
 #include "AiPromptLibraryDialog.h"
+#include "AiRuntimeTelemetry.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
 #include "AiCliSubscriptionBackend.h"
@@ -1486,6 +1488,78 @@ bool AiChatSessionPane::interceptArtifactAction(const QString &actionKind, const
     return false;
 }
 
+namespace {
+
+AiDeliverablePublishInput publishInputFromCard(const AiChatFileCard &fc, int turnIndex)
+{
+    AiDeliverablePublishInput in;
+    in.filePath = fc.filePath;
+    in.label = fc.label;
+    in.kind = fc.kind;
+    in.sizeBytes = fc.sizeBytes;
+    in.targetKey = fc.targetKey;
+    in.sourceTool = fc.sourceTool;
+    in.sourceInputPath = fc.sourceInputPath;
+    in.explicitSlotId = fc.slotId;
+    in.explicitReplacesFile = fc.replacesFile;
+    in.turnIndex = turnIndex;
+    return in;
+}
+
+bool cardsRepresentSameDeliverable(const AiChatFileCard &older, const AiChatFileCard &newer)
+{
+    const QString oldKind = older.kind.trimmed().toLower();
+    const QString newKind = newer.kind.trimmed().toLower();
+    if (!oldKind.isEmpty() && !newKind.isEmpty() && oldKind != newKind) return false;
+
+    if (!older.slotId.trimmed().isEmpty() && !newer.slotId.trimmed().isEmpty() &&
+        older.slotId.compare(newer.slotId, Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+
+    const QString oldPathNorm = QDir::cleanPath(older.filePath.trimmed()).toLower();
+    const QString newPathNorm = QDir::cleanPath(newer.filePath.trimmed()).toLower();
+    if (!oldPathNorm.isEmpty() && oldPathNorm == newPathNorm) return true;
+
+    const QString newSrcNorm = newer.sourceInputPath.trimmed().isEmpty()
+        ? QString()
+        : QDir::cleanPath(newer.sourceInputPath.trimmed()).toLower();
+    if (!newSrcNorm.isEmpty()) {
+        if (!oldPathNorm.isEmpty() && newSrcNorm == oldPathNorm) return true;
+        if (!older.targetKey.trimmed().isEmpty() && newSrcNorm == older.targetKey.trimmed().toLower()) return true;
+    }
+
+    const QString oldTk = older.targetKey.trimmed().toLower();
+    const QString newTk = newer.targetKey.trimmed().toLower();
+    if (!oldTk.isEmpty() && !newTk.isEmpty() && oldTk == newTk) return true;
+
+    const QString oldName = QFileInfo(older.filePath).fileName().toLower();
+    const QString newName = QFileInfo(newer.filePath).fileName().toLower();
+    if (!oldName.isEmpty() && oldName == newName) return true;
+
+    if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:"))) return true;
+    if (oldTk.startsWith(QLatin1String("boq:")) && newTk.startsWith(QLatin1String("boq:"))) return true;
+
+    if (!AiSessionDeliverables::areDistinctNumberedSiblings(older.filePath, newer.filePath)) {
+        const QString oldStem = AiSessionDeliverables::normalizeDeliverableStem(older.filePath);
+        const QString newStem = AiSessionDeliverables::normalizeDeliverableStem(newer.filePath);
+        if (!oldStem.isEmpty() && oldStem == newStem) {
+            const QString oldBase = QFileInfo(older.filePath).completeBaseName().trimmed().toLower();
+            const QString newBase = QFileInfo(newer.filePath).completeBaseName().trimmed().toLower();
+            if (oldStem != oldBase || newStem != newBase) {
+                return true;
+            }
+            if (oldTk.startsWith(QLatin1String("gen:")) && newTk.startsWith(QLatin1String("gen:")) &&
+                oldTk.section(QLatin1Char('|'), 0, 0) == newTk.section(QLatin1Char('|'), 0, 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 void AiChatSessionPane::notifySessionFilesChanged()
 {
     emit sessionFilesChanged(mCurrentSessionId);
@@ -1493,35 +1567,31 @@ void AiChatSessionPane::notifySessionFilesChanged()
 
 QList<QPair<QString, QString>> AiChatSessionPane::generatedArtifactFiles() const
 {
-    QList<QPair<QString, QString>> out;
-    QSet<QString> seen;
-
-    auto collectList = [&](const QList<AiChatFileCard> &cards) {
-        for (int i = cards.size() - 1; i >= 0; --i) {
-            if (out.size() >= 24) return;
-            const auto &fc = cards.at(i);
-            if (fc.isInput) continue;
-            const QFileInfo fi(fc.filePath.trimmed());
-            if (!fi.exists() || !fi.isFile()) continue;
-            const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
-            const QString normKey = absPath.toLower();
-            if (seen.contains(normKey)) continue;
-            seen.insert(normKey);
-            const QString draft = draftTargetName(absPath);
-            const QString lbl = !draft.isEmpty() ? tr("%1 (черновик)").arg(draft)
-                : (fc.label.trimmed().isEmpty() ? fi.fileName() : fc.label.trimmed());
-            out.append({absPath, lbl});
+    // Single Source of Truth: read exclusively from mDeliverables (+ any in-flight current turn files
+    // folded through the exact same slot resolver). NEVER read raw mToolLogs!
+    if (mTurnFinalFiles.isEmpty()) {
+        if (!mDeliverables.isEmpty()) {
+            return mDeliverables.activeFilePairs(24, true);
         }
-    };
+        // Fallback for unit tests that append directly into mTranscript without flushTurnFinalVisualsIfAny()
+        AiSessionDeliverables transient;
+        int turnIdx = 0;
+        for (const auto &entry : mTranscript) {
+            if (entry.files.isEmpty()) continue;
+            ++turnIdx;
+            for (const auto &fc : entry.files) {
+                if (!fc.superseded) transient.publish(publishInputFromCard(fc, turnIdx));
+            }
+        }
+        return transient.activeFilePairs(24, true);
+    }
 
-    collectList(mTurnFinalFiles);
-    for (int i = mTranscript.size() - 1; i >= 0 && out.size() < 24; --i) {
-        collectList(mTranscript.at(i).files);
+    AiSessionDeliverables live = mDeliverables;
+    const int liveTurn = mDeliverablesTurnCounter + 1;
+    for (const auto &fc : mTurnFinalFiles) {
+        live.publish(publishInputFromCard(fc, liveTurn));
     }
-    for (int i = mToolLogs.size() - 1; i >= 0 && out.size() < 24; --i) {
-        collectList(mToolLogs.at(i).files);
-    }
-    return out;
+    return live.activeFilePairs(24, true);
 }
 
 void AiChatSessionPane::openOfficeArtifactPreview(const QString &filePath, const QString &caption)
@@ -1685,6 +1755,11 @@ void AiChatSessionPane::previewDeliverableFile(const QString &filePath, const QS
         return;
     }
     const QFileInfo fi(filePath);
+    const QString absClean = QDir::cleanPath(fi.absoluteFilePath());
+    if (mSidePreviewAvailable && AiArtifactPreviewPane::canPreview(absClean)) {
+        emit previewInSidePaneRequested(absClean);
+        return;
+    }
     const QString ext = fi.suffix().toLower();
     const QString baseLabel = caption.trimmed().isEmpty() ? fi.fileName() : caption.trimmed();
 
@@ -2263,6 +2338,19 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
     for (const AiChatFileCard &fc : files) if (!fc.isInput) effectiveFiles.append(fc);
 
     if (!effectiveFiles.isEmpty()) {
+        // Attach sourceTool & sourceInputPath lineage when not already populated
+        for (auto &fc : effectiveFiles) {
+            if (fc.sourceTool.isEmpty()) fc.sourceTool = toolName;
+        }
+        if (!srcKey.isEmpty()) {
+            const QString srcClean = QDir::cleanPath(sourceInputPath.trimmed());
+            for (auto &fc : effectiveFiles) {
+                if (fc.sourceInputPath.isEmpty() &&
+                    QDir::cleanPath(fc.filePath.trimmed()).compare(srcClean, Qt::CaseInsensitive) != 0) {
+                    fc.sourceInputPath = srcClean;
+                }
+            }
+        }
         // First prune obsolete files from EARLIER steps only (never let sibling outputs from
         // the same tool call — e.g. build_gost_docx returning both .pdf and .docx — delete each other!).
         QSet<QString> batchKinds;
@@ -2274,11 +2362,18 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
             const auto &ex = mTurnFinalFiles.at(i);
             const QString exKey = normKey(ex.filePath);
             const QString exTk = normKey(ex.targetKey);
-            const bool samePathOrChain = !exKey.isEmpty() && supersedeKeys.contains(exKey);
-            const bool sameLogicalDoc = !exTk.isEmpty() &&
-                                        batchKinds.contains(ex.kind.toLower()) &&
+            const bool sameKind = ex.kind.isEmpty() || batchKinds.contains(ex.kind.toLower());
+            const bool samePathOrChain = sameKind && !exKey.isEmpty() && supersedeKeys.contains(exKey);
+            const bool sameLogicalDoc = sameKind && !exTk.isEmpty() &&
                                         supersedeKeys.contains(exTk);
-            if (samePathOrChain || sameLogicalDoc) {
+            bool matchesAnyNewCard = false;
+            for (const auto &nfc : effectiveFiles) {
+                if (cardsRepresentSameDeliverable(ex, nfc)) {
+                    matchesAnyNewCard = true;
+                    break;
+                }
+            }
+            if (samePathOrChain || sameLogicalDoc || matchesAnyNewCard) {
                 if (!exTk.isEmpty()) {
                     supersedeKeys.insert(exTk);
                     inheritedTargetKeys.append(ex.targetKey);
@@ -2409,65 +2504,139 @@ void AiChatSessionPane::flushTurnFinalVisualsIfAny()
         mChatView->verticalScrollBar()->setValue(mChatView->verticalScrollBar()->maximum());
     }
     updateDeliverablesBar();
+    notifySessionFilesChanged();
 }
 
 bool AiChatSessionPane::applyDeliverableVersioningAcrossTurns(QList<AiChatFileCard> &newFiles)
 {
     if (newFiles.isEmpty()) return false;
     bool supersededAny = false;
-
-    auto sameDeliverable = [](const AiChatFileCard &older, const AiChatFileCard &newer) -> bool {
-        if (older.superseded) return false;
-        const QString oldKind = older.kind.trimmed().toLower();
-        const QString newKind = newer.kind.trimmed().toLower();
-        if (!oldKind.isEmpty() && !newKind.isEmpty() && oldKind != newKind) return false;
-
-        const QString oldTk = older.targetKey.trimmed().toLower();
-        const QString newTk = newer.targetKey.trimmed().toLower();
-        if (!oldTk.isEmpty() && !newTk.isEmpty() && oldTk == newTk) return true;
-
-        const QString oldName = QFileInfo(older.filePath).fileName().toLower();
-        const QString newName = QFileInfo(newer.filePath).fileName().toLower();
-        if (!oldName.isEmpty() && oldName == newName) return true;
-
-        if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:"))) return true;
-        if (oldTk.startsWith(QLatin1String("gen:")) && newTk.startsWith(QLatin1String("gen:"))) {
-            const QString oldTool = oldTk.section(QLatin1Char('|'), 0, 0);
-            const QString newTool = newTk.section(QLatin1Char('|'), 0, 0);
-            if (oldTool == newTool) {
-                // Only supersede differently-named outputs from the same tool when they share
-                // an auto-generated UUID suffix stem (e.g. album_9745993e.pdf -> album_b8120c1a.pdf).
-                // Distinct explicitly-named documents (report_ar.docx vs explanatory_note.docx) stay active.
-                static const QRegularExpression reHexTail(QStringLiteral("_[0-9a-f]{6,12}$"), QRegularExpression::CaseInsensitiveOption);
-                const QString oldBase = QFileInfo(older.filePath).completeBaseName().toLower();
-                const QString newBase = QFileInfo(newer.filePath).completeBaseName().toLower();
-                if (reHexTail.match(oldBase).hasMatch() && reHexTail.match(newBase).hasMatch()) {
-                    QString oldStem = oldBase; oldStem.remove(reHexTail);
-                    QString newStem = newBase; newStem.remove(reHexTail);
-                    if (oldStem == newStem) return true;
-                }
-            }
-        }
-        return false;
-    };
+    ++mDeliverablesTurnCounter;
 
     for (auto &fc : newFiles) {
         if (fc.filePath.trimmed().isEmpty()) continue;
-        int maxPrevVer = 0;
-        for (auto &entry : mTranscript) {
-            for (auto &oldFc : entry.files) {
-                if (!sameDeliverable(oldFc, fc)) continue;
-                const int oldVer = oldFc.versionNum > 0 ? oldFc.versionNum : 1;
-                if (oldVer > maxPrevVer) maxPrevVer = oldVer;
-                oldFc.versionNum = oldVer;
-                oldFc.superseded = true;
-                supersededAny = true;
+
+        const AiDeliverablePublishResult pub = mDeliverables.publish(publishInputFromCard(fc, mDeliverablesTurnCounter));
+        fc.slotId = pub.slotId;
+        fc.versionNum = qMax(1, pub.versionNum);
+        fc.superseded = false;
+        if (const auto *slot = mDeliverables.findSlotById(pub.slotId)) {
+            if (fc.targetKey.isEmpty() && !slot->targetKey.isEmpty()) {
+                fc.targetKey = slot->targetKey;
             }
         }
-        fc.versionNum = maxPrevVer + 1;
-        fc.superseded = false;
+
+        QSet<QString> supersededPaths;
+        for (const QString &sp : pub.supersededFilePaths) {
+            supersededPaths.insert(QDir::cleanPath(sp).toLower());
+        }
+
+        for (auto &entry : mTranscript) {
+            bool entryTouched = false;
+            for (auto &oldFc : entry.files) {
+                if (oldFc.superseded) continue;
+                const QString oldPathNorm = QDir::cleanPath(oldFc.filePath.trimmed()).toLower();
+                const bool sameSlot = !pub.slotId.isEmpty() && !oldFc.slotId.isEmpty() &&
+                                      oldFc.slotId.compare(pub.slotId, Qt::CaseInsensitive) == 0;
+                const bool inSupersededPaths = !oldPathNorm.isEmpty() && supersededPaths.contains(oldPathNorm);
+                if (!sameSlot && !inSupersededPaths && !cardsRepresentSameDeliverable(oldFc, fc)) continue;
+
+                oldFc.slotId = pub.slotId;
+                if (oldFc.versionNum <= 0) oldFc.versionNum = 1;
+                oldFc.superseded = true;
+                supersededAny = true;
+                entryTouched = true;
+            }
+            // If an earlier "Итоговый результат" block now has ALL of its files superseded,
+            // downgrade its header title so scrolling up never shows 10 competing "Итоговый результат" blocks!
+            if (entryTouched && !entry.files.isEmpty() &&
+                entry.roleTitle == tr("Итоговый результат")) {
+                bool anyStillActive = false;
+                for (const auto &fcheck : entry.files) {
+                    if (!fcheck.superseded) { anyStillActive = true; break; }
+                }
+                if (!anyStillActive) {
+                    entry.roleTitle = tr("Промежуточный результат (заменён)");
+                }
+            }
+        }
+    }
+
+    const QStringList anomalies = mDeliverables.detectAnomalies();
+    for (const QString &warn : anomalies) {
+        qWarning().noquote() << QStringLiteral("[AiDeliverables] anomaly:") << warn;
+        AiRuntimeTelemetry::instance().recordDeliverableAnomaly(mCurrentSessionId, warn);
     }
     return supersededAny;
+}
+
+void AiChatSessionPane::reconcileDeliverableVersioning()
+{
+    // If mDeliverables wasn't persisted (legacy session or direct transcript edit), rebuild it chronologically
+    // from mTranscript so legacy multi-iteration sessions immediately collapse to ONLY their latest final files.
+    const bool rebuildRegistry = mDeliverables.isEmpty();
+    if (rebuildRegistry) {
+        mDeliverablesTurnCounter = 0;
+    }
+
+    for (int i = 0; i < mTranscript.size(); ++i) {
+        auto &curFiles = mTranscript[i].files;
+        if (curFiles.isEmpty()) continue;
+        if (rebuildRegistry) ++mDeliverablesTurnCounter;
+
+        for (auto &fc : curFiles) {
+            if (fc.filePath.trimmed().isEmpty()) continue;
+            if (rebuildRegistry) {
+                const AiDeliverablePublishResult pub = mDeliverables.publish(publishInputFromCard(fc, mDeliverablesTurnCounter));
+                fc.slotId = pub.slotId;
+                fc.versionNum = qMax(1, pub.versionNum);
+                fc.superseded = false;
+                QSet<QString> supersededPaths;
+                for (const QString &sp : pub.supersededFilePaths) {
+                    supersededPaths.insert(QDir::cleanPath(sp).toLower());
+                }
+                for (int p = 0; p < i; ++p) {
+                    auto &prevEntry = mTranscript[p];
+                    bool entryTouched = false;
+                    for (auto &oldFc : prevEntry.files) {
+                        if (oldFc.superseded) continue;
+                        const QString oldPathNorm = QDir::cleanPath(oldFc.filePath.trimmed()).toLower();
+                        const bool sameSlot = !pub.slotId.isEmpty() && !oldFc.slotId.isEmpty() &&
+                                              oldFc.slotId.compare(pub.slotId, Qt::CaseInsensitive) == 0;
+                        if (!sameSlot && !supersededPaths.contains(oldPathNorm) && !cardsRepresentSameDeliverable(oldFc, fc)) {
+                            continue;
+                        }
+                        oldFc.slotId = pub.slotId;
+                        if (oldFc.versionNum <= 0) oldFc.versionNum = 1;
+                        oldFc.superseded = true;
+                        entryTouched = true;
+                    }
+                    if (entryTouched && !prevEntry.files.isEmpty() &&
+                        prevEntry.roleTitle == tr("Итоговый результат")) {
+                        bool anyStillActive = false;
+                        for (const auto &fcheck : prevEntry.files) {
+                            if (!fcheck.superseded) { anyStillActive = true; break; }
+                        }
+                        if (!anyStillActive) {
+                            prevEntry.roleTitle = tr("Промежуточный результат (заменён)");
+                        }
+                    }
+                }
+            } else {
+                // Ensure transcript flags stay synced with loaded mDeliverables
+                const QString sid = !fc.slotId.isEmpty()
+                    ? fc.slotId
+                    : mDeliverables.findSlotIdByFilePath(fc.filePath);
+                if (const auto *slot = mDeliverables.findSlotById(sid)) {
+                    fc.slotId = slot->slotId;
+                    const bool isCurrent = QDir::cleanPath(slot->current.filePath)
+                        .compare(QDir::cleanPath(fc.filePath), Qt::CaseInsensitive) == 0;
+                    fc.superseded = !isCurrent;
+                    if (isCurrent) fc.versionNum = slot->current.versionNum;
+                }
+            }
+        }
+    }
 }
 
 void AiChatSessionPane::updateDeliverablesBar()
@@ -2490,32 +2659,23 @@ void AiChatSessionPane::updateDeliverablesBar()
         }
     }
 
-    QList<AiChatFileCard> active;
-    QSet<QString> seenKeys;
-    int totalActive = 0;
-
-    for (int i = mTranscript.size() - 1; i >= 0; --i) {
-        const auto &files = mTranscript.at(i).files;
-        for (int j = files.size() - 1; j >= 0; --j) {
-            const auto &fc = files.at(j);
-            if (fc.superseded || fc.isInput) continue;
-            const QFileInfo fi(fc.filePath.trimmed());
-            if (!fi.exists() || !fi.isFile()) continue;
-            const QString pathKey = QDir::cleanPath(fi.absoluteFilePath()).toLower();
-            const QString tkKey = fc.targetKey.trimmed().isEmpty()
-                ? pathKey
-                : (fc.targetKey.trimmed().toLower() + QLatin1Char('|') + fc.kind.trimmed().toLower());
-            if (seenKeys.contains(pathKey) || seenKeys.contains(tkKey)) continue;
-            seenKeys.insert(pathKey);
-            seenKeys.insert(tkKey);
-            ++totalActive;
-            if (active.size() < 3) {
-                active.append(fc);
-            }
+    // Backfill mDeliverables if caller/test populated mTranscript directly without flushTurnFinalVisualsIfAny()
+    if (mDeliverables.isEmpty()) {
+        bool anyTranscriptFiles = false;
+        for (const auto &e : mTranscript) {
+            if (!e.files.isEmpty()) { anyTranscriptFiles = true; break; }
+        }
+        if (anyTranscriptFiles) {
+            reconcileDeliverableVersioning();
         }
     }
 
-    if (active.isEmpty()) {
+    // Single Source of Truth: read EXCLUSIVELY from mDeliverables.activeSlots(true)
+    const QList<AiDeliverableSlot> allSlots = mDeliverables.activeSlots(true);
+    const int totalActive = allSlots.size();
+    const int supersededCount = mDeliverables.totalSupersededCount();
+
+    if (allSlots.isEmpty()) {
         mDeliverablesBar->setVisible(false);
         return;
     }
@@ -2526,22 +2686,25 @@ void AiChatSessionPane::updateDeliverablesBar()
             : QStringLiteral("%1 КБ").arg(qMax<qint64>(1, sz / 1024));
     };
 
-    for (const auto &fc : active) {
-        const QFileInfo fi(fc.filePath);
+    const int visibleCount = qMin(allSlots.size(), 3);
+    for (int sIdx = 0; sIdx < visibleCount; ++sIdx) {
+        const AiDeliverableSlot &slot = allSlots.at(sIdx);
+        const AiDeliverableRevision &rev = slot.current;
+        const QFileInfo fi(rev.filePath);
         const QString ext = fi.suffix().toLower();
-        const QString draft = draftTargetName(fc.filePath);
-        const QString dispName = !draft.isEmpty() ? draft : (fc.label.isEmpty() ? fi.fileName() : fc.label);
+        const QString draft = draftTargetName(rev.filePath);
+        const QString dispName = !draft.isEmpty() ? draft : (rev.label.isEmpty() ? fi.fileName() : rev.label);
         const QString verTag = !draft.isEmpty()
             ? tr("Черновик")
-            : fc.versionNum >= 2
-            ? tr("✓ v%1").arg(fc.versionNum)
+            : rev.versionNum >= 2
+            ? tr("✓ Финал (v%1)").arg(rev.versionNum)
             : tr("✓ Итог");
         const QString icon = (ext == QLatin1String("pdf")) ? QStringLiteral("📕")
             : ((ext == QLatin1String("docx") || ext == QLatin1String("doc")) ? QStringLiteral("📄")
             : ((ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) ? QStringLiteral("📊")
             : ((ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) ? QStringLiteral("📐")
             : ((ext == QLatin1String("ifc")) ? QStringLiteral("🧊") : QStringLiteral("📎")))));
-        const qint64 sz = fc.sizeBytes > 0 ? fc.sizeBytes : fi.size();
+        const qint64 sz = rev.sizeBytes > 0 ? rev.sizeBytes : fi.size();
 
         auto *row = new QHBoxLayout();
         row->setSpacing(5);
@@ -2551,7 +2714,9 @@ void AiChatSessionPane::updateDeliverablesBar()
                                    .arg(verTag.toHtmlEscaped(), icon, dispName.toHtmlEscaped(), formatBytes(sz)),
                                mDeliverablesBar);
         lbl->setTextFormat(Qt::RichText);
-        lbl->setToolTip(QDir::toNativeSeparators(fi.absoluteFilePath()));
+        lbl->setToolTip(QStringLiteral("%1\nСлот: %2 (версия %3)")
+                            .arg(QDir::toNativeSeparators(fi.absoluteFilePath()), slot.slotId)
+                            .arg(qMax(1, rev.versionNum)));
         lbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         row->addWidget(lbl, 1);
 
@@ -2572,11 +2737,16 @@ void AiChatSessionPane::updateDeliverablesBar()
         row->addWidget(openBtn);
 
         if (ext == QLatin1String("pdf") || ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ||
-            ext == QLatin1String("docx") || ext == QLatin1String("xlsx") || ext == QLatin1String("ifc")) {
+            ext == QLatin1String("docx") || ext == QLatin1String("xlsx") || ext == QLatin1String("ifc") ||
+            ext == QLatin1String("md")) {
             auto *prevBtn = new QPushButton(tr("Превью"), mDeliverablesBar);
-        prevBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Eye, isDarkTheme(), false, 13));
+            prevBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Eye, isDarkTheme(), false, 13));
             prevBtn->setCursor(Qt::PointingHandCursor);
             connect(prevBtn, &QPushButton::clicked, this, [this, absPath, cap, ext]() {
+                if (mSidePreviewAvailable && AiArtifactPreviewPane::canPreview(absPath)) {
+                    emit previewInSidePaneRequested(absPath);
+                    return;
+                }
                 if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") || ext == QLatin1String("pdf")) {
                     previewDeliverableFile(absPath, cap);
                 } else {
@@ -2584,6 +2754,31 @@ void AiChatSessionPane::updateDeliverablesBar()
                 }
             });
             row->addWidget(prevBtn);
+        }
+
+        if (!slot.history.isEmpty()) {
+            auto *histBtn = new QToolButton(mDeliverablesBar);
+            histBtn->setObjectName(QStringLiteral("aiDeliverableHistoryBtn"));
+            histBtn->setText(tr("v1–%1").arg(slot.history.size()));
+            histBtn->setStyleSheet(QStringLiteral("QToolButton#aiDeliverableHistoryBtn { padding: 1px 14px 1px 6px; }"));
+            histBtn->setToolTip(tr("История промежуточных версий (%1) — нажмите, чтобы открыть предыдущую ревизию")
+                                    .arg(slot.history.size()));
+            histBtn->setPopupMode(QToolButton::InstantPopup);
+            histBtn->setCursor(Qt::PointingHandCursor);
+            auto *histMenu = new QMenu(histBtn);
+            for (int hi = slot.history.size() - 1; hi >= 0; --hi) {
+                const auto &hr = slot.history.at(hi);
+                const QFileInfo hfi(hr.filePath);
+                const QString hName = hr.label.isEmpty() ? hfi.fileName() : hr.label;
+                const QString hPath = hfi.exists() ? hfi.absoluteFilePath() : hr.filePath;
+                QAction *act = histMenu->addAction(tr("v%1 · %2").arg(qMax(1, hr.versionNum)).arg(hName));
+                act->setEnabled(hfi.exists());
+                connect(act, &QAction::triggered, this, [this, hPath, hName]() {
+                    openArtifactContextually(hPath, hName, true);
+                });
+            }
+            histBtn->setMenu(histMenu);
+            row->addWidget(histBtn);
         }
 
         auto *dirBtn = new QPushButton(QStringLiteral("📁"), mDeliverablesBar);
@@ -2598,10 +2793,18 @@ void AiChatSessionPane::updateDeliverablesBar()
         mDeliverablesLayout->addLayout(row);
     }
 
-    if (totalActive > active.size()) {
-        auto *moreLbl = new QLabel(tr("Ещё актуальных файлов: %1 (см. карточки выше в чате)").arg(totalActive - active.size()),
+    if (totalActive > visibleCount) {
+        auto *moreLbl = new QLabel(tr("Ещё актуальных файлов: %1 (все — в панели «Превью»)")
+                                       .arg(totalActive - visibleCount),
                                    mDeliverablesBar);
+        moreLbl->setWordWrap(true);
         mDeliverablesLayout->addWidget(moreLbl);
+    }
+    if (supersededCount > 0) {
+        mDeliverablesBar->setToolTip(
+            tr("Показаны только финальные версии документов (промежуточных итераций скрыто в истории: %1).").arg(supersededCount));
+    } else {
+        mDeliverablesBar->setToolTip(QString());
     }
     mDeliverablesBar->setVisible(true);
 }
@@ -2879,18 +3082,27 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
                 addFile(genFiles.at(gIdx).toString(), QString());
             }
         }
-        const QJsonArray pagePdfs = resObj.value("page_pdfs").toArray();
-        for (const QJsonValue &pv : pagePdfs) {
-            if (pv.isString()) {
-                addFile(pv.toString(), QString());
-            } else if (pv.isObject()) {
-                const QJsonObject po = pv.toObject();
-                const QString pp = po.value("path").toString(
-                    po.value("pdf_path").toString(
-                        po.value("page_pdf_path").toString(po.value("file_path").toString())));
-                const QString lay = po.value("layout").toString(po.value("sheet").toString()).trimmed();
-                const QString fn = QFileInfo(pp).fileName();
-                addFile(pp, lay.isEmpty() ? fn : tr("Лист %1: %2").arg(lay, fn));
+        // Primary vs Auxiliary guard: when a composite album/booklet PDF was produced, individual per-page
+        // PDFs are auxiliary intermediates and must NOT pollute the user's final deliverables list!
+        const bool hasCompositePdf =
+            QFileInfo::exists(resObj.value("booklet_pdf_path").toString().trimmed()) ||
+            QFileInfo::exists(resObj.value("album_pdf_path").toString().trimmed()) ||
+            QFileInfo::exists(resObj.value("pdf_album_path").toString().trimmed()) ||
+            QFileInfo::exists(resObj.value("volume_pdf_path").toString().trimmed());
+        if (!hasCompositePdf) {
+            const QJsonArray pagePdfs = resObj.value("page_pdfs").toArray();
+            for (const QJsonValue &pv : pagePdfs) {
+                if (pv.isString()) {
+                    addFile(pv.toString(), QString());
+                } else if (pv.isObject()) {
+                    const QJsonObject po = pv.toObject();
+                    const QString pp = po.value("path").toString(
+                        po.value("pdf_path").toString(
+                            po.value("page_pdf_path").toString(po.value("file_path").toString())));
+                    const QString lay = po.value("layout").toString(po.value("sheet").toString()).trimmed();
+                    const QString fn = QFileInfo(pp).fileName();
+                    addFile(pp, lay.isEmpty() ? fn : tr("Лист %1: %2").arg(lay, fn));
+                }
             }
         }
         const QString stagedOut = resObj.value("staged_file_path").toString().trimmed();
@@ -3007,6 +3219,11 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 const auto &files = mToolLogs.at(idx).files;
                 if (subIdx >= 0 && subIdx < files.size()) {
                     const auto &fc = files.at(subIdx);
+                    const QString absClean = QDir::cleanPath(QFileInfo(fc.filePath).absoluteFilePath());
+                    if (mSidePreviewAvailable && QFileInfo::exists(absClean) && AiArtifactPreviewPane::canPreview(absClean)) {
+                        emit previewInSidePaneRequested(absClean);
+                        return;
+                    }
                     const QString ext = QFileInfo(fc.filePath).suffix().toLower();
                     if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
                         previewDeliverableFile(fc.filePath, fc.label);
@@ -3045,6 +3262,11 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 const auto &files = mTranscript.at(idx).files;
                 if (subIdx >= 0 && subIdx < files.size()) {
                     const auto &fc = files.at(subIdx);
+                    const QString absClean = QDir::cleanPath(QFileInfo(fc.filePath).absoluteFilePath());
+                    if (mSidePreviewAvailable && QFileInfo::exists(absClean) && AiArtifactPreviewPane::canPreview(absClean)) {
+                        emit previewInSidePaneRequested(absClean);
+                        return;
+                    }
                     const QString ext = QFileInfo(fc.filePath).suffix().toLower();
                     if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
                         previewDeliverableFile(fc.filePath, fc.label);

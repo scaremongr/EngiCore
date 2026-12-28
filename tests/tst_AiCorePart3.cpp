@@ -21,6 +21,7 @@
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
 #include "AiReconciliationEngine.h"
+#include "AiRuntimeTelemetry.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
 #include "AiBridgeServer.h"
@@ -60,6 +61,7 @@
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiPlanReviewDialog.h"
+#include "AiArtifactPreviewPane.h"
 #include "AiPromptLibraryDialog.h"
 #include "AiChatDockWidget.h"
 #include "AiImageViewerDialog.h"
@@ -124,6 +126,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QTabWidget>
+#include <QSplitter>
 #include <QToolButton>
 #endif
 
@@ -3266,8 +3269,9 @@ void tst_AiCore::testSettingsDialogResponsiveLayout()
         tabs->setCurrentIndex(0);
     };
 
-    // Minimum size 700x500
-    verifyTabFields(180, 120, "700x500");
+    // Minimum size 700x500 (at high DPI 125%-150%, Russian QFormLayout labels are slightly wider and offscreen 800px viewport clamps logical width)
+    const bool highDpi = dlg.devicePixelRatioF() > 1.1;
+    verifyTabFields(highDpi ? 150 : 180, highDpi ? 90 : 120, "700x500");
 
     // Check normal size 940x660 as well
     dlg.resize(940, 660);
@@ -6077,6 +6081,1100 @@ exit 0
 
         if (!allIssues.isEmpty()) {
             QFAIL(qPrintable(QStringLiteral("AiPromptLibraryDialog lint failures:\n%1").arg(allIssues.join(QLatin1Char('\n')))));
+        }
+    }
+}
+
+void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QStandardPaths::setTestModeEnabled(true);
+    auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+
+    // ── Journey 1: Corporate profile loads immediately on startup & survives restart without opening AdminDialog ──
+    class EnterpriseJourneyHost final : public IAiHostBridge
+    {
+    public:
+        QJsonObject policy;
+        QString org = QStringLiteral("VProjectTestCorpJourney");
+        QString app = QStringLiteral("AiCoreTestCorpJourney");
+        AiHostAppIdentity appIdentity() const override
+        {
+            AiHostAppIdentity id = IAiHostBridge::appIdentity();
+            id.settingsOrg = org;
+            id.settingsApp = app;
+            return id;
+        }
+        QJsonObject loadEnterpriseAdminPolicy() const override { return policy; }
+    };
+
+    const QJsonObject corpPolicy{
+        {QStringLiteral("corporate_profiles"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("corp_main_llm")},
+                {QStringLiteral("display_name"), QStringLiteral("Корпоративный GPT-4o")},
+                {QStringLiteral("base_url"), QStringLiteral("https://corp-llm.internal/v1")},
+                {QStringLiteral("model"), QStringLiteral("gpt-4o")},
+                {QStringLiteral("api_key"), QStringLiteral("sk-corp-shared-12345")},
+                {QStringLiteral("vision"), true}
+            }
+        }}
+    };
+
+    {
+        EnterpriseJourneyHost host;
+        host.policy = corpPolicy;
+        QSettings cleanS(host.org, host.app);
+        cleanS.clear();
+        cleanS.sync();
+
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&host);
+        auto restoreHost = qScopeGuard([prevHost]() { AiHostRegistry::setHost(prevHost); });
+
+        AiAgentService svc;
+        // First startup (non-admin user: NEVER opens AiAdminDialog!)
+        {
+            AiChatDockWidget dock(&svc, nullptr);
+            AiChatSessionPane *pane = dock.activeSessionPane();
+            QVERIFY(pane != nullptr);
+            QVERIFY(pane->mProfileCombo != nullptr);
+            bool foundCorp = false;
+            for (int i = 0; i < pane->mProfileCombo->count(); ++i) {
+                if (pane->mProfileCombo->itemText(i).contains(QStringLiteral("Корпоративный GPT-4o"))) {
+                    foundCorp = true;
+                    break;
+                }
+            }
+            QVERIFY2(foundCorp, "Corporate profile MUST appear immediately on first startup without opening AdminDialog");
+            QVERIFY(pane->mActiveProfileId == QStringLiteral("corp_main_llm"));
+
+            // Persist user selection of the corporate profile
+            QSettings s(host.org, host.app);
+            s.setValue(QStringLiteral("activeProfileId"), QStringLiteral("corp_main_llm"));
+            s.sync();
+        }
+
+        // Simulated restart (fresh AiChatDockWidget, still no AdminDialog!)
+        {
+            AiChatDockWidget dockRestart(&svc, nullptr);
+            AiChatSessionPane *pane = dockRestart.activeSessionPane();
+            QVERIFY(pane != nullptr);
+            QCOMPARE(pane->mActiveProfileId, QStringLiteral("corp_main_llm"));
+            bool foundCorp = false;
+            for (int i = 0; i < pane->mProfileCombo->count(); ++i) {
+                if (pane->mProfileCombo->itemText(i).contains(QStringLiteral("Корпоративный GPT-4o"))) {
+                    foundCorp = true;
+                    break;
+                }
+            }
+            QVERIFY2(foundCorp, "Corporate profile MUST survive restart without opening AdminDialog");
+        }
+
+        // Simulated deferred policy load (DB connected after dock construction -> reloadEnterpriseSettings)
+        {
+            host.policy = QJsonObject{};
+            AiChatDockWidget dockDeferred(&svc, nullptr);
+            AiChatSessionPane *pane = dockDeferred.activeSessionPane();
+            QVERIFY(pane != nullptr);
+            QVERIFY(pane->mActiveProfileId != QStringLiteral("corp_main_llm"));
+
+            host.policy = corpPolicy;
+            dockDeferred.reloadEnterpriseSettings();
+            QCOMPARE(pane->mActiveProfileId, QStringLiteral("corp_main_llm"));
+        }
+    }
+
+    // ── Journey 2 + 3: Preview side pane hide->reopen + 10-iteration multi-turn document deduplication ──
+    {
+        AiAgentService svc;
+        QWidget hostWin;
+        hostWin.setObjectName(QStringLiteral("AiChatWindowJourneyTest"));
+        auto *rootLay = new QVBoxLayout(&hostWin);
+        rootLay->setContentsMargins(0, 0, 0, 0);
+        auto *splitter = new QSplitter(Qt::Horizontal, &hostWin);
+        rootLay->addWidget(splitter, 1);
+
+        auto *dock = new AiChatDockWidget(&svc, nullptr, splitter);
+        dock->setEmbeddedMode(true);
+        dock->setPreviewPaneAvailable(true);
+        dock->setPreviewPaneVisibleState(false, 0);
+        splitter->addWidget(dock);
+
+        auto *previewPane = new AiArtifactPreviewPane(splitter);
+        previewPane->hide();
+        splitter->addWidget(previewPane);
+
+        bool previewDismissed = false;
+        QList<QPair<QString, QString>> latestPreviewable;
+        auto setPreviewVisible = [&](bool visible) {
+            previewPane->setVisible(visible);
+            dock->setPreviewPaneVisibleState(previewPane->isVisible(), latestPreviewable.size());
+        };
+
+        QObject::connect(previewPane, &AiArtifactPreviewPane::hideRequested, &hostWin, [&]() {
+            previewDismissed = true;
+            setPreviewVisible(false);
+        });
+        QObject::connect(dock, &AiChatDockWidget::previewToggleRequested, &hostWin, [&](bool visible) {
+            previewDismissed = !visible;
+            if (visible && previewPane->currentFilePath().isEmpty() && !latestPreviewable.isEmpty()) {
+                previewPane->showFile(latestPreviewable.first().first);
+            }
+            setPreviewVisible(visible);
+        });
+        QObject::connect(dock, &AiChatDockWidget::previewFileInSidePaneRequested, &hostWin, [&](const QString &path) {
+            previewDismissed = false;
+            previewPane->showFile(path);
+            setPreviewVisible(true);
+        });
+        QObject::connect(dock, &AiChatDockWidget::activeSessionFilesChanged, &hostWin,
+                         [&](const QStringList &, const QList<QPair<QString, QString>> &generated) {
+            latestPreviewable.clear();
+            for (const auto &g : generated) {
+                if (QFileInfo(g.first).isFile() && AiArtifactPreviewPane::canPreview(g.first)) {
+                    latestPreviewable.append(g);
+                }
+            }
+            const QString changed = previewPane->setSessionFiles(latestPreviewable);
+            if (!changed.isEmpty() && !previewDismissed) {
+                setPreviewVisible(true);
+            } else {
+                dock->setPreviewPaneVisibleState(previewPane->isVisible(), latestPreviewable.size());
+            }
+        });
+
+        hostWin.resize(1120, 720);
+        hostWin.show();
+        QTest::qWait(40);
+
+        AiChatSessionPane *pane = dock->activeSessionPane();
+        QVERIFY(pane != nullptr);
+
+        auto makeDocx = [&](const QString &name, const QString &body) -> QString {
+            const QString p = tmpDir.filePath(name);
+            QString err;
+            const bool ok = AiTestFixtures::buildDocxFromBlocks(
+                p, name,
+                QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                       {QStringLiteral("text"), body}}},
+                &err);
+            if (!ok) qWarning("makeDocx failed: %s", qPrintable(err));
+            return p;
+        };
+        auto makeTextFile = [&](const QString &name, const QByteArray &data) -> QString {
+            const QString p = tmpDir.filePath(name);
+            QFile f(p);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                f.write(data);
+                f.close();
+            }
+            return p;
+        };
+
+        // Record a real user prompt so saveSessionNow() persists the session (blank sessions are intentionally skipped)
+        AiTranscriptEntry userPromptEntry;
+        userPromptEntry.kind = AiTranscriptEntry::Kind::Message;
+        userPromptEntry.roleTitle = QStringLiteral("Инженер");
+        userPromptEntry.rawText = QStringLiteral("Подготовь и доработай пояснительную записку, альбом PDF и планы этажей.");
+        userPromptEntry.isUser = true;
+        pane->mTranscript.append(userPromptEntry);
+
+        // Simulate 10 iterative multi-turn edits of a Word document + raw intermediate tool log drafts
+        const QStringList docNames{
+            QStringLiteral("report_v1.docx"),
+            QStringLiteral("report_v2.docx"),
+            QStringLiteral("report_v3_fixed.docx"),
+            QStringLiteral("report_20261228_1200.docx"),
+            QStringLiteral("report_испр.docx"),
+            QStringLiteral("report_final.docx"),
+            QStringLiteral("report_final (2).docx"),
+            QStringLiteral("report_a1b2c3d4.docx"),
+            QStringLiteral("completely_renamed_draft.docx"),
+            QStringLiteral("final_pz_to_client.docx")
+        };
+
+        QString prevPath;
+        for (int turn = 0; turn < docNames.size(); ++turn) {
+            const QString p = makeDocx(docNames.at(turn), QStringLiteral("Итерация %1").arg(turn + 1));
+            QVERIFY(QFileInfo::exists(p));
+
+            // Add a raw intermediate draft to mToolLogs to prove generatedArtifactFiles() NEVER leaks mToolLogs!
+            const QString rawDraft = makeDocx(QStringLiteral("raw_tool_step_%1.docx").arg(turn + 1),
+                                              QStringLiteral("Черновик шага %1").arg(turn + 1));
+            AiToolLogEntry tl;
+            tl.toolName = QStringLiteral("edit_word_document");
+            tl.ok = true;
+            tl.files.append(AiChatFileCard{rawDraft, QFileInfo(rawDraft).fileName(), QStringLiteral("docx"),
+                                           QFileInfo(rawDraft).size(), QString()});
+            pane->mToolLogs.append(tl);
+
+            // Only pass sourceInputPath on chained edits (including completely renamed iterations 9 & 10)
+            const QString srcIn = (turn == 1 || turn == 2 || turn == 3 || turn == 5 || turn == 8 || turn == 9)
+                ? prevPath : QString();
+            AiChatFileCard card{p, QFileInfo(p).fileName(), QStringLiteral("docx"),
+                                QFileInfo(p).size(), QString()};
+            pane->recordTurnFinalVisualsAndFiles(
+                turn == 0 ? QStringLiteral("build_gost_docx") : QStringLiteral("edit_word_document"),
+                {}, {card}, srcIn, {});
+            pane->flushTurnFinalVisualsIfAny();
+            QTest::qWait(15);
+
+            // On Turn 1, preview pane MUST have auto-opened!
+            if (turn == 0) {
+                QVERIFY2(previewPane->isVisible(), "Preview pane MUST auto-open after first generated deliverable");
+                auto *previewBtn = dock->findChild<QToolButton *>(QStringLiteral("aiHeaderPreviewBtn"));
+                QVERIFY(previewBtn != nullptr);
+                QVERIFY(previewBtn->isVisible());
+                QVERIFY(previewBtn->isChecked());
+
+                // User clicks Hide ('X') on the preview pane
+                auto *hideBtn = previewPane->findChild<QToolButton *>(QStringLiteral("aiPreviewHideBtn"));
+                QVERIFY(hideBtn != nullptr);
+                hideBtn->click();
+                QTest::qWait(20);
+                QVERIFY2(!previewPane->isVisible(), "Clicking Hide must close preview pane");
+                QVERIFY2(!previewBtn->isChecked(), "Header Preview button must reflect hidden state");
+                QVERIFY2(previewBtn->isVisible(), "Header Preview button MUST stay visible so user can reopen!");
+            }
+            prevPath = p;
+        }
+
+        // Add 5 iterations of an album PDF with random hex suffixes
+        const QStringList albumNames{
+            QStringLiteral("album_1111aaaa.pdf"),
+            QStringLiteral("album_2222bbbb.pdf"),
+            QStringLiteral("album_3333cccc.pdf"),
+            QStringLiteral("album_4444dddd.pdf"),
+            QStringLiteral("album_5555eeee.pdf")
+        };
+        for (int i = 0; i < albumNames.size(); ++i) {
+            const QString p = makeTextFile(albumNames.at(i), "%PDF-1.4\n%%EOF\n");
+            AiChatFileCard card{p, albumNames.at(i), QStringLiteral("pdf"),
+                                QFileInfo(p).size(), QStringLiteral("album:default")};
+            pane->recordTurnFinalVisualsAndFiles(QStringLiteral("publish_dwg_album"), {}, {card}, QString(), {QStringLiteral("album:default")});
+            pane->flushTurnFinalVisualsIfAny();
+        }
+
+        // Add 2 genuinely distinct numbered drawings (floor_1.dwg vs floor_2.dwg) -> MUST stay separate!
+        const QString fl1 = makeTextFile(QStringLiteral("floor_1.dwg"), "AC1027");
+        const QString fl2 = makeTextFile(QStringLiteral("floor_2.dwg"), "AC1027");
+        pane->recordTurnFinalVisualsAndFiles(QStringLiteral("build_dwg_drawing"), {},
+            {AiChatFileCard{fl1, QStringLiteral("floor_1.dwg"), QStringLiteral("dwg"), 6, QString()}}, QString(), {});
+        pane->flushTurnFinalVisualsIfAny();
+        pane->recordTurnFinalVisualsAndFiles(QStringLiteral("build_dwg_drawing"), {},
+            {AiChatFileCard{fl2, QStringLiteral("floor_2.dwg"), QStringLiteral("dwg"), 6, QString()}}, QString(), {});
+        pane->flushTurnFinalVisualsIfAny();
+        QTest::qWait(30);
+
+        // ASSERT: generatedArtifactFiles() has ONLY 4 final deliverables (NOT 10+5+10=25!)
+        const auto finalGen = pane->generatedArtifactFiles();
+        QStringList finalNames;
+        for (const auto &g : finalGen) finalNames << QFileInfo(g.first).fileName();
+        QVERIFY2(finalGen.size() == 4,
+                 qPrintable(QStringLiteral("Expected exactly 4 final deliverables, got %1: %2")
+                                .arg(finalGen.size()).arg(finalNames.join(QStringLiteral(", ")))));
+        QVERIFY(finalNames.contains(QStringLiteral("final_pz_to_client.docx")));
+        QVERIFY(finalNames.contains(QStringLiteral("album_5555eeee.pdf")));
+        QVERIFY(finalNames.contains(QStringLiteral("floor_1.dwg")));
+        QVERIFY(finalNames.contains(QStringLiteral("floor_2.dwg")));
+
+        // ASSERT: earlier superseded DOCX turns were downgraded from "Итоговый результат"
+        int finalDocxEntries = 0;
+        for (const auto &te : pane->mTranscript) {
+            for (const auto &fc : te.files) {
+                if (fc.kind == QLatin1String("docx") && !fc.superseded) {
+                    ++finalDocxEntries;
+                    QCOMPARE(QFileInfo(fc.filePath).fileName(), QStringLiteral("final_pz_to_client.docx"));
+                    QCOMPARE(fc.versionNum, 10);
+                }
+            }
+        }
+        QCOMPARE(finalDocxEntries, 1);
+
+        // ASSERT: Preview pane remained hidden while dismissed, and now REOPENS via header toggle button!
+        QVERIFY(!previewPane->isVisible());
+        auto *previewBtn = dock->findChild<QToolButton *>(QStringLiteral("aiHeaderPreviewBtn"));
+        QVERIFY(previewBtn != nullptr);
+        previewBtn->click();
+        QTest::qWait(60);
+        QVERIFY2(previewPane->isVisible(), "Clicking header 'Превью' button MUST reopen the preview pane");
+        QVERIFY(previewBtn->isChecked());
+
+        // Capture visual audit screenshots at wide (with preview open) & narrow (preview hidden)
+        QStringList lintIssues;
+        {
+            splitter->setSizes({640, 480});
+            QTest::qWait(60);
+            const AiUiLintReport wideLint = AiUiGeometryLinter::auditWidget(&hostWin, QStringLiteral("chat_with_preview_toggle_wide_1120x720"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&hostWin, QStringLiteral("chat_with_preview_toggle_wide_1120x720"), wideLint));
+            if (!wideLint.ok) lintIssues.append(wideLint.summary());
+        }
+
+        // Hide again, then reopen by clicking the "Превью" button inside mDeliverablesBar!
+        auto *hideBtn = previewPane->findChild<QToolButton *>(QStringLiteral("aiPreviewHideBtn"));
+        QVERIFY(hideBtn != nullptr);
+        hideBtn->click();
+        QTest::qWait(30);
+        QVERIFY(!previewPane->isVisible());
+
+        {
+            hostWin.resize(440, 680);
+            QTest::qWait(50);
+            const AiUiLintReport narrowLint = AiUiGeometryLinter::auditWidget(&hostWin, QStringLiteral("chat_with_preview_toggle_narrow_440x680"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&hostWin, QStringLiteral("chat_with_preview_toggle_narrow_440x680"), narrowLint));
+            if (!narrowLint.ok) lintIssues.append(narrowLint.summary());
+            hostWin.resize(1120, 720);
+            QTest::qWait(30);
+        }
+
+        QPushButton *deliverablePreviewBtn = nullptr;
+        for (QPushButton *btn : pane->mDeliverablesBar->findChildren<QPushButton *>()) {
+            if (btn->text().contains(QStringLiteral("Превью"))) {
+                deliverablePreviewBtn = btn;
+                break;
+            }
+        }
+        QVERIFY2(deliverablePreviewBtn != nullptr, "Deliverables bar must provide a 'Превью' button");
+        deliverablePreviewBtn->click();
+        QTest::qWait(50);
+        QVERIFY2(previewPane->isVisible(), "Clicking 'Превью' on a deliverable card MUST reopen the side preview pane");
+
+        // Save session and reload into a fresh pane -> verify 10 iterations STILL collapse to 4 final files!
+        pane->saveSessionNow();
+        const QString savedId = pane->sessionId();
+        AiChatSessionPane reloaded(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging, savedId);
+        const auto reloadedGen = reloaded.generatedArtifactFiles();
+        QCOMPARE(reloadedGen.size(), 4);
+
+        hostWin.close();
+        if (!lintIssues.isEmpty()) {
+            QFAIL(qPrintable(QStringLiteral("Preview toggle / deliverables layout lint failures:\n%1").arg(lintIssues.join(QLatin1Char('\n')))));
+        }
+    }
+}
+
+void tst_AiCore::testDeliverablesSlotRegistryAndGoldenReplay()
+{
+    // 1. Load real Golden Replay JSON fixture and drive REAL extractToolVisualsAndFiles +
+    //    AiChatSessionPane::ingestToolResultDeliverables + flushTurnFinalVisualsIfAny!
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QStandardPaths::setTestModeEnabled(true);
+    auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+
+    QString fixturePath = QFileInfo(QString::fromUtf8(__FILE__)).dir()
+        .filePath(QStringLiteral("fixtures/ux_regressions/ten_turn_deliverable_replay.json"));
+    if (!QFileInfo::exists(fixturePath)) {
+        fixturePath = QDir(QStringLiteral(QT_TESTCASE_BUILDDIR))
+            .filePath(QStringLiteral("fixtures/ux_regressions/ten_turn_deliverable_replay.json"));
+    }
+    QFile fxFile(fixturePath);
+    QVERIFY2(fxFile.open(QIODevice::ReadOnly), qPrintable(QStringLiteral("Missing fixture: %1").arg(fixturePath)));
+    QString fxRaw = QString::fromUtf8(fxFile.readAll());
+    fxRaw.replace(QStringLiteral("${DIR}"), QDir::fromNativeSeparators(tmpDir.path()));
+    QJsonParseError perr{};
+    const QJsonDocument fxDoc = QJsonDocument::fromJson(fxRaw.toUtf8(), &perr);
+    QVERIFY2(perr.error == QJsonParseError::NoError && fxDoc.isObject(), qPrintable(perr.errorString()));
+    const QJsonObject fx = fxDoc.object();
+
+    AiAgentService svc;
+    AiChatSessionPane pane(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging);
+    pane.resize(960, 720);
+    pane.show();
+    QTest::qWait(30);
+
+    AiTranscriptEntry userPrompt;
+    userPrompt.kind = AiTranscriptEntry::Kind::Message;
+    userPrompt.roleTitle = QStringLiteral("Инженер");
+    userPrompt.rawText = QStringLiteral("Сделай ПЗ, переделай через Python, переименуй, собери PDF, альбом и планы этажей.");
+    userPrompt.isUser = true;
+    pane.mTranscript.append(userPrompt);
+
+    auto materializeFile = [&](const QString &relName) {
+        const QString fullPath = tmpDir.filePath(relName);
+        if (relName.endsWith(QLatin1String(".docx"), Qt::CaseInsensitive)) {
+            QString err;
+            QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                fullPath, relName,
+                QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                       {QStringLiteral("text"), QStringLiteral("Содержимое %1").arg(relName)}}},
+                &err), qPrintable(err));
+        } else if (relName.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) {
+            QFile f(fullPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("%PDF-1.4\n%%EOF\n");
+        } else {
+            QFile f(fullPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("AC1027");
+        }
+    };
+
+    auto runStep = [&](const QJsonObject &stepObj) {
+        for (const QJsonValue &cf : stepObj.value(QStringLiteral("create_files")).toArray()) {
+            materializeFile(cf.toString());
+        }
+        const QString toolName = stepObj.value(QStringLiteral("tool")).toString();
+        const QJsonObject args = stepObj.value(QStringLiteral("args")).toObject();
+        const QJsonObject result = stepObj.value(QStringLiteral("result")).toObject();
+        const QJsonObject resSub = result.value(QStringLiteral("result")).toObject();
+
+        QList<AiChatImageItem> imgs;
+        QList<AiChatFileCard> files;
+        AiChatSessionPane::extractToolVisualsAndFiles(toolName, resSub, QJsonArray{}, pane.sessionMediaDir(), imgs, files);
+        pane.ingestToolResultDeliverables(toolName, args, result, false, imgs, files);
+    };
+
+    bool sawHistoryBtnDuringIterativeTurns = false;
+    for (const QJsonValue &tv : fx.value(QStringLiteral("turns")).toArray()) {
+        const QJsonObject turnObj = tv.toObject();
+        const int turnNum = turnObj.value(QStringLiteral("turn")).toInt(0);
+        if (turnObj.contains(QStringLiteral("steps"))) {
+            for (const QJsonValue &sv : turnObj.value(QStringLiteral("steps")).toArray()) {
+                runStep(sv.toObject());
+            }
+        } else {
+            runStep(turnObj);
+        }
+        pane.flushTurnFinalVisualsIfAny();
+        if (turnNum == 6 || turnNum == 8) {
+            const auto hb = pane.mDeliverablesBar->findChildren<QToolButton *>(QStringLiteral("aiDeliverableHistoryBtn"));
+            if (!hb.isEmpty()) sawHistoryBtnDuringIterativeTurns = true;
+        }
+    }
+    QTest::qWait(30);
+
+    // INVARIANT 1: Exact set of final deliverables (zero auxiliary page_pdfs, zero intermediate drafts!)
+    QStringList expectedNames;
+    for (const QJsonValue &ev : fx.value(QStringLiteral("expected_final_files")).toArray()) {
+        expectedNames << ev.toString();
+    }
+    const auto activeSlots = pane.sessionDeliverables().activeSlots(true);
+    QStringList actualNames;
+    for (const auto &s : activeSlots) {
+        actualNames << QFileInfo(s.current.filePath).fileName();
+    }
+    QVERIFY2(actualNames.size() == expectedNames.size(),
+             qPrintable(QStringLiteral("Expected %1 final slots (%2), got %3 (%4)")
+                            .arg(expectedNames.size()).arg(expectedNames.join(QStringLiteral(", ")))
+                            .arg(actualNames.size()).arg(actualNames.join(QStringLiteral(", ")))));
+    for (const QString &en : expectedNames) {
+        QVERIFY2(actualNames.contains(en),
+                 qPrintable(QStringLiteral("Missing expected final deliverable '%1' in [%2]")
+                                .arg(en, actualNames.join(QStringLiteral(", ")))));
+    }
+
+    // Verify exact revision counts: doc_1 (ПЗ) has v5 (4 superseded), companion PDF has v2, album has v2
+    const auto *pzSlot = pane.sessionDeliverables().findSlotById(QStringLiteral("doc_1"));
+    QVERIFY(pzSlot != nullptr);
+    QCOMPARE(QFileInfo(pzSlot->current.filePath).fileName(), QStringLiteral("ПЗ_раздел_КР_финал.docx"));
+    QCOMPARE(pzSlot->current.versionNum, 5);
+    QCOMPARE(pzSlot->history.size(), 4);
+
+    // INVARIANT 2: DeliverablesBar / Registry / PreviewPane (generatedArtifactFiles) are 100% identical!
+    const auto genPairs = pane.generatedArtifactFiles();
+    const auto regPairs = pane.sessionDeliverables().activeFilePairs(24, true);
+    QCOMPARE(genPairs, regPairs);
+
+    // INVARIANT 3: Prompt context block exposes active slot IDs to the LLM for subsequent turns
+    const QString promptCtx = pane.sessionDeliverables().buildPromptContextBlock();
+    QVERIFY(promptCtx.contains(QStringLiteral("doc_1")));
+    QVERIFY(promptCtx.contains(QStringLiteral("ПЗ_раздел_КР_финал.docx")));
+
+    // INVARIANT 4: History button appears in DeliverablesBar for iterated slots without cluttering the bar
+    QVERIFY2(sawHistoryBtnDuringIterativeTurns,
+             "Iterated deliverables in DeliverablesBar must provide a compact history menu button");
+
+    // INVARIANT 5: Save & reload preserves EXACT slots, versions, and history counts!
+    pane.saveSessionNow();
+    const QString savedId = pane.sessionId();
+    AiChatSessionPane reloaded(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging, savedId);
+    QCOMPARE(reloaded.sessionDeliverables().activeFilePairs(24, true), regPairs);
+    QCOMPARE(reloaded.sessionDeliverables().totalSupersededCount(), pane.sessionDeliverables().totalSupersededCount());
+
+    // INVARIANT 6: Runtime anomaly detector flags >3 non-plot slots of the same kind
+    AiSessionDeliverables anomalyTest;
+    for (int i = 1; i <= 4; ++i) {
+        AiDeliverablePublishInput in;
+        in.filePath = tmpDir.filePath(QStringLiteral("unrelated_doc_%1.docx").arg(i));
+        in.kind = QStringLiteral("docx");
+        in.sourceTool = QStringLiteral("build_gost_docx");
+        anomalyTest.publish(in);
+    }
+    QVERIFY2(!anomalyTest.detectAnomalies().isEmpty(),
+             "Runtime anomaly detector MUST flag >3 active same-kind non-plot slots");
+
+    pane.close();
+}
+
+void tst_AiCore::testLiveDwgBuildNoGuiFreezeAndTelemetry()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QStandardPaths::setTestModeEnabled(true);
+    auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+
+    // 1. Configure AiRuntimeTelemetry flight recorder to an isolated JSONL file
+    auto &tel = AiRuntimeTelemetry::instance();
+    const QString prevLogPath = tel.logFilePath();
+    const QString testLogPath = tmpDir.filePath(QStringLiteral("flight_recorder.jsonl"));
+    tel.setLogFilePath(testLogPath);
+    tel.clearInMemoryEvents();
+    auto restoreTel = qScopeGuard([&tel, prevLogPath]() {
+        tel.stopGuiWatchdog();
+        tel.setLogFilePath(prevLogPath);
+    });
+
+    // Helper: create a local loopback OpenAI-compatible server that returns build_dwg_drawing tool call then final answer
+    auto runLiveMode = [&](AiExecutionMode mode, const QString &tag, const QString &outDwgPath, bool cancelMidRun) {
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+        int turnCounter = 0;
+        QList<QTcpSocket *> sockets;
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                sockets.append(sock);
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &turnCounter, outDwgPath, cancelMidRun]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdr = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdr.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    buf->clear();
+
+                    const int reqNum = ++turnCounter;
+                    QByteArray body;
+                    if (reqNum == 1) {
+                        QString script;
+                        if (cancelMidRun) {
+                            // Slightly heavier drawing so stopExecution() hits while worker thread is busy
+                            QStringList parts;
+                            parts << QStringLiteral("cad.layer('L1',1,0.25);");
+                            for (int i = 0; i < 400; ++i) {
+                                parts << QStringLiteral("cad.line(%1,0,%1,200,{layer:'L1'});").arg(i * 2);
+                            }
+                            script = parts.join(QLatin1Char('\n'));
+                        } else {
+                            script = QStringLiteral(
+                                "cad.layer('ARCH_WALL',1,0.5);\n"
+                                "cad.line(0,0,1000,0,{layer:'ARCH_WALL'});\n"
+                                "cad.line(1000,0,1000,800,{layer:'ARCH_WALL'});\n"
+                                "cad.line(1000,800,0,800,{layer:'ARCH_WALL'});\n"
+                                "cad.line(0,800,0,0,{layer:'ARCH_WALL'});\n"
+                                "cad.text(100,400,'TEST_NO_FREEZE',25);\n");
+                        }
+                        const QJsonObject argsObj{
+                            {QStringLiteral("output_path"), outDwgPath},
+                            {QStringLiteral("cad_script"), script}
+                        };
+                        const QString argsStr = QString::fromUtf8(QJsonDocument(argsObj).toJson(QJsonDocument::Compact));
+                        const QJsonObject resp{
+                            {QStringLiteral("id"), QStringLiteral("chatcmpl-dwg-1")},
+                            {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                            {QStringLiteral("model"), QStringLiteral("mock-dwg-llm")},
+                            {QStringLiteral("choices"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("index"), 0},
+                                    {QStringLiteral("finish_reason"), QStringLiteral("tool_calls")},
+                                    {QStringLiteral("message"), QJsonObject{
+                                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                                        {QStringLiteral("content"), QStringLiteral("")},
+                                        {QStringLiteral("tool_calls"), QJsonArray{
+                                            QJsonObject{
+                                                {QStringLiteral("id"), QStringLiteral("call_build_dwg_1")},
+                                                {QStringLiteral("type"), QStringLiteral("function")},
+                                                {QStringLiteral("function"), QJsonObject{
+                                                    {QStringLiteral("name"), QStringLiteral("build_dwg_drawing")},
+                                                    {QStringLiteral("arguments"), argsStr}
+                                                }}
+                                            }
+                                        }}
+                                    }}
+                                }
+                            }}
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    } else {
+                        const QJsonObject resp{
+                            {QStringLiteral("id"), QStringLiteral("chatcmpl-dwg-2")},
+                            {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                            {QStringLiteral("model"), QStringLiteral("mock-dwg-llm")},
+                            {QStringLiteral("choices"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("index"), 0},
+                                    {QStringLiteral("finish_reason"), QStringLiteral("stop")},
+                                    {QStringLiteral("message"), QJsonObject{
+                                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                                        {QStringLiteral("content"), QStringLiteral("Чертёж успешно сгенерирован без зависания интерфейса.")}
+                                    }}
+                                }
+                            }}
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    }
+
+                    const QByteArray httpResp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                        "Connection: close\r\n\r\n" + body;
+                    sock->write(httpResp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, [sock, &sockets]() {
+                    sockets.removeAll(sock);
+                    sock->deleteLater();
+                });
+            }
+        });
+
+        tel.clearInMemoryEvents();
+        AiAgentService svc;
+        AiSettingsData s;
+        s.enableStreaming = false;
+        s.profiles.clear();
+        AiProviderProfile prof;
+        prof.id = QStringLiteral("mock_dwg_live");
+        prof.displayName = QStringLiteral("Mock DWG Live");
+        prof.provider = AiProviderType::CustomOpenAi;
+        prof.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(mockServer.serverPort());
+        prof.apiKey = QStringLiteral("sk-test-local");
+        prof.model = QStringLiteral("mock-dwg-llm");
+        s.profiles.append(prof);
+        s.activeProfileIndex = 0;
+
+        AiChatSessionPane pane(&svc, nullptr, s, false, mode);
+        pane.attachLocalFolders({tmpDir.path()});
+        pane.setUseCoreAgentRunner(true);
+        pane.setForceCoreRunnerOnLiveChat(true);
+        pane.resize(900, 680);
+        pane.show();
+        QTest::qWait(40);
+
+        tel.startGuiWatchdog(25, 350);
+        AiUiFreezeWatchdog watchdog(25);
+        watchdog.start();
+
+        pane.submitPromptText(QStringLiteral("Создай новый чертёж %1").arg(QFileInfo(outDwgPath).fileName()), true);
+        if (cancelMidRun) {
+            QTRY_VERIFY_WITH_TIMEOUT(pane.isBusy(), 3000);
+            QTest::qWait(120);
+            pane.stopExecution();
+            QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 15000);
+        } else {
+            QTRY_VERIFY_WITH_TIMEOUT(pane.isBusy(), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 45000);
+        }
+
+        const qint64 maxStallMs = watchdog.stop();
+        tel.stopGuiWatchdog();
+        qInfo().noquote() << QStringLiteral("[%1] maxStallMs=%2, gui_stalls=%3, gui_heavy=%4, tool_errors=%5, toolLogs=%6, staged=%7, busy=%8, reply=%9")
+                                 .arg(tag)
+                                 .arg(maxStallMs)
+                                 .arg(tel.countEventsByKind(QStringLiteral("gui_stall")))
+                                 .arg(tel.countEventsByKind(QStringLiteral("gui_thread_heavy_tool")))
+                                 .arg(tel.countEventsByKind(QStringLiteral("tool_error")))
+                                 .arg(pane.mToolLogs.size())
+                                 .arg(pane.stagedActionsCount())
+                                 .arg(pane.isBusy() ? 1 : 0)
+                                 .arg(pane.lastAssistantPreviewText().left(80));
+
+        QVERIFY2(maxStallMs < 350,
+                 qPrintable(QStringLiteral("[%1] GUI froze for %2 ms during live build_dwg_drawing!")
+                                .arg(tag).arg(maxStallMs)));
+        QCOMPARE(tel.countEventsByKind(QStringLiteral("gui_thread_heavy_tool")), 0);
+        QCOMPARE(tel.countEventsByKind(QStringLiteral("gui_stall")), 0);
+
+        if (!cancelMidRun) {
+            // Confirm build_dwg_drawing actually ran and succeeded in BOTH modes!
+            bool sawBuildOk = false;
+            for (const auto &tl : pane.mToolLogs) {
+                if (tl.toolName == QLatin1String("build_dwg_drawing") && tl.ok) {
+                    sawBuildOk = true;
+                    break;
+                }
+            }
+            QVERIFY2(sawBuildOk, qPrintable(QStringLiteral("[%1] Expected successful build_dwg_drawing in pane.mToolLogs (count=%2, staged=%3)")
+                                                .arg(tag).arg(pane.mToolLogs.size()).arg(pane.stagedActionsCount())));
+
+            if (mode == AiExecutionMode::Autonomous) {
+                QVERIFY2(QFileInfo::exists(outDwgPath) && QFileInfo(outDwgPath).size() > 100,
+                         qPrintable(QStringLiteral("[%1] Expected generated DWG at %2").arg(tag, outDwgPath)));
+            }
+        }
+
+        pane.close();
+        for (QTcpSocket *sock : sockets) {
+            if (sock) sock->abort();
+        }
+        mockServer.close();
+    };
+
+    // 2. Run REAL live async build_dwg_drawing in BOTH PlanStaging and Autonomous modes!
+    runLiveMode(AiExecutionMode::Autonomous,
+                QStringLiteral("live_dwg_autonomous"),
+                tmpDir.filePath(QStringLiteral("live_auto.dwg")),
+                false);
+    runLiveMode(AiExecutionMode::PlanStaging,
+                QStringLiteral("live_dwg_plan_staging"),
+                tmpDir.filePath(QStringLiteral("live_plan.dwg")),
+                false);
+
+    // 3. Mid-generation cancel responsiveness check
+    runLiveMode(AiExecutionMode::Autonomous,
+                QStringLiteral("live_dwg_cancel"),
+                tmpDir.filePath(QStringLiteral("live_cancel.dwg")),
+                true);
+
+    // 4. Verify AiRuntimeTelemetry records failures, writes JSONL, and exports clean diagnostic report
+    tel.clearInMemoryEvents();
+    tel.recordChatError(QStringLiteral("OpenAI"), QStringLiteral("gpt-4o"), QStringLiteral("http_500"), QStringLiteral("Server error"), QStringLiteral("sess-1"));
+    tel.recordDeliverableAnomaly(QStringLiteral("sess-1"), QStringLiteral("4 same-kind docx slots"));
+    tel.recordAuditWriteError(QStringLiteral("SQLSTATE 23502 test"));
+    tel.recordEnterprisePolicyStatus(true, 2, QStringLiteral("ok"));
+
+    QCOMPARE(tel.countEventsByKind(QStringLiteral("chat_error")), 1);
+    QCOMPARE(tel.countEventsByKind(QStringLiteral("deliverable_anomaly")), 1);
+    QCOMPARE(tel.countEventsByKind(QStringLiteral("audit_write_error")), 1);
+    QCOMPARE(tel.countEventsByKind(QStringLiteral("enterprise_policy_status")), 1);
+
+    QVERIFY(QFileInfo::exists(testLogPath));
+    QFile jf(testLogPath);
+    QVERIFY(jf.open(QIODevice::ReadOnly));
+    const QList<QByteArray> lines = jf.readAll().split('\n');
+    int validJsonLines = 0;
+    for (const QByteArray &ln : lines) {
+        if (ln.trimmed().isEmpty()) continue;
+        QJsonParseError perr{};
+        const QJsonDocument d = QJsonDocument::fromJson(ln, &perr);
+        QVERIFY2(perr.error == QJsonParseError::NoError && d.isObject(), qPrintable(perr.errorString()));
+        ++validJsonLines;
+    }
+    QVERIFY(validJsonLines >= 4);
+
+    const QJsonObject summary = tel.buildDiagnosticSummary();
+    QVERIFY(summary.contains(QStringLiteral("counts_by_kind")));
+    QVERIFY(summary.contains(QStringLiteral("max_gui_stall_ms")));
+
+    const QString reportPath = tmpDir.filePath(QStringLiteral("diag_report.json"));
+    QString err;
+    QVERIFY2(tel.exportDiagnosticReport(reportPath, &err), qPrintable(err));
+    QFile rf(reportPath);
+    QVERIFY(rf.open(QIODevice::ReadOnly));
+    const QJsonDocument repDoc = QJsonDocument::fromJson(rf.readAll());
+    QVERIFY(repDoc.isObject());
+    QVERIFY(repDoc.object().value(QStringLiteral("recent_events")).toArray().size() >= 4);
+}
+
+void tst_AiCore::testVisionWiringAndUnifiedScenarios()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QStandardPaths::setTestModeEnabled(true);
+    auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+
+    // Clean workflow prefs in isolated test org
+    class ScenarioTestHost final : public IAiHostBridge
+    {
+    public:
+        QString org = QStringLiteral("VProjectTestUnifiedScenarios");
+        QString app = QStringLiteral("AiCoreTestUnifiedScenarios");
+        AiHostAppIdentity appIdentity() const override
+        {
+            AiHostAppIdentity id = IAiHostBridge::appIdentity();
+            id.settingsOrg = org;
+            id.settingsApp = app;
+            return id;
+        }
+    };
+    ScenarioTestHost scHost;
+    {
+        QSettings cleanS(scHost.org, scHost.app);
+        cleanS.clear();
+        cleanS.sync();
+    }
+
+    // ── A. Corporate Vision E2E: build_dwg_drawing -> 2nd HTTP request actually contains image_url & honest flag ──
+    {
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+        int turnCounter = 0;
+        QList<QByteArray> capturedRequestBodies;
+        QList<QTcpSocket *> sockets;
+        const QString outDwgPath = tmpDir.filePath(QStringLiteral("vision_check.dwg"));
+
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                sockets.append(sock);
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &turnCounter, &capturedRequestBodies, outDwgPath]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdr = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdr.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    capturedRequestBodies.append(buf->mid(hdrEnd + 4, contentLen));
+                    buf->clear();
+
+                    const int reqNum = ++turnCounter;
+                    QByteArray body;
+                    if (reqNum == 1) {
+                        const QJsonObject argsObj{
+                            {QStringLiteral("output_path"), outDwgPath},
+                            {QStringLiteral("cad_script"), QStringLiteral(
+                                "cad.layer('WALL',1,0.5);\n"
+                                "cad.line(0,0,1000,0,{layer:'WALL'});\n"
+                                "cad.line(1000,0,1000,800,{layer:'WALL'});\n"
+                                "cad.line(1000,800,0,800,{layer:'WALL'});\n"
+                                "cad.line(0,800,0,0,{layer:'WALL'});\n"
+                                "cad.text(100,400,'VISION_E2E',30);\n")}
+                        };
+                        const QJsonObject resp{
+                            {QStringLiteral("id"), QStringLiteral("chatcmpl-vis-1")},
+                            {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                            {QStringLiteral("model"), QStringLiteral("corp-vision-model")},
+                            {QStringLiteral("choices"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("index"), 0},
+                                    {QStringLiteral("finish_reason"), QStringLiteral("tool_calls")},
+                                    {QStringLiteral("message"), QJsonObject{
+                                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                                        {QStringLiteral("content"), QStringLiteral("")},
+                                        {QStringLiteral("tool_calls"), QJsonArray{
+                                            QJsonObject{
+                                                {QStringLiteral("id"), QStringLiteral("call_vis_dwg")},
+                                                {QStringLiteral("type"), QStringLiteral("function")},
+                                                {QStringLiteral("function"), QJsonObject{
+                                                    {QStringLiteral("name"), QStringLiteral("build_dwg_drawing")},
+                                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(argsObj).toJson(QJsonDocument::Compact))}
+                                                }}
+                                            }
+                                        }}
+                                    }}
+                                }
+                            }}
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    } else {
+                        const QJsonObject resp{
+                            {QStringLiteral("id"), QStringLiteral("chatcmpl-vis-2")},
+                            {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                            {QStringLiteral("model"), QStringLiteral("corp-vision-model")},
+                            {QStringLiteral("choices"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("index"), 0},
+                                    {QStringLiteral("finish_reason"), QStringLiteral("stop")},
+                                    {QStringLiteral("message"), QJsonObject{
+                                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                                        {QStringLiteral("content"), QStringLiteral("Визуальная проверка чертежа выполнена.")}
+                                    }}
+                                }
+                            }}
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    }
+                    const QByteArray httpResp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                        "Connection: close\r\n\r\n" + body;
+                    sock->write(httpResp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, [sock, &sockets]() {
+                    sockets.removeAll(sock);
+                    sock->deleteLater();
+                });
+            }
+        });
+
+        AiAgentService svc;
+        AiSettingsData s;
+        s.enableStreaming = false;
+        AiProviderProfile corp;
+        corp.id = QStringLiteral("corp_vision_llm");
+        corp.displayName = QStringLiteral("Корпоративный Vision");
+        corp.provider = AiProviderType::CustomOpenAi;
+        corp.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(mockServer.serverPort());
+        corp.apiKey = QStringLiteral("sk-corp-vision-test");
+        corp.model = QStringLiteral("corp-vision-model");
+        corp.isCorporate = true;
+        corp.hasCorporateApiKey = true;
+        corp.supportsVision = true;
+        s.profiles = {corp};
+        s.activeProfileIndex = 0;
+
+        AiChatSessionPane pane(&svc, nullptr, s, false, AiExecutionMode::Autonomous);
+        pane.attachLocalFolders({tmpDir.path()});
+        pane.setUseCoreAgentRunner(true);
+        pane.setForceCoreRunnerOnLiveChat(true);
+        pane.resize(900, 680);
+        pane.show();
+        QTest::qWait(30);
+
+        // Verify system prompt explicitly instructs visual inspection when supportsVision == true
+        const QString sysPrompt = pane.effectiveSystemPrompt();
+        QVERIFY2(sysPrompt.contains(QStringLiteral("Визуальная сверка")) || sysPrompt.contains(QStringLiteral("глазами")),
+                 "System prompt MUST instruct Vision models to inspect rendered drawing previews visually");
+
+        pane.submitPromptText(QStringLiteral("Построй чертёж и проверь его глазами"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(pane.isBusy(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 45000);
+
+        QVERIFY2(capturedRequestBodies.size() >= 2,
+                 qPrintable(QStringLiteral("Expected >=2 HTTP requests, got %1").arg(capturedRequestBodies.size())));
+        const QByteArray req2Raw = capturedRequestBodies.at(1);
+        QVERIFY2(req2Raw.contains("\"image_url\"") && req2Raw.contains("data:image/jpeg;base64,"),
+                 "2nd HTTP request MUST carry rendered DWG JPEG preview in image_url for corporate Vision provider!");
+        QVERIFY2(req2Raw.contains("vision_images_attached"),
+                 "Tool payload in 2nd request MUST report vision_images_attached (NOT misleading vision_images_stripped)!");
+        QVERIFY2(!req2Raw.contains("vision_images_stripped"),
+                 "Tool payload MUST NOT say vision_images_stripped when images WERE attached to Vision!");
+
+        pane.close();
+        for (QTcpSocket *sock : sockets) {
+            if (sock) sock->abort();
+        }
+        mockServer.close();
+    }
+
+    // ── B. Vision blocked by policy: honest note, zero image_url sent ──
+    {
+        QVERIFY(AiPrivacyShield::scopeAppliesToTier(AiPrivacyScope::AllExternal, AiProviderTrustTier::ForeignCloud));
+        const QString blockedDwg = tmpDir.filePath(QStringLiteral("vision_blocked.dwg"));
+        AiAgentService svc;
+        AiToolCall call;
+        call.id = QStringLiteral("call_blocked_1");
+        call.name = QStringLiteral("build_dwg_drawing");
+        call.arguments = QJsonObject{
+            {QStringLiteral("output_path"), blockedDwg},
+            {QStringLiteral("also_render_preview"), true},
+            {QStringLiteral("cad_script"), QStringLiteral("cad.layer('W',1,0.5); cad.line(0,0,500,0,{layer:'W'}); cad.text(50,50,'BLK',20);")}
+        };
+        AiLlmResponse t1;
+        t1.ok = true;
+        t1.toolCalls = {call};
+        AiLlmResponse t2;
+        t2.ok = true;
+        t2.content = QStringLiteral("Готово без Vision.");
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            AiRecordedTurn{QStringLiteral("r1"), t1, {}, {}, false, false},
+            AiRecordedTurn{QStringLiteral("r2"), t2, {}, {}, false, false}
+        });
+
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = tr;
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::All;
+        cfg.profile.id = QStringLiteral("corp_foreign_blocked");
+        cfg.profile.provider = AiProviderType::OpenAI;
+        cfg.profile.baseUrl = QStringLiteral("https://api.openai.com/v1");
+        cfg.profile.model = QStringLiteral("gpt-4o");
+        cfg.profile.isCorporate = true;
+        cfg.profile.supportsVision = true;
+        cfg.attachVisionImages = false; // blocked by DLP/contour policy!
+        cfg.maxSteps = 4;
+
+        AiRunContext rctx = AiRunContext::create(
+            QStringLiteral("interactive_chat"),
+            AiToolExecutionContext::makeInteractiveChat(0, {tmpDir.path()}, false));
+        AiAgentRunner runner(rctx, cfg, deps);
+        QVERIFY(runner.start(0, QStringLiteral("Сделай чертёж")).accepted);
+        const QString req2Json = QString::fromUtf8(QJsonDocument(tr->recordedRequests().at(1).messages).toJson(QJsonDocument::Compact));
+        QVERIFY2(!req2Json.contains(QStringLiteral("image_url")), qPrintable(req2Json.right(500)));
+        QVERIFY2(req2Json.contains(QStringLiteral("vision_images_stripped")), qPrintable(req2Json.right(500)));
+        QVERIFY2(req2Json.contains(QStringLiteral("политикой безопасности")), qPrintable(req2Json.right(500)));
+    }
+
+    // ── C. Unified Scenarios: starter templates can be pinned, edited without duplication, hidden; NO locked submenu! ──
+    {
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&scHost);
+        auto restoreHost = qScopeGuard([prevHost]() { AiHostRegistry::setHost(prevHost); });
+        QFile::remove(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                          .filePath(QStringLiteral("ai_prompts_library.json")));
+
+        QList<AiPromptLibraryDialog::BuiltInRef> starters{
+            {QStringLiteral("wf_sa_1"), QStringLiteral("Стартовый А"), QStringLiteral("Общие"), QStringLiteral("Описание А"), QStringLiteral("Промпт А"), false},
+            {QStringLiteral("wf_sa_2"), QStringLiteral("Стартовый Б"), QStringLiteral("Чертежи DWG"), QStringLiteral("Описание Б"), QStringLiteral("Промпт Б"), true}
+        };
+
+        // 1. Pin starter A via dialog WITHOUT creating a duplicate
+        {
+            AiPromptLibraryDialog dlg(starters, false);
+            dlg.resize(900, 600);
+            dlg.show();
+            QTest::qWait(30);
+            QCOMPARE(dlg.visiblePromptCount(), 2);
+            // Select row containing "Стартовый А"
+            int rowA = -1;
+            for (int r = 0; r < dlg.promptTable()->rowCount(); ++r) {
+                if (dlg.promptTable()->item(r, 0)->text().contains(QStringLiteral("Стартовый А"))) rowA = r;
+            }
+            QVERIFY(rowA >= 0);
+            dlg.promptTable()->selectRow(rowA);
+            QTest::qWait(20);
+            auto *chk = dlg.findChild<QCheckBox *>();
+            QVERIFY(chk != nullptr);
+            QVERIFY(chk->isEnabled());
+            chk->setChecked(true);
+            QString err;
+            QVERIFY2(dlg.saveCurrentFromEditorForTest(&err), qPrintable(err));
+            // STILL exactly 2 rows — zero duplicate created!
+            QCOMPARE(dlg.visiblePromptCount(), 2);
+            QSet<QString> pinned, unpinned, hidden;
+            AiSessionStore::loadWorkflowPreferences(pinned, unpinned, hidden);
+            QVERIFY(pinned.contains(QStringLiteral("wf_sa_1")));
+
+            // 2. Edit starter A's prompt text and save -> replaces cleanly (STILL 2 rows, original hidden!)
+            auto *edit = dlg.findChild<QPlainTextEdit *>();
+            QVERIFY(edit != nullptr);
+            QVERIFY(!edit->isReadOnly());
+            edit->setPlainText(QStringLiteral("Изменённый промпт А"));
+            QVERIFY2(dlg.saveCurrentFromEditorForTest(&err), qPrintable(err));
+            QCOMPARE(dlg.visiblePromptCount(), 2);
+            AiSessionStore::loadWorkflowPreferences(pinned, unpinned, hidden);
+            QVERIFY(hidden.contains(QStringLiteral("wf_sa_1")));
+            dlg.close();
+        }
+
+        // 3. Root Scenarios menu has ZERO "Базовые сценарии" submenu and shows pinned items directly at top level!
+        {
+            AiAgentService svc;
+            AiChatSessionPane pane(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging);
+            QMenu menu;
+            pane.populateWorkflowsMenu(&menu);
+            bool hasCoreSubmenu = false;
+            bool foundEditedA = false;
+            for (QAction *a : menu.actions()) {
+                if (a->menu() && a->text().contains(QStringLiteral("Базовые сценарии"))) {
+                    hasCoreSubmenu = true;
+                }
+                if (a->text().contains(QStringLiteral("Стартовый А"))) {
+                    foundEditedA = true;
+                }
+            }
+            QVERIFY2(!hasCoreSubmenu, "Locked 'Базовые сценарии' submenu MUST be removed in unified Scenarios menu!");
+            QVERIFY2(foundEditedA, "Pinned/edited scenario MUST appear directly in root Scenarios menu (1-click)!");
+            pane.close();
         }
     }
 }

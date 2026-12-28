@@ -957,11 +957,17 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
         QString linkColor = textCol;
         if (fc.superseded) {
             const int v = fc.versionNum > 0 ? fc.versionNum : 1;
-            versionBadge = QStringLiteral(" <span style='color:%1; font-size:86%; border:1px solid %1; padding:0 4px;'>v%2 · устарела</span>")
+            versionBadge = QStringLiteral(" <span style='color:%1; font-size:84%; border:1px solid %1; padding:0 4px;'>v%2 · устарела</span>")
                                .arg(mutedCol).arg(v);
             linkColor = mutedCol;
-            cardStyle = QStringLiteral("margin:3px 0; padding:4px 8px; border:1px dashed %1; background:%2; color:%3; font-size:86%; opacity:0.75;")
+            cardStyle = QStringLiteral("margin:2px 0; padding:3px 8px; border:1px dashed %1; background:%2; color:%3; font-size:84%;")
                             .arg(borderCol, dark ? QStringLiteral("#141923") : QStringLiteral("#f8fafc"), mutedCol);
+            // Keep superseded history cards quiet and muted so only the final version draws attention.
+            actionsParts.clear();
+            actionsParts << QStringLiteral("<a href='%1/%2' style='color:%3; text-decoration:none;'>Открыть</a>")
+                                .arg(openPrefix).arg(i).arg(mutedCol);
+            actionsParts << QStringLiteral("<a href='%1/%2' style='color:%3; text-decoration:none;'>В папке</a>")
+                                .arg(revealPrefix).arg(i).arg(mutedCol);
         } else if (fc.versionNum >= 2) {
             const QString okBg = dark ? QStringLiteral("#052e16") : QStringLiteral("#dcfce7");
             const QString okFg = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
@@ -1184,7 +1190,16 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                      extrasHtml);
         }
 
-        const QString roleColor = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+        bool allSupersededFilesOnly = !entry.files.isEmpty() && entry.rawText.trimmed().isEmpty();
+        if (allSupersededFilesOnly) {
+            for (const auto &fc : entry.files) {
+                if (!fc.superseded) { allSupersededFilesOnly = false; break; }
+            }
+        }
+        const QString roleColor = allSupersededFilesOnly
+            ? (dark ? QStringLiteral("#64748b") : QStringLiteral("#64748b"))
+            : (dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d"));
+        const QString rolePrefix = allSupersededFilesOnly ? QStringLiteral("🗂") : QStringLiteral("🤖");
         QString actionsHtml;
         if (entryIndex >= 0 && !entry.rawText.trimmed().isEmpty()) {
             const QString mutedAct = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#596880");
@@ -1198,9 +1213,13 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                 .arg(entryIndex);
         }
 
+        const QString roleStyle = allSupersededFilesOnly
+            ? QStringLiteral("margin-top:6px; margin-bottom:1px; font-size:85%; color:%1; text-align:left;").arg(roleColor)
+            : QStringLiteral("margin-top:10px; margin-bottom:2px; font-weight:bold; color:%1; text-align:left;").arg(roleColor);
         return QString(
-            "<p style='margin-top:10px; margin-bottom:2px; font-weight:bold; color:%1; text-align:left;'>🤖 %2</p>%3%4%5")
-            .arg(roleColor,
+            "<p style='%1'>%2 %3</p>%4%5%6")
+            .arg(roleStyle,
+                 rolePrefix,
                  entry.roleTitle.toHtmlEscaped(),
                  bodyHtml,
                  extrasHtml,

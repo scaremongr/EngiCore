@@ -176,6 +176,8 @@ set(AICORE_CORE_HEADERS
     src/core/AiPrivacyShield.h
     src/core/AiReconciliationEngine.h
     src/core/AiSchedulerManager.h
+    src/core/AiRuntimeTelemetry.h
+    src/core/AiSessionDeliverables.h
     src/core/AiSessionStore.h
     src/core/AiToolAccessPolicy.h
     src/core/AiToolCancellation.h
@@ -316,6 +318,8 @@ set(AICORE_CORE_SOURCES
     src/core/AiPrivacyShield.cpp
     src/core/AiReconciliationEngine.cpp
     src/core/AiSchedulerManager.cpp
+    src/core/AiRuntimeTelemetry.cpp
+    src/core/AiSessionDeliverables.cpp
     src/core/AiSessionStore.cpp
     src/core/AiToolAccessPolicy.cpp
     src/core/AiToolCancellation.cpp

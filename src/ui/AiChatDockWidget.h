@@ -71,6 +71,11 @@ public:
     /// (hides dock title bar and disables floating/closing chrome).
     void setEmbeddedMode(bool embedded);
 
+    /// Enable the header/menu "Превью" toggle when the host attaches an AiArtifactPreviewPane.
+    void setPreviewPaneAvailable(bool available);
+    /// Sync the header/menu toggle state and optional previewable artifact count badge.
+    void setPreviewPaneVisibleState(bool visible, int previewableCount = -1);
+
     /// Convenience triggers for standalone host windows / menus / file explorers.
     void openSettings(int initialTab = 0);
     void reloadEnterpriseSettings();
@@ -99,6 +104,8 @@ public:
 signals:
     void activeSessionFilesChanged(const QStringList &attachedFiles,
                                    const QList<QPair<QString, QString>> &generatedFiles);
+    void previewToggleRequested(bool visible);
+    void previewFileInSidePaneRequested(const QString &filePath);
     void openIfc3dViewerRequested(const QString &ifcPath);
     void activeProjectTwinStatusChanged(const QString &summaryText,
                                         const QString &tooltipText,
@@ -160,6 +167,7 @@ private:
 
     void refreshSessionsUi(bool forceReloadStore = false);
     void updateHeaderBar();
+    void updatePreviewButtonVisuals();
     void emitActiveSessionFiles();
     void emitActiveProjectTwinStatus();
     void syncHeaderSpinnerState();
@@ -185,10 +193,15 @@ private:
     QMenu *mWorkflowsMenu = nullptr;
     QPushButton *mKbBtn = nullptr;
     QToolButton *mSchedulesBtn = nullptr;
+    QToolButton *mPreviewBtn = nullptr;
     QToolButton *mMoreBtn = nullptr;
     QMenu *mMoreMenu = nullptr;
+    QAction *mTogglePreviewAction = nullptr;
     QAction *mToggleTelemetryAction = nullptr;
     bool mShowTelemetryBar = false;
+    bool mPreviewPaneAvailable = false;
+    bool mPreviewPaneVisible = false;
+    int mPreviewableFilesCount = 0;
     QToolButton *mSettingsBtn = nullptr;
 
     // Floating zero-reflow Session Switcher Popover

@@ -1,7 +1,9 @@
 #include "AiPromptLibraryDialog.h"
 #include "AiDialogTheme.h"
+#include "AiSessionStore.h"
 
 #include <QAbstractItemView>
+#include <algorithm>
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
@@ -156,9 +158,9 @@ void AiPromptLibraryDialog::buildUi()
     mScopeFilter = new QComboBox(bodyWrap);
     setupExpandingCombo(mScopeFilter, 10);
     mScopeFilter->addItem(tr("Все доступные"), QStringLiteral("all"));
+    mScopeFilter->addItem(tr("Закреплённые в меню"), QStringLiteral("pinned"));
     mScopeFilter->addItem(tr("Общие (команда)"), QStringLiteral("shared"));
     mScopeFilter->addItem(tr("Мои личные"), QStringLiteral("personal"));
-    mScopeFilter->addItem(tr("Базовые (встроенные)"), QStringLiteral("builtin"));
     connect(mScopeFilter, qOverload<int>(&QComboBox::currentIndexChanged), this, &AiPromptLibraryDialog::applyFilters);
 
     mCategoryFilter = new QComboBox(bodyWrap);
@@ -379,10 +381,16 @@ void AiPromptLibraryDialog::applyFilters()
     const QString scope = mScopeFilter ? mScopeFilter->currentData().toString() : QStringLiteral("all");
     const QString cat = mCategoryFilter ? mCategoryFilter->currentData().toString() : QString();
 
-    auto matches = [&](const AiSharedPromptItem &it, bool isBuiltIn) -> bool {
+    QSet<QString> pinnedIds, unpinnedIds, hiddenIds;
+    AiSessionStore::loadWorkflowPreferences(pinnedIds, unpinnedIds, hiddenIds);
+    QHash<QString, int> usageCounts;
+    QHash<QString, qint64> usageLast;
+    AiSessionStore::loadWorkflowUsage(usageCounts, usageLast);
+
+    auto matches = [&](const AiSharedPromptItem &it, bool isBuiltIn, bool effPinned) -> bool {
+        if (scope == QLatin1String("pinned") && !effPinned) return false;
         if (scope == QLatin1String("shared") && (isBuiltIn || !it.isShared)) return false;
         if (scope == QLatin1String("personal") && (isBuiltIn || it.isShared)) return false;
-        if (scope == QLatin1String("builtin") && !isBuiltIn) return false;
         if (!cat.isEmpty() && it.category.compare(cat, Qt::CaseInsensitive) != 0) return false;
         if (!needle.isEmpty()) {
             const bool hit = it.title.toLower().contains(needle) ||
@@ -398,26 +406,54 @@ void AiPromptLibraryDialog::applyFilters()
 
     mVisibleEntries.clear();
     for (const auto &it : mStoredItems) {
-        if (matches(it, false)) {
-            mVisibleEntries.append(DisplayEntry{false, it});
+        const QString key = QStringLiteral("dbp_%1").arg(it.id);
+        const bool effPinned = pinnedIds.contains(key) || (it.isPinned && !unpinnedIds.contains(key));
+        const int effUsage = qMax(it.usageCount, usageCounts.value(key, 0));
+        if (matches(it, false, effPinned)) {
+            DisplayEntry de;
+            de.isBuiltIn = false;
+            de.effectivePinned = effPinned;
+            de.usageCount = effUsage;
+            de.item = it;
+            de.item.isPinned = effPinned;
+            de.item.usageCount = effUsage;
+            mVisibleEntries.append(de);
         }
     }
     for (const auto &b : mBuiltIns) {
+        if (hiddenIds.contains(b.id)) continue;
+        const bool effPinned = pinnedIds.contains(b.id) || (b.defaultPinned && !unpinnedIds.contains(b.id));
+        const int effUsage = usageCounts.value(b.id, 0);
         AiSharedPromptItem wrap;
         wrap.title = b.title;
         wrap.category = b.category.isEmpty() ? QStringLiteral("Общие") : b.category;
         wrap.description = b.description;
         wrap.promptText = b.promptText;
-        wrap.isShared = true;
-        wrap.isPinned = false;
-        wrap.canEdit = false;
-        wrap.authorName = tr("Система");
-        if (matches(wrap, true)) {
-            mVisibleEntries.append(DisplayEntry{true, wrap});
+        wrap.isShared = false;
+        wrap.isPinned = effPinned;
+        wrap.usageCount = effUsage;
+        wrap.canEdit = true;
+        wrap.authorName = tr("Шаблон");
+        if (matches(wrap, true, effPinned)) {
+            DisplayEntry de;
+            de.isBuiltIn = true;
+            de.starterId = b.id;
+            de.effectivePinned = effPinned;
+            de.usageCount = effUsage;
+            de.item = wrap;
+            mVisibleEntries.append(de);
         }
     }
 
+    // Sort unified list: pinned first, then most used, then title
+    std::stable_sort(mVisibleEntries.begin(), mVisibleEntries.end(), [](const DisplayEntry &a, const DisplayEntry &b) {
+        if (a.effectivePinned != b.effectivePinned) return a.effectivePinned;
+        if (a.usageCount != b.usageCount) return a.usageCount > b.usageCount;
+        return QString::localeAwareCompare(a.item.title, b.item.title) < 0;
+    });
+
     const qint64 prevSelId = mEditingPromptId;
+    const QString prevStarterId = mEditingStarterId;
     mTable->blockSignals(true);
     mTable->setRowCount(0);
     const AiDialogPalette pal = AiDialogTheme::palette(mDarkTheme);
@@ -427,17 +463,19 @@ void AiPromptLibraryDialog::applyFilters()
         const int r = mTable->rowCount();
         mTable->insertRow(r);
         auto *titleItem = new QTableWidgetItem(e.item.title);
-        if (!e.isBuiltIn && e.item.isPinned) {
+        if (e.effectivePinned) {
             titleItem->setIcon(AiDialogTheme::icon(AiIcon::Pin, pal.accent, 13));
         }
         titleItem->setToolTip(QStringLiteral("%1\nКатегория: %2").arg(e.item.title, e.item.category));
         mTable->setItem(r, 0, titleItem);
         const QString scopeLabel = e.isBuiltIn
-            ? tr("Базовый")
+            ? tr("Шаблон")
             : (e.item.isShared ? tr("Общий") : tr("Личный"));
         mTable->setItem(r, 1, new QTableWidgetItem(scopeLabel));
-        mTable->setItem(r, 2, new QTableWidgetItem(e.isBuiltIn ? QStringLiteral("—") : QString::number(e.item.usageCount)));
+        mTable->setItem(r, 2, new QTableWidgetItem(QString::number(e.usageCount)));
         if (!e.isBuiltIn && prevSelId > 0 && e.item.id == prevSelId) {
+            selectRow = r;
+        } else if (e.isBuiltIn && !prevStarterId.isEmpty() && e.starterId == prevStarterId) {
             selectRow = r;
         }
     }
@@ -459,6 +497,11 @@ void AiPromptLibraryDialog::populateEditor(const AiSharedPromptItem &item, bool 
     mSyncingEditor = true;
     mIsCreatingNew = isNew;
     mEditingPromptId = (isBuiltIn || isNew) ? 0 : item.id;
+    mEditingItemCanEdit = isNew || isBuiltIn || item.canEdit;
+    if (!isBuiltIn) {
+        mEditingStarterId.clear();
+        mEditingStarterRef = BuiltInRef{};
+    }
 
     mTitleEdit->setText(item.title);
     mTitleEdit->setCursorPosition(0);
@@ -471,29 +514,31 @@ void AiPromptLibraryDialog::populateEditor(const AiSharedPromptItem &item, bool 
     mDescEdit->setCursorPosition(0);
     mPromptEdit->setPlainText(item.promptText);
 
-    const bool editable = isNew || (!isBuiltIn && item.canEdit);
+    const bool editable = isNew || isBuiltIn || item.canEdit;
     mTitleEdit->setReadOnly(!editable);
     mCategoryEdit->setEnabled(editable);
     mScopeEdit->setEnabled(editable);
-    mPinnedCheck->setEnabled(editable);
+    // Any user can pin/unpin ANY scenario (including read-only team prompts) in their own menu!
+    mPinnedCheck->setEnabled(true);
     mTagsEdit->setReadOnly(!editable);
     mDescEdit->setReadOnly(!editable);
     mPromptEdit->setReadOnly(!editable);
-    mSaveBtn->setEnabled(editable);
-    mDeleteBtn->setEnabled(!isNew && !isBuiltIn && item.canEdit);
+    mSaveBtn->setEnabled(true);
+    mDeleteBtn->setEnabled(!isNew && (isBuiltIn || item.canEdit));
     mDupBtn->setEnabled(!item.promptText.trimmed().isEmpty());
 
     if (isNew) {
         mMetaLabel->setText(tr("Новый сценарий — заполните поля и нажмите «Сохранить»."));
     } else if (isBuiltIn) {
-        mMetaLabel->setText(tr("Базовый встроенный сценарий (только чтение). Нажмите «Копия», чтобы создать свою или общую копию."));
+        mMetaLabel->setText(tr("Стартовый шаблон · Использований: %1 — можно закрепить в меню, изменить под себя или скрыть.")
+                                .arg(item.usageCount));
     } else {
         const QString who = !item.authorName.isEmpty() ? item.authorName : item.authorLogin;
         QStringList meta;
         if (!who.isEmpty()) meta << tr("Автор: %1").arg(who);
         if (!item.updatedAt.isEmpty()) meta << tr("Обновлён: %1").arg(item.updatedAt);
         meta << tr("Использований: %1").arg(item.usageCount);
-        if (!item.canEdit) meta << tr("(только чтение — редактировать может автор или ГИП/админ)");
+        if (!item.canEdit) meta << tr("(текст доступен только для чтения; закрепление в меню — личное)");
         mMetaLabel->setText(meta.join(QStringLiteral(" · ")));
     }
     mSyncingEditor = false;
@@ -505,6 +550,13 @@ void AiPromptLibraryDialog::onSelectionChanged()
     const int r = mTable->currentRow();
     if (r < 0 || r >= mVisibleEntries.size()) return;
     const auto &e = mVisibleEntries.at(r);
+    if (e.isBuiltIn) {
+        mEditingStarterId = e.starterId;
+        mEditingStarterRef = BuiltInRef{e.starterId, e.item.title, e.item.category, e.item.description, e.item.promptText, e.effectivePinned};
+    } else {
+        mEditingStarterId.clear();
+        mEditingStarterRef = BuiltInRef{};
+    }
     populateEditor(e.item, e.isBuiltIn, false);
 }
 
@@ -540,15 +592,73 @@ void AiPromptLibraryDialog::onDuplicateClicked()
 
 bool AiPromptLibraryDialog::saveCurrentFromEditorForTest(QString *errOut)
 {
+    const QString title = mTitleEdit->text().trimmed();
+    const QString category = mCategoryEdit->currentText().trimmed();
+    const QString desc = mDescEdit->text().trimmed();
+    const QString tags = mTagsEdit->text().trimmed();
+    const QString promptTxt = mPromptEdit->toPlainText().trimmed();
+    const bool pinned = mPinnedCheck->isChecked();
+    const bool wantShared = mScopeEdit->currentData().toBool();
+
+    // Case 1: Read-only shared team prompt — save per-user pin preference only
+    if (!mIsCreatingNew && mEditingPromptId > 0 && !mEditingItemCanEdit) {
+        AiSessionStore::setWorkflowPinned(QStringLiteral("dbp_%1").arg(mEditingPromptId), pinned);
+        reloadFromStorage();
+        emit libraryChanged();
+        return true;
+    }
+
+    // Case 2: Starter template — pin/unpin without creating a duplicate if content wasn't edited
+    if (!mIsCreatingNew && !mEditingStarterId.isEmpty()) {
+        const bool contentChanged =
+            title != mEditingStarterRef.title ||
+            category != mEditingStarterRef.category ||
+            desc != mEditingStarterRef.description ||
+            promptTxt != mEditingStarterRef.promptText.trimmed() ||
+            !tags.isEmpty() ||
+            wantShared;
+        if (!contentChanged) {
+            AiSessionStore::setWorkflowPinned(mEditingStarterId, pinned);
+            reloadFromStorage();
+            emit libraryChanged();
+            return true;
+        }
+        // Content modified: save as a single unified stored prompt and hide the starter original
+        AiSharedPromptItem item;
+        item.id = 0;
+        item.title = title;
+        item.category = category;
+        item.description = desc;
+        item.tags = tags;
+        item.promptText = promptTxt;
+        item.isShared = wantShared;
+        item.isPinned = pinned;
+        item.canEdit = true;
+        QString err;
+        if (!AiHostRegistry::host()->saveSharedPrompt(item, &err)) {
+            if (errOut) *errOut = err;
+            return false;
+        }
+        AiSessionStore::setWorkflowHidden(mEditingStarterId, true);
+        AiSessionStore::setWorkflowPinned(QStringLiteral("dbp_%1").arg(item.id), pinned);
+        mEditingStarterId.clear();
+        mEditingStarterRef = BuiltInRef{};
+        mEditingPromptId = item.id;
+        mIsCreatingNew = false;
+        reloadFromStorage();
+        emit libraryChanged();
+        return true;
+    }
+
     AiSharedPromptItem item;
     item.id = mIsCreatingNew ? 0 : mEditingPromptId;
-    item.title = mTitleEdit->text().trimmed();
-    item.category = mCategoryEdit->currentText().trimmed();
-    item.description = mDescEdit->text().trimmed();
-    item.tags = mTagsEdit->text().trimmed();
-    item.promptText = mPromptEdit->toPlainText().trimmed();
-    item.isShared = mScopeEdit->currentData().toBool();
-    item.isPinned = mPinnedCheck->isChecked();
+    item.title = title;
+    item.category = category;
+    item.description = desc;
+    item.tags = tags;
+    item.promptText = promptTxt;
+    item.isShared = wantShared;
+    item.isPinned = pinned;
     item.canEdit = true;
 
     QString err;
@@ -556,6 +666,7 @@ bool AiPromptLibraryDialog::saveCurrentFromEditorForTest(QString *errOut)
         if (errOut) *errOut = err;
         return false;
     }
+    AiSessionStore::setWorkflowPinned(QStringLiteral("dbp_%1").arg(item.id), pinned);
     mEditingPromptId = item.id;
     mIsCreatingNew = false;
     reloadFromStorage();
@@ -577,7 +688,21 @@ void AiPromptLibraryDialog::onSaveClicked()
 
 void AiPromptLibraryDialog::onDeleteClicked()
 {
-    if (mIsCreatingNew || mEditingPromptId <= 0) return;
+    if (mIsCreatingNew) return;
+    if (!mEditingStarterId.isEmpty()) {
+        if (QMessageBox::question(this, tr("Скрыть сценарий"),
+                                  tr("Скрыть стартовый сценарий «%1» из меню и библиотеки?").arg(mTitleEdit->text().trimmed()),
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            return;
+        }
+        AiSessionStore::setWorkflowHidden(mEditingStarterId, true);
+        mEditingStarterId.clear();
+        mEditingStarterRef = BuiltInRef{};
+        reloadFromStorage();
+        emit libraryChanged();
+        return;
+    }
+    if (mEditingPromptId <= 0) return;
     if (QMessageBox::question(this, tr("Удалить промпт"),
                               tr("Удалить сценарий «%1»?").arg(mTitleEdit->text().trimmed()),
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {

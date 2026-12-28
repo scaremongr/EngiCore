@@ -15,6 +15,8 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QFontMetrics>
+#include <QGroupBox>
+#include <QHeaderView>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -23,19 +25,25 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QPainter>
 #include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QRect>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
 #include <QString>
 #include <QStringList>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTextBrowser>
+#include <QTextDocument>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
 #include <QWidget>
@@ -111,12 +119,39 @@ public:
         return qobject_cast<const QPushButton *>(w) ||
                qobject_cast<const QToolButton *>(w) ||
                qobject_cast<const QCheckBox *>(w) ||
+               qobject_cast<const QRadioButton *>(w) ||
                qobject_cast<const QComboBox *>(w) ||
                qobject_cast<const QLineEdit *>(w) ||
                qobject_cast<const QAbstractSpinBox *>(w) ||
                qobject_cast<const QPlainTextEdit *>(w) ||
+               qobject_cast<const QTextEdit *>(w) ||
                qobject_cast<const QTableWidget *>(w) ||
                qobject_cast<const QListWidget *>(w);
+    }
+
+    static bool isSegmentedOrClusterControl(const QWidget *w)
+    {
+        if (!w) return false;
+        if (w->property("aiSegment").toBool()) return true;
+        const QString on = w->objectName();
+        if (on.contains(QLatin1String("Seg"), Qt::CaseSensitive) ||
+            on == QLatin1String("aiAdminBlockedTabBtn") ||
+            on == QLatin1String("aiAdminConfTabBtn") ||
+            on.startsWith(QLatin1String("qt_"))) {
+            return true;
+        }
+        return false;
+    }
+
+    static QString extractPlainText(const QString &raw, Qt::TextFormat fmt)
+    {
+        if (fmt == Qt::PlainText) return raw;
+        if (fmt == Qt::RichText || (fmt == Qt::AutoText && raw.contains(QLatin1Char('<')) && raw.contains(QLatin1Char('>')))) {
+            QTextDocument doc;
+            doc.setHtml(raw);
+            return doc.toPlainText();
+        }
+        return raw;
     }
 
     static bool isInsideScrollArea(const QWidget *w, const QWidget *root, bool *hasHorizontalBarOff = nullptr)
@@ -276,6 +311,87 @@ public:
                 }
             }
 
+            // 1c. QTabBar tab label truncation check
+            if (const auto *tb = qobject_cast<const QTabBar *>(w)) {
+                const QFontMetrics fm(tb->font());
+                for (int i = 0; i < tb->count(); ++i) {
+                    const QString clean = stripMnemonicAndEmojiPrefix(tb->tabText(i));
+                    if (clean.size() < 2) continue;
+                    const QRect tr = tb->tabRect(i);
+                    if (tr.isEmpty() || tr.width() < 24) continue;
+                    const int needW = fm.horizontalAdvance(clean) + 12;
+                    if (tr.width() + 4 < needW) {
+                        rep.issues.append(QStringLiteral("TAB_TEXT_CLIP: %1 tab[%2]='%3' w=%4 needs>=%5")
+                                              .arg(describeWidget(tb)).arg(i).arg(clean).arg(tr.width()).arg(needW));
+                    }
+                }
+            }
+
+            // 1d. QGroupBox title truncation check
+            if (const auto *gb = qobject_cast<const QGroupBox *>(w)) {
+                const QString clean = stripMnemonicAndEmojiPrefix(gb->title());
+                if (clean.size() >= 3 && gb->width() >= 40) {
+                    const QFontMetrics fm(gb->font());
+                    const int needW = fm.horizontalAdvance(clean) + (gb->isCheckable() ? 34 : 16);
+                    if (gb->width() + 4 < needW) {
+                        rep.issues.append(QStringLiteral("GROUPBOX_TEXT_CLIP: %1 needs>=%2px for '%3'")
+                                              .arg(describeWidget(gb)).arg(needW).arg(clean));
+                    }
+                }
+            }
+
+            // 1e. QHeaderView horizontal column header truncation check
+            if (const auto *hv = qobject_cast<const QHeaderView *>(w)) {
+                if (hv->orientation() == Qt::Horizontal && hv->model()) {
+                    const QFontMetrics fm(hv->font());
+                    for (int c = 0; c < hv->count(); ++c) {
+                        if (hv->isSectionHidden(c)) continue;
+                        const int secW = hv->sectionSize(c);
+                        if (secW <= 0) continue;
+                        const QString hdr = hv->model()->headerData(c, Qt::Horizontal, Qt::DisplayRole).toString().simplified();
+                        if (hdr.size() < 3) continue;
+                        const int needW = fm.horizontalAdvance(hdr) + 10;
+                        if (secW + 4 < needW) {
+                            rep.issues.append(QStringLiteral("HEADER_TEXT_CLIP: %1 col[%2]='%3' w=%4 needs>=%5")
+                                                  .arg(describeWidget(hv)).arg(c).arg(hdr).arg(secW).arg(needW));
+                        }
+                    }
+                }
+            }
+
+            // 1f. QLabel text truncation check (previously completely skipped!)
+            if (const auto *lbl = qobject_cast<const QLabel *>(w)) {
+                if (!lbl->property("aiAllowElide").toBool() &&
+                    lbl->objectName() != QLatin1String("aiPreviewTitle") &&
+                    !(lbl->sizePolicy().horizontalPolicy() == QSizePolicy::Ignored && !lbl->wordWrap())) {
+                    const QString rawTxt = lbl->text();
+                    const QString plain = extractPlainText(rawTxt, lbl->textFormat()).trimmed();
+                    if (!plain.isEmpty() && !lbl->pixmap(Qt::ReturnByValue).size().isValid()) {
+                        const QMargins cm = lbl->contentsMargins();
+                        const int padH = cm.left() + cm.right() + lbl->margin() * 2;
+                        const int availW = lbl->width() - padH;
+                        const QFontMetrics fm(lbl->font());
+                        if (!lbl->wordWrap() && !plain.contains(QLatin1Char('\n'))) {
+                            const int needW = fm.horizontalAdvance(plain);
+                            if (availW > 0 && needW > availW + 6) {
+                                rep.issues.append(QStringLiteral("LABEL_TEXT_CLIP: %1 availW=%2 needs>=%3 for '%4'")
+                                                      .arg(describeWidget(lbl)).arg(availW).arg(needW).arg(plain.left(40)));
+                            }
+                            if (lbl->height() > 0 && lbl->height() < fm.height() - 1) {
+                                rep.issues.append(QStringLiteral("LABEL_HEIGHT_CLIP: %1 h=%2 fmH=%3")
+                                                      .arg(describeWidget(lbl)).arg(lbl->height()).arg(fm.height()));
+                            }
+                        } else if (lbl->wordWrap() && lbl->hasHeightForWidth() && lbl->width() >= 40) {
+                            const int needH = lbl->heightForWidth(lbl->width());
+                            if (needH > lbl->height() + 6) {
+                                rep.issues.append(QStringLiteral("LABEL_WRAP_CLIP: %1 h=%2 needs>=%3 for '%4'")
+                                                      .arg(describeWidget(lbl)).arg(lbl->height()).arg(needH).arg(plain.left(40)));
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!isInteractiveSibling(w)) continue;
             ++rep.checkedWidgets;
 
@@ -317,15 +433,74 @@ public:
                 }
             }
 
-            // 4. Button text truncation check (skip short icon-only buttons like ↑ ↓ … + 🗑)
+            // 3b. Multi-line editable text fields must be tall enough AND vertically resizable!
+            // Exempt the single-row-expanding chat composer input inside aiComposerCard.
+            const bool isChatComposerInput =
+                w->parentWidget() && w->parentWidget()->objectName() == QLatin1String("aiComposerCard");
+            if (!qobject_cast<const QTextBrowser *>(w) && !isChatComposerInput) {
+                const QPlainTextEdit *pte = qobject_cast<const QPlainTextEdit *>(w);
+                const QTextEdit *te = qobject_cast<const QTextEdit *>(w);
+                if ((pte && !pte->isReadOnly()) || (te && !te->isReadOnly())) {
+                    if (!w->property("aiCompactEditor").toBool()) {
+                        if (w->height() < 80) {
+                            rep.issues.append(QStringLiteral("CRAMPED_TEXT_EDITOR: %1 h=%2 (<80px)")
+                                                  .arg(describeWidget(w)).arg(w->height()));
+                        }
+                        if (w->maximumHeight() < 200 ||
+                            w->sizePolicy().verticalPolicy() == QSizePolicy::Fixed) {
+                            rep.issues.append(QStringLiteral("UNRESIZABLE_TEXT_EDITOR: %1 maxH=%2 vPolicy=%3")
+                                                  .arg(describeWidget(w)).arg(w->maximumHeight())
+                                                  .arg(static_cast<int>(w->sizePolicy().verticalPolicy())));
+                        }
+                    }
+                }
+            }
+
+            // 4. Button / ToolButton / CheckBox / RadioButton text truncation checks
             if (const auto *btn = qobject_cast<const QPushButton *>(w)) {
                 const QString clean = stripMnemonicAndEmojiPrefix(btn->text());
                 if (clean.size() >= 3) {
                     const QFontMetrics fm(btn->font());
-                    const int neededTextW = fm.horizontalAdvance(clean) + 6;
+                    const int iconW = btn->icon().isNull() ? 0 : (btn->iconSize().width() + 5);
+                    const int arrowW = btn->menu() ? 14 : 0;
+                    const int neededTextW = fm.horizontalAdvance(clean) + iconW + arrowW + 10;
                     if (btn->width() < neededTextW) {
                         rep.issues.append(QStringLiteral("BUTTON_TEXT_CLIP: %1 needs>=%2px for '%3'")
                                               .arg(describeWidget(btn)).arg(neededTextW).arg(clean));
+                    }
+                }
+            } else if (const auto *tb = qobject_cast<const QToolButton *>(w)) {
+                if (tb->toolButtonStyle() != Qt::ToolButtonIconOnly) {
+                    const QString clean = stripMnemonicAndEmojiPrefix(tb->text());
+                    if (clean.size() >= 2) {
+                        const QFontMetrics fm(tb->font());
+                        const int iconW = tb->icon().isNull() ? 0 : (tb->iconSize().width() + 5);
+                        const int arrowW = tb->menu() ? 12 : 0;
+                        const int neededTextW = fm.horizontalAdvance(clean) + iconW + arrowW + 8;
+                        if (tb->width() + 2 < neededTextW) {
+                            rep.issues.append(QStringLiteral("TOOLBTN_TEXT_CLIP: %1 needs>=%2px for '%3'")
+                                                  .arg(describeWidget(tb)).arg(neededTextW).arg(clean));
+                        }
+                    }
+                }
+            } else if (const auto *chk = qobject_cast<const QCheckBox *>(w)) {
+                const QString clean = stripMnemonicAndEmojiPrefix(chk->text());
+                if (clean.size() >= 3) {
+                    const QFontMetrics fm(chk->font());
+                    const int neededW = fm.horizontalAdvance(clean) + 20;
+                    if (chk->width() + 4 < neededW) {
+                        rep.issues.append(QStringLiteral("CHECK_TEXT_CLIP: %1 needs>=%2px for '%3'")
+                                              .arg(describeWidget(chk)).arg(neededW).arg(clean));
+                    }
+                }
+            } else if (const auto *rb = qobject_cast<const QRadioButton *>(w)) {
+                const QString clean = stripMnemonicAndEmojiPrefix(rb->text());
+                if (clean.size() >= 3) {
+                    const QFontMetrics fm(rb->font());
+                    const int neededW = fm.horizontalAdvance(clean) + 20;
+                    if (rb->width() + 4 < neededW) {
+                        rep.issues.append(QStringLiteral("CHECK_TEXT_CLIP: %1 needs>=%2px for '%3'")
+                                              .arg(describeWidget(rb)).arg(neededW).arg(clean));
                     }
                 }
             }
@@ -344,7 +519,7 @@ public:
                 }
             }
 
-            // 6. Sibling overlap check (once per parent)
+            // 6. Sibling overlap & cramped-gap check (once per parent; includes visible QLabels!)
             if (parent && !checkedParents.contains(parent)) {
                 checkedParents.insert(parent);
                 QList<QWidget *> sibs;
@@ -352,11 +527,13 @@ public:
                     auto *cw = qobject_cast<QWidget *>(childObj);
                     if (!cw || !cw->isVisibleTo(root)) continue;
                     if (isInternalSubControl(cw)) continue;
-                    if (!isInteractiveSibling(cw)) continue;
+                    const bool isLbl = qobject_cast<const QLabel *>(cw) != nullptr;
+                    if (!isInteractiveSibling(cw) && !isLbl) continue;
                     sibs.append(cw);
                 }
                 for (int i = 0; i < sibs.size(); ++i) {
                     const QRect ri = sibs[i]->geometry();
+                    const bool iInter = isInteractiveSibling(sibs[i]);
                     for (int j = i + 1; j < sibs.size(); ++j) {
                         const QRect rj = sibs[j]->geometry();
                         const QRect inter = ri.intersected(rj);
@@ -364,6 +541,30 @@ public:
                             rep.issues.append(QStringLiteral("OVERLAP: %1 <-> %2 (inter %3x%4)")
                                                   .arg(describeWidget(sibs[i]), describeWidget(sibs[j]))
                                                   .arg(inter.width()).arg(inter.height()));
+                        } else if (iInter && isInteractiveSibling(sibs[j]) &&
+                                   !isSegmentedOrClusterControl(sibs[i]) &&
+                                   !isSegmentedOrClusterControl(sibs[j])) {
+                            const QString ni = sibs[i]->objectName();
+                            const QString nj = sibs[j]->objectName();
+                            const bool sameAttachChip =
+                                (ni == QLatin1String("aiAttachChipMain") && nj == QLatin1String("aiAttachChipClose")) ||
+                                (ni == QLatin1String("aiAttachChipClose") && nj == QLatin1String("aiAttachChipMain"));
+                            if (sameAttachChip) continue;
+                            const int yOverlap = qMin(ri.bottom(), rj.bottom()) - qMax(ri.top(), rj.top());
+                            const int xOverlap = qMin(ri.right(), rj.right()) - qMax(ri.left(), rj.left());
+                            if (yOverlap >= qMin(ri.height(), rj.height()) / 2) {
+                                const int hGap = qMax(ri.left() - rj.right(), rj.left() - ri.right()) - 1;
+                                if (hGap >= 0 && hGap < 2) {
+                                    rep.issues.append(QStringLiteral("CRAMPED_GAP: %1 <-> %2 (hGap=%3px)")
+                                                          .arg(describeWidget(sibs[i]), describeWidget(sibs[j])).arg(hGap));
+                                }
+                            } else if (xOverlap >= qMin(ri.width(), rj.width()) / 2) {
+                                const int vGap = qMax(ri.top() - rj.bottom(), rj.top() - ri.bottom()) - 1;
+                                if (vGap >= 0 && vGap < 2) {
+                                    rep.issues.append(QStringLiteral("CRAMPED_GAP: %1 <-> %2 (vGap=%3px)")
+                                                          .arg(describeWidget(sibs[i]), describeWidget(sibs[j])).arg(vGap));
+                                }
+                            }
                         }
                     }
                 }

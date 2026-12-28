@@ -3,10 +3,12 @@
 #include "AiBridgeServer.h"
 #include "AiChatSessionPane.h"
 #include "AiCronSchedule.h"
+#include "AiDialogTheme.h"
 #include "AiDomainGuide.h"
 #include "AiHostBridge.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "AiRuntimeTelemetry.h"
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
 #include "AiSessionStore.h"
@@ -18,6 +20,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QEvent>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
 #include <QGuiApplication>
@@ -409,6 +412,71 @@ void AiChatDockWidget::setEmbeddedMode(bool embedded)
     }
 }
 
+void AiChatDockWidget::setPreviewPaneAvailable(bool available)
+{
+    mPreviewPaneAvailable = available;
+    if (mPreviewBtn) {
+        mPreviewBtn->setVisible(available);
+    }
+    if (mTogglePreviewAction) {
+        mTogglePreviewAction->setVisible(available);
+    }
+    for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
+        if (auto *p = it.value()) {
+            p->setSidePreviewAvailable(available);
+        }
+    }
+    updatePreviewButtonVisuals();
+}
+
+void AiChatDockWidget::setPreviewPaneVisibleState(bool visible, int previewableCount)
+{
+    mPreviewPaneVisible = visible;
+    if (previewableCount >= 0) {
+        mPreviewableFilesCount = previewableCount;
+    }
+    updatePreviewButtonVisuals();
+}
+
+void AiChatDockWidget::updatePreviewButtonVisuals()
+{
+    const bool dark = isDarkTheme();
+    if (mPreviewBtn) {
+        const QSignalBlocker blk(mPreviewBtn);
+        mPreviewBtn->setChecked(mPreviewPaneVisible);
+        mPreviewBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Eye, dark, false, 13));
+        const bool showText = width() <= 0 || width() >= 480;
+        if (showText) {
+            mPreviewBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            mPreviewBtn->setText(mPreviewableFilesCount > 0
+                                     ? tr("Превью (%1)").arg(mPreviewableFilesCount)
+                                     : tr("Превью"));
+        } else {
+            mPreviewBtn->setToolButtonStyle(mPreviewableFilesCount > 0 ? Qt::ToolButtonTextBesideIcon : Qt::ToolButtonIconOnly);
+            mPreviewBtn->setText(mPreviewableFilesCount > 0 ? QString::number(mPreviewableFilesCount) : QString());
+        }
+        const bool hasFiles = mPreviewableFilesCount > 0;
+        const bool prevHasFiles = mPreviewBtn->property("hasPreviewFiles").toBool();
+        const bool prevActive = mPreviewBtn->property("previewActive").toBool();
+        if (prevHasFiles != hasFiles || prevActive != mPreviewPaneVisible) {
+            mPreviewBtn->setProperty("hasPreviewFiles", hasFiles);
+            mPreviewBtn->setProperty("previewActive", mPreviewPaneVisible);
+            mPreviewBtn->style()->unpolish(mPreviewBtn);
+            mPreviewBtn->style()->polish(mPreviewBtn);
+        }
+        const QString statusLine = mPreviewPaneVisible
+            ? tr("Боковая панель предпросмотра открыта — нажмите, чтобы скрыть (Ctrl+Shift+P)")
+            : (hasFiles
+                   ? tr("Показать боковую панель предпросмотра (%1 файл.) (Ctrl+Shift+P)").arg(mPreviewableFilesCount)
+                   : tr("Показать боковую панель предпросмотра документов (Ctrl+Shift+P)"));
+        mPreviewBtn->setToolTip(statusLine);
+    }
+    if (mTogglePreviewAction) {
+        const QSignalBlocker blk(mTogglePreviewAction);
+        mTogglePreviewAction->setChecked(mPreviewPaneVisible);
+    }
+}
+
 void AiChatDockWidget::openSettings(int initialTab)
 {
     onOpenSettingsAtTab(initialTab);
@@ -416,10 +484,20 @@ void AiChatDockWidget::openSettings(int initialTab)
 
 void AiChatDockWidget::reloadEnterpriseSettings()
 {
+    const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+    QSettings s(appId.settingsOrg, appId.settingsApp);
+    const QString savedActiveId = s.value(QStringLiteral("activeProfileId")).toString().trimmed();
+
     loadSharedSettings();
+
+    const bool preferSavedCorporate = !savedActiveId.isEmpty() &&
+                                      d->settings.activeProfileIndex >= 0 &&
+                                      d->settings.activeProfileIndex < d->settings.profiles.size() &&
+                                      d->settings.profiles[d->settings.activeProfileIndex].id == savedActiveId &&
+                                      d->settings.profiles[d->settings.activeProfileIndex].isCorporate;
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (auto *p = it.value()) {
-            p->applySharedSettings(d->settings, mHasCustomSystemPrompt, false);
+            p->applySharedSettings(d->settings, mHasCustomSystemPrompt, preferSavedCorporate);
         }
     }
 }
@@ -579,6 +657,9 @@ void AiChatDockWidget::resizeEvent(QResizeEvent *event)
 {
     QDockWidget::resizeEvent(event);
     // AiSessionHeaderButton elides directly inside paintEvent() — zero setText()/LayoutRequest during resize!
+    if (mPreviewPaneAvailable && mPreviewBtn) {
+        updatePreviewButtonVisuals();
+    }
 }
 
 bool AiChatDockWidget::eventFilter(QObject *watched, QEvent *event)
@@ -776,6 +857,21 @@ void AiChatDockWidget::setupUi()
     connect(mSchedulesBtn, &QToolButton::clicked, this, &AiChatDockWidget::onToggleSchedulesPopup);
     hdrLay->addWidget(mSchedulesBtn, 0);
 
+    mPreviewBtn = new QToolButton(mHeaderBar);
+    mPreviewBtn->setObjectName(QStringLiteral("aiHeaderPreviewBtn"));
+    mPreviewBtn->setCheckable(true);
+    mPreviewBtn->setChecked(false);
+    mPreviewBtn->setCursor(Qt::PointingHandCursor);
+    mPreviewBtn->setFixedHeight(kHdrH);
+    mPreviewBtn->setMinimumWidth(26);
+    mPreviewBtn->setVisible(false); // Shown automatically when host attaches AiArtifactPreviewPane
+    connect(mPreviewBtn, &QToolButton::toggled, this, [this](bool checked) {
+        mPreviewPaneVisible = checked;
+        updatePreviewButtonVisuals();
+        emit previewToggleRequested(checked);
+    });
+    hdrLay->addWidget(mPreviewBtn, 0);
+
     mMoreBtn = new QToolButton(mHeaderBar);
     mMoreBtn->setObjectName(QStringLiteral("aiHeaderIconBtn"));
     mMoreBtn->setText(QStringLiteral("⋯"));
@@ -784,6 +880,15 @@ void AiChatDockWidget::setupUi()
     mMoreBtn->setCursor(Qt::PointingHandCursor);
     mMoreBtn->setFixedSize(25, kHdrH);
     mMoreMenu = new QMenu(mMoreBtn);
+    mTogglePreviewAction = mMoreMenu->addAction(tr("Боковая панель предпросмотра (Ctrl+Shift+P)"));
+    mTogglePreviewAction->setCheckable(true);
+    mTogglePreviewAction->setChecked(false);
+    mTogglePreviewAction->setVisible(false);
+    connect(mTogglePreviewAction, &QAction::toggled, this, [this](bool checked) {
+        mPreviewPaneVisible = checked;
+        updatePreviewButtonVisuals();
+        emit previewToggleRequested(checked);
+    });
     mMoreMenu->addAction(tr("↻ Изменить и повторить последний запрос"), this, [this]() {
         if (auto *p = activePane()) p->triggerRetryLast();
     });
@@ -802,6 +907,22 @@ void AiChatDockWidget::setupUi()
     });
     mMoreMenu->addAction(tr("ℹ️ Контекст и диагностика сессии..."), this, [this]() {
         if (auto *p = activePane()) p->triggerSessionInfo();
+    });
+    mMoreMenu->addAction(tr("📋 Экспорт отладочной телеметрии (JSON)..."), this, [this]() {
+        const QString defPath = QDir(QDir::homePath()).filePath(
+            QStringLiteral("ai_diagnostic_%1.json")
+                .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
+        const QString outPath = QFileDialog::getSaveFileName(
+            this, tr("Экспорт отладочной телеметрии ИИ"), defPath, tr("JSON (*.json)"));
+        if (outPath.isEmpty()) return;
+        QString err;
+        if (!AiRuntimeTelemetry::instance().exportDiagnosticReport(outPath, &err)) {
+            QMessageBox::warning(this, tr("Телеметрия ИИ"),
+                                 tr("Не удалось сохранить отчёт: %1").arg(err));
+        } else {
+            QMessageBox::information(this, tr("Телеметрия ИИ"),
+                                     tr("Отчёт сохранён:\n%1").arg(QDir::toNativeSeparators(outPath)));
+        }
     });
     mToggleTelemetryAction = mMoreMenu->addAction(tr("📊 Панель диагностики ИИ"));
     mToggleTelemetryAction->setCheckable(true);
@@ -984,6 +1105,7 @@ AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSe
 {
     auto *pane = new AiChatSessionPane(mService, mBridge, d->settings, mHasCustomSystemPrompt, d->executionMode, existingSessionId, mSessionStack);
     pane->setTelemetryBarPinnedVisible(mShowTelemetryBar);
+    pane->setSidePreviewAvailable(mPreviewPaneAvailable);
     const QString sid = pane->sessionId();
     mSessionStack->addWidget(pane);
     mLivePanes.insert(sid, pane);
@@ -999,6 +1121,11 @@ AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSe
     connect(pane, &AiChatSessionPane::sessionFilesChanged, this, [this](const QString &sid) {
         if (sid == mActiveSessionId) {
             emitActiveSessionFiles();
+        }
+    });
+    connect(pane, &AiChatSessionPane::previewInSidePaneRequested, this, [this](const QString &filePath) {
+        if (mPreviewPaneAvailable) {
+            emit previewFileInSidePaneRequested(filePath);
         }
     });
     connect(pane, &AiChatSessionPane::openIfc3dViewerRequested, this, [this, pane](const QString &ifcPath) {
@@ -1183,6 +1310,10 @@ void AiChatDockWidget::onCleanupOldSessionsRequested()
 void AiChatDockWidget::onOpenSettingsAtTab(int initialTab)
 {
     if (mSessionsPopup && mSessionsPopup->isVisible()) mSessionsPopup->hide();
+
+    // Re-read shared/corporate profiles so Settings always shows centrally provisioned profiles
+    // even if admin policy was updated or loaded lazily after dock creation.
+    loadSharedSettings();
 
     AiSettingsData init = d->settings;
     init.proxy = AiLlmClient::proxyConfig();
@@ -1492,6 +1623,11 @@ void AiChatDockWidget::applyTheme()
                 "  background-color: #21262d; color: #e2e8f0; font-size: 8.5pt; padding: 0px 5px; }"
                 "QToolButton#aiHeaderSchedBtn:hover { background-color: #30363d; border-color: #4b5563; color: #ffffff; }"
                 "QToolButton#aiHeaderSchedBtn[hasActiveSchedules=\"true\"] { border-color: #3b82f6; background-color: #172554; color: #93c5fd; font-weight: bold; }"
+                "QToolButton#aiHeaderPreviewBtn { border: 1px solid #30363d; border-radius: 5px; "
+                "  background-color: #21262d; color: #e2e8f0; font-size: 8.5pt; padding: 0px 6px; }"
+                "QToolButton#aiHeaderPreviewBtn:hover { background-color: #30363d; border-color: #4b5563; color: #ffffff; }"
+                "QToolButton#aiHeaderPreviewBtn[hasPreviewFiles=\"true\"] { border-color: #388bfd; color: #93c5fd; }"
+                "QToolButton#aiHeaderPreviewBtn:checked { border-color: #3b82f6; background-color: #172554; color: #93c5fd; font-weight: bold; }"
                 "QToolButton#aiHeaderNewBtn { border: 1px solid #388bfd; border-radius: 5px; "
                 "  background-color: #1f6feb; color: #ffffff; font-weight: bold; font-size: 10pt; padding: 0px; }"
                 "QToolButton#aiHeaderNewBtn:hover { background-color: #388bfd; }"
@@ -1516,6 +1652,11 @@ void AiChatDockWidget::applyTheme()
                 "  background-color: #ffffff; color: #334155; font-size: 8.5pt; padding: 0px 5px; }"
                 "QToolButton#aiHeaderSchedBtn:hover { background-color: #e2e8f0; border-color: #94a3b8; color: #0f172a; }"
                 "QToolButton#aiHeaderSchedBtn[hasActiveSchedules=\"true\"] { border-color: #2563eb; background-color: #eff6ff; color: #1d4ed8; font-weight: bold; }"
+                "QToolButton#aiHeaderPreviewBtn { border: 1px solid #cbd5e1; border-radius: 5px; "
+                "  background-color: #ffffff; color: #334155; font-size: 8.5pt; padding: 0px 6px; }"
+                "QToolButton#aiHeaderPreviewBtn:hover { background-color: #e2e8f0; border-color: #94a3b8; color: #0f172a; }"
+                "QToolButton#aiHeaderPreviewBtn[hasPreviewFiles=\"true\"] { border-color: #2563eb; color: #1d4ed8; }"
+                "QToolButton#aiHeaderPreviewBtn:checked { border-color: #2563eb; background-color: #eff6ff; color: #1d4ed8; font-weight: bold; }"
                 "QToolButton#aiHeaderNewBtn { border: 1px solid #1d4ed8; border-radius: 5px; "
                 "  background-color: #2563eb; color: #ffffff; font-weight: bold; font-size: 10pt; padding: 0px; }"
                 "QToolButton#aiHeaderNewBtn:hover { background-color: #1d4ed8; }"
@@ -1525,6 +1666,8 @@ void AiChatDockWidget::applyTheme()
                 "QPushButton#aiHeaderMenuBtn::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 5px; }"));
         }
     }
+
+    updatePreviewButtonVisuals();
 
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (auto *p = it.value()) p->applyThemeAndFont();

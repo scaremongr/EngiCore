@@ -1,4 +1,5 @@
 #include "AiChatSessionPane.h"
+#include <algorithm>
 #include "AiChatSessionPaneInternal.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiDialogTheme.h"
@@ -2321,35 +2322,82 @@ void AiChatSessionPane::populateWorkflowsMenu(QMenu *targetMenu)
         });
     };
 
-    // 1. Pinned / top shared & personal prompts from DB (or local fallback)
+    // Unified Scenarios menu: starter templates, shared team prompts, and personal prompts
+    // live in ONE flat prioritized list (pinned first, then most frequently used).
+    QSet<QString> pinnedIds, unpinnedIds, hiddenIds;
+    AiSessionStore::loadWorkflowPreferences(pinnedIds, unpinnedIds, hiddenIds);
+    QHash<QString, int> usageCounts;
+    QHash<QString, qint64> usageLast;
+    AiSessionStore::loadWorkflowUsage(usageCounts, usageLast);
+
+    struct UnifiedScenarioItem {
+        QString id;
+        QString title;
+        QString prompt;
+        qint64 dbPromptId = 0;
+        bool isPinned = false;
+        int usageCount = 0;
+        int defaultPriority = 0;
+    };
+
+    QList<UnifiedScenarioItem> unified;
     QList<AiSharedPromptItem> sharedList;
     AiHostRegistry::host()->listSharedPrompts(sharedList, nullptr);
-    int shownShared = 0;
     for (const auto &sp : sharedList) {
-        if (!sp.isPinned && shownShared >= 6) continue;
-        if (shownShared >= 10) break;
-        const QString prefix = sp.isShared ? QStringLiteral("🏢 ") : QStringLiteral("★ ");
-        addWorkflowTo(targetMenu,
-                      QStringLiteral("dbp_%1").arg(sp.id),
-                      prefix + sp.title,
-                      sp.promptText,
-                      sp.id);
-        ++shownShared;
+        const QString cid = QStringLiteral("dbp_%1").arg(sp.id);
+        if (hiddenIds.contains(cid)) continue;
+        const bool effPinned = pinnedIds.contains(cid) || (sp.isPinned && !unpinnedIds.contains(cid));
+        const QString prefix = sp.isShared ? QStringLiteral("🏢 ") : (effPinned ? QStringLiteral("★ ") : QStringLiteral("• "));
+        unified.append(UnifiedScenarioItem{
+            cid,
+            prefix + sp.title,
+            sp.promptText,
+            sp.id,
+            effPinned,
+            qMax(sp.usageCount, usageCounts.value(cid, 0)),
+            sp.isShared ? 2 : 1
+        });
     }
 
-    if (shownShared > 0) {
-        targetMenu->addSeparator();
-    }
-
-    // 2. Slim core built-in scenarios in a neat submenu
-    QMenu *coreMenu = targetMenu->addMenu(tr("📌 Базовые сценарии"));
     for (const auto &wf : builtInWorkflowCatalog()) {
-        if (wf.separatorBefore) coreMenu->addSeparator();
-        addWorkflowTo(coreMenu, wf.id, wf.menuTitle, wf.prompt);
+        if (hiddenIds.contains(wf.id)) continue;
+        const bool defaultPinned = (wf.defaultPriority >= 4);
+        const bool effPinned = pinnedIds.contains(wf.id) || (defaultPinned && !unpinnedIds.contains(wf.id));
+        const QString prefix = effPinned ? QStringLiteral("★ ") : QString();
+        unified.append(UnifiedScenarioItem{
+            wf.id,
+            prefix + wf.cardTitle,
+            wf.prompt,
+            0,
+            effPinned,
+            usageCounts.value(wf.id, 0),
+            wf.defaultPriority
+        });
+    }
+
+    std::stable_sort(unified.begin(), unified.end(), [](const UnifiedScenarioItem &a, const UnifiedScenarioItem &b) {
+        if (a.isPinned != b.isPinned) return a.isPinned;
+        if (a.usageCount != b.usageCount) return a.usageCount > b.usageCount;
+        if (a.defaultPriority != b.defaultPriority) return a.defaultPriority > b.defaultPriority;
+        return QString::localeAwareCompare(a.title, b.title) < 0;
+    });
+
+    constexpr int kMaxTopLevel = 10;
+    const int topCount = qMin(kMaxTopLevel, unified.size());
+    for (int i = 0; i < topCount; ++i) {
+        const auto &sc = unified.at(i);
+        addWorkflowTo(targetMenu, sc.id, sc.title, sc.prompt, sc.dbPromptId);
+    }
+    if (unified.size() > topCount) {
+        QMenu *moreMenu = targetMenu->addMenu(tr("Ещё сценарии…"));
+        for (int i = topCount; i < unified.size(); ++i) {
+            const auto &sc = unified.at(i);
+            addWorkflowTo(moreMenu, sc.id, sc.title, sc.prompt, sc.dbPromptId);
+        }
     }
 
     targetMenu->addSeparator();
-    targetMenu->addAction(tr("📚 Библиотека промптов (общая база и мои)…"),
+    targetMenu->addAction(tr("📚 Библиотека сценариев (все и настройка)…"),
                           this, &AiChatSessionPane::onManageCustomWorkflowsClicked);
     targetMenu->addAction(tr("🧪 Диагностика и автотест модели (Eval)…"),
                           this, &AiChatSessionPane::triggerOpenEvalDialog);
@@ -2388,10 +2436,19 @@ void AiChatSessionPane::onManageCustomWorkflowsClicked()
         else if (wf.cardTitle.contains(QStringLiteral("ПЗ")) || wf.cardTitle.contains(QStringLiteral("Word"))) cat = QStringLiteral("Документы Word / PDF");
         else if (wf.cardTitle.contains(QStringLiteral("экспертиз")) || wf.cardTitle.contains(QStringLiteral("МГЭ")) || wf.cardTitle.contains(QStringLiteral("ИУЛ"))) cat = QStringLiteral("Экспертиза");
         else if (wf.cardTitle.contains(QStringLiteral("ГИП"))) cat = QStringLiteral("ГИП / Управление");
-        refs.append(AiPromptLibraryDialog::BuiltInRef{wf.id, wf.cardTitle, cat, wf.cardSubtitle, wf.prompt});
+        refs.append(AiPromptLibraryDialog::BuiltInRef{
+            wf.id, wf.cardTitle, cat, wf.cardSubtitle, wf.prompt, (wf.defaultPriority >= 4)
+        });
     }
     AiPromptLibraryDialog dlg(refs, isDarkTheme(), this);
-    if (dlg.exec() == QDialog::Accepted && !dlg.selectedPromptText().trimmed().isEmpty()) {
+    connect(&dlg, &AiPromptLibraryDialog::libraryChanged, this, [this]() {
+        rebuildWorkflowsMenu();
+        if (mWelcomeCardsVisible) appendWelcomeQuickStartCards();
+    });
+    const int rc = dlg.exec();
+    rebuildWorkflowsMenu();
+    if (mWelcomeCardsVisible) appendWelcomeQuickStartCards();
+    if (rc == QDialog::Accepted && !dlg.selectedPromptText().trimmed().isEmpty()) {
         submitPromptText(dlg.selectedPromptText(), dlg.sendImmediately());
     }
 }
@@ -2505,6 +2562,8 @@ void AiChatSessionPane::resetConversation()
     mCurrentTurnStagedActionIds.clear();
     mTurnFinalImages.clear();
     mTurnFinalFiles.clear();
+    mDeliverables.clear();
+    mDeliverablesTurnCounter = 0;
     mToolLogs.clear();
     mTranscript.clear();
     mCapturedTables.clear();
@@ -2528,6 +2587,8 @@ void AiChatSessionPane::resetConversation()
     mPendingCompactSplitIndex = -1;
     mOverflowRetryPending = false;
     if (mCompactClient) mCompactClient->abort();
+    mDeliverables.clear();
+    mDeliverablesTurnCounter = 0;
     updateStagingBar();
     updateDeliverablesBar();
     updateAttachmentsBar();
@@ -2616,22 +2677,29 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
     QStringList candidateIds;
     QHash<QString, int> defPrio;
 
+    QSet<QString> qsPinnedIds, qsUnpinnedIds, qsHiddenIds;
+    AiSessionStore::loadWorkflowPreferences(qsPinnedIds, qsUnpinnedIds, qsHiddenIds);
     for (const auto &wf : builtInWorkflowCatalog()) {
+        if (qsHiddenIds.contains(wf.id)) continue;
         candidateIds.append(wf.id);
         pool.insert(wf.id, CardData{wf.id, wf.cardTitle, wf.cardSubtitle, wf.prompt});
-        if (wf.defaultPriority > 0) defPrio.insert(wf.id, wf.defaultPriority);
+        const bool effPinned = qsPinnedIds.contains(wf.id) || (wf.defaultPriority >= 4 && !qsUnpinnedIds.contains(wf.id));
+        const int prio = effPinned ? (8 + wf.defaultPriority) : wf.defaultPriority;
+        if (prio > 0) defPrio.insert(wf.id, prio);
     }
     QList<AiSharedPromptItem> sharedPrompts;
     AiHostRegistry::host()->listSharedPrompts(sharedPrompts, nullptr);
     for (const auto &sp : sharedPrompts) {
         const QString cid = QStringLiteral("dbp_%1").arg(sp.id);
+        if (qsHiddenIds.contains(cid)) continue;
         if (!pool.contains(cid)) {
             candidateIds.append(cid);
-            const QString prefix = sp.isShared ? QStringLiteral("🏢 ") : QStringLiteral("★ ");
+            const bool effPinned = qsPinnedIds.contains(cid) || (sp.isPinned && !qsUnpinnedIds.contains(cid));
+            const QString prefix = sp.isShared ? QStringLiteral("🏢 ") : (effPinned ? QStringLiteral("★ ") : QString());
             QString sub = sp.description.trimmed().isEmpty() ? sp.promptText.simplified() : sp.description.simplified();
             if (sub.size() > 74) sub = sub.left(72) + QStringLiteral("…");
             pool.insert(cid, CardData{cid, prefix + sp.title, sub, sp.promptText});
-            if (sp.isPinned) defPrio.insert(cid, 8 + qMin(5, sp.usageCount));
+            if (effPinned) defPrio.insert(cid, 8 + qMin(5, sp.usageCount));
         }
     }
 
@@ -2781,6 +2849,9 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
         for (const auto &fc : files) {
             QJsonObject o{{"path", fc.filePath}, {"label", fc.label}, {"kind", fc.kind}, {"size", fc.sizeBytes}};
             if (!fc.targetKey.isEmpty()) o.insert(QStringLiteral("target_key"), fc.targetKey);
+            if (!fc.sourceInputPath.isEmpty()) o.insert(QStringLiteral("source_input_path"), fc.sourceInputPath);
+            if (!fc.slotId.isEmpty()) o.insert(QStringLiteral("slot_id"), fc.slotId);
+            if (!fc.sourceTool.isEmpty()) o.insert(QStringLiteral("source_tool"), fc.sourceTool);
             if (fc.versionNum > 0) o.insert(QStringLiteral("version_num"), fc.versionNum);
             if (fc.superseded) o.insert(QStringLiteral("superseded"), true);
             if (fc.isInput) o.insert(QStringLiteral("is_input"), true);
@@ -2882,7 +2953,8 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
         {"pending_plan_events", pendingPlanEventsArr},
         {"attached_docs", attachArr},
         {"attached_local_files", localFilesArr},
-        {"attached_local_folders", localFoldersArr}
+        {"attached_local_folders", localFoldersArr},
+        {"deliverables_slots", mDeliverables.toJson()}
     };
     if (sync) {
         if (AiSessionStore::saveSession(mCurrentSessionId, payload, mCurrentSessionProjectId)) {
@@ -3034,6 +3106,9 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
                 fc.kind = fo.value("kind").toString();
                 fc.sizeBytes = fo.value("size").toVariant().toLongLong();
                 fc.targetKey = fo.value(QStringLiteral("target_key")).toString();
+                fc.sourceInputPath = fo.value(QStringLiteral("source_input_path")).toString();
+                fc.slotId = fo.value(QStringLiteral("slot_id")).toString();
+                fc.sourceTool = fo.value(QStringLiteral("source_tool")).toString();
                 fc.versionNum = fo.value(QStringLiteral("version_num")).toInt(0);
                 fc.superseded = fo.value(QStringLiteral("superseded")).toBool(false);
                 fc.isInput = fo.value(QStringLiteral("is_input")).toBool(false);
@@ -3155,6 +3230,14 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
         }
     }
 
+    mDeliverables.clear();
+    mDeliverablesTurnCounter = 0;
+    const QJsonArray savedSlots = payload.value(QStringLiteral("deliverables_slots")).toArray();
+    if (!savedSlots.isEmpty()) {
+        mDeliverables.fromJson(savedSlots);
+        mDeliverablesTurnCounter = qMax(1, mTranscript.size());
+    }
+    reconcileDeliverableVersioning();
     updateStagingBar();
     updateDeliverablesBar();
     updateAttachmentsBar();
@@ -4147,6 +4230,11 @@ void AiChatSessionPane::onSendClicked()
         llmContent = QStringLiteral("[Текущая очередь черновика плана: %1 действий ещё НЕ применены и ждут утверждения: %2]\n\n%3")
                          .arg(mStagedActions.size())
                          .arg(waitingItems.join(QStringLiteral("; ")), llmContent);
+    }
+
+    const QString activeDelivCtx = mDeliverables.buildPromptContextBlock();
+    if (!activeDelivCtx.isEmpty()) {
+        llmContent = activeDelivCtx + QStringLiteral("\n\n") + llmContent;
     }
 
     appendUserOrAssistantMessage(tr("Инженер"), true, displayText, userAttachedImages);

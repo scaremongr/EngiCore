@@ -10,6 +10,7 @@
 #include "documents/AiWordDocumentModel.h"
 
 #include <QBuffer>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -411,16 +412,32 @@ AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
     mTitle->setStyleSheet(QStringLiteral("font-weight: 600;"));
     mTitle->setTextFormat(Qt::PlainText);
     mTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    mFileCombo = new QComboBox(this);
+    mFileCombo->setObjectName(QStringLiteral("aiPreviewFileCombo"));
+    mFileCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    mFileCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    mFileCombo->setMinimumContentsLength(10);
+    mFileCombo->setToolTip(tr("Переключение между актуальными итоговыми документами сессии"));
+    mFileCombo->hide();
+    connect(mFileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (idx < 0) return;
+        const QString p = mFileCombo->itemData(idx).toString();
+        if (!p.isEmpty() && p != mPath) {
+            showFile(p);
+        }
+    });
     mBadge = new QLabel(this);
     mBadge->setObjectName(QStringLiteral("aiPreviewBadge"));
     mBadge->setStyleSheet(QStringLiteral(
         "background-color: #15803d; color: white; border-radius: 4px; padding: 1px 6px; font-size: 8pt;"));
     mBadge->hide();
-    auto *openBtn = AiDialogTheme::makeIconToolButton(AiIcon::ExternalLink, mDark, tr("Открыть файл"), false, 24, 12, this);
+    auto *openBtn = AiDialogTheme::makeIconToolButton(AiIcon::ExternalLink, mDark, tr("Открыть файл в системном приложении"), false, 24, 12, this);
     openBtn->setObjectName(QStringLiteral("aiPreviewOpenBtn"));
-    auto *hideBtn = AiDialogTheme::makeIconToolButton(AiIcon::Close, mDark, tr("Скрыть панель (Ctrl+Shift+P)"), true, 24, 11, this);
+    auto *hideBtn = AiDialogTheme::makeIconToolButton(AiIcon::Close, mDark,
+        tr("Скрыть панель предпросмотра (вернуть: кнопка «Превью» в шапке чата или Ctrl+Shift+P)"), true, 24, 11, this);
     hideBtn->setObjectName(QStringLiteral("aiPreviewHideBtn"));
     head->addWidget(mTitle, 1);
+    head->addWidget(mFileCombo, 1);
     head->addWidget(mBadge);
     head->addWidget(openBtn);
     head->addWidget(hideBtn);
@@ -599,6 +616,7 @@ QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QStrin
     mLabels.clear();
     for (const auto &gen : generatedFiles) mLabels.insert(QDir::cleanPath(QFileInfo(gen.first).absoluteFilePath()), gen.second);
     QHash<QString, QString> stamps;
+    QList<QPair<QString, QString>> trackedOrdered;
     QString newest;
     qint64 newestTime = -1;
     for (const auto &gen : generatedFiles) {
@@ -606,8 +624,10 @@ QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QStrin
         const QFileInfo fi(gen.first);
         const QString path = QDir::cleanPath(fi.absoluteFilePath());
         const QString stamp = fileStamp(path);
-        if (stamp.isEmpty()) continue;
+        if (stamp.isEmpty() || stamps.contains(path)) continue;
         stamps.insert(path, stamp);
+        const QString lbl = gen.second.trimmed().isEmpty() ? fi.fileName() : gen.second.trimmed();
+        trackedOrdered.append({path, lbl});
         const qint64 t = fi.lastModified().toMSecsSinceEpoch();
         if (mSessionStamps.value(path) != stamp && t > newestTime) {
             newest = path;
@@ -616,12 +636,34 @@ QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QStrin
         if (stamps.size() >= kMaxTrackedFiles) break;
     }
     mSessionStamps = stamps;
+
+    if (mFileCombo) {
+        const QSignalBlocker blk(mFileCombo);
+        mFileCombo->clear();
+        for (const auto &it : trackedOrdered) {
+            mFileCombo->addItem(it.second, it.first);
+        }
+        const bool showCombo = mFileCombo->count() >= 2;
+        mFileCombo->setVisible(showCombo);
+        if (mTitle) mTitle->setVisible(!showCombo);
+    }
+
     if (newest.isEmpty()) {
+        if (mFileCombo && mFileCombo->isVisible()) {
+            const QSignalBlocker blk(mFileCombo);
+            const int idx = mFileCombo->findData(mPath);
+            if (idx >= 0) mFileCombo->setCurrentIndex(idx);
+        }
         rewatch();
         return {};
     }
     // The watcher may already have loaded exactly this version of the file.
     if (newest != mPath || fileStamp(newest) != mLoadedStamp) showFile(newest);
+    if (mFileCombo && mFileCombo->isVisible()) {
+        const QSignalBlocker blk(mFileCombo);
+        const int idx = mFileCombo->findData(mPath);
+        if (idx >= 0) mFileCombo->setCurrentIndex(idx);
+    }
     rewatch();
     return newest;
 }
@@ -867,6 +909,19 @@ void AiArtifactPreviewPane::updateChrome()
 {
     mTitle->setText(mPath.isEmpty() ? tr("Предпросмотр") : mLabels.value(mPath, QFileInfo(mPath).fileName()));
     mTitle->setToolTip(QDir::toNativeSeparators(mPath));
+    if (mFileCombo) {
+        const bool showCombo = mFileCombo->count() >= 2;
+        mFileCombo->setVisible(showCombo);
+        mTitle->setVisible(!showCombo);
+        if (showCombo) {
+            const QSignalBlocker blk(mFileCombo);
+            const int idx = mFileCombo->findData(mPath);
+            if (idx >= 0) mFileCombo->setCurrentIndex(idx);
+        }
+    }
+    if (mPath.isEmpty()) {
+        setStatus(tr("Здесь появится предпросмотр созданных ИИ документов (PDF, Word, Excel, DWG, 3D)."));
+    }
     const bool pdf = mKind == Kind::Pdf;
     const bool dwg = mKind == Kind::Dwg;
     mPageSpin->setVisible(pdf);

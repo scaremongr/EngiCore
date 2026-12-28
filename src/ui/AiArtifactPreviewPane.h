@@ -17,6 +17,7 @@
 #include <QWidget>
 
 class AiIfc3dViewerWidget;
+class QComboBox;
 class QFileSystemWatcher;
 class QLabel;
 class QLineEdit;
@@ -148,6 +149,7 @@ private:
     QTimer *mDebounce = nullptr;
 
     QLabel *mTitle = nullptr;
+    QComboBox *mFileCombo = nullptr;
     QLabel *mBadge = nullptr;
     QLabel *mStatus = nullptr;
     QTabBar *mLayoutTabs = nullptr;
