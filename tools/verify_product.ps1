@@ -4,7 +4,6 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Contracts', 'Db', 'Replay', 'Evidence', 'QTest', 'Gui')]
     [string[]]$Level = @('All'),
     [string[]]$Scenario = @('All'),
     [string]$BuildDir = '',
@@ -15,6 +14,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$validLevels = @('All', 'Contracts', 'Db', 'Replay', 'Evidence', 'QTest', 'Gui')
+$Level = @($Level | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$RequireLevels = @($RequireLevels | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Scenario = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($lv in $Level) {
+    if ($validLevels -notcontains $lv) { throw "Invalid -Level '$lv'. Allowed: $($validLevels -join ', ')" }
+}
 $root = Split-Path -Parent $PSScriptRoot
 $runId = 'qa-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
 if (-not $OutDir) {
