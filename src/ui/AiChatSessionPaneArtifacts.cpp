@@ -2565,7 +2565,12 @@ bool AiChatSessionPane::applyDeliverableVersioningAcrossTurns(QList<AiChatFileCa
     const QStringList anomalies = mDeliverables.detectAnomalies();
     for (const QString &warn : anomalies) {
         qWarning().noquote() << QStringLiteral("[AiDeliverables] anomaly:") << warn;
-        AiRuntimeTelemetry::instance().recordDeliverableAnomaly(mCurrentSessionId, warn);
+    }
+    const QList<QJsonObject> structuredAnomalies = mDeliverables.detectStructuredAnomalies(/*checkDiskExistence=*/false);
+    for (const QJsonObject &sa : structuredAnomalies) {
+        AiRuntimeTelemetry::instance().recordDeliverableAnomaly(
+            mCurrentSessionId,
+            QString::fromUtf8(QJsonDocument(sa).toJson(QJsonDocument::Compact)));
     }
     return supersededAny;
 }

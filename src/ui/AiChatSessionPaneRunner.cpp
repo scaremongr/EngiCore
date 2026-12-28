@@ -99,6 +99,7 @@
 #include <QTextList>
 #include <QTextTable>
 #include <QThread>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrlQuery>
@@ -3280,12 +3281,36 @@ void AiChatSessionPane::dispatchAsyncDbTool(const AiToolCall &tc,
     mActiveToolCancelFlag = cancelFlag;
     const quint64 token = ++mActiveToolRunToken;
     QPointer<AiChatSessionPane> guard(this);
+    auto asyncTimer = std::make_shared<QElapsedTimer>();
+    asyncTimer->start();
+    auto metricRecorded = std::make_shared<std::atomic_bool>(false);
 
     const bool dispatched = AiHostRegistry::host()->executeAsyncHostReadTool(
         tc.name,
         preparedArgs,
         cancelFlag,
-        [guard, tc, token, isAutoBgKb](QJsonObject res) {
+        [guard, tc, token, isAutoBgKb, cancelFlag, asyncTimer, metricRecorded](QJsonObject res) {
+            if (!metricRecorded->exchange(true, std::memory_order_relaxed)) {
+                const bool wasCancelled =
+                    (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) ||
+                    res.value(QStringLiteral("cancelled")).toBool(false) ||
+                    res.value(QStringLiteral("error_code")).toString().compare(QLatin1String("cancelled"), Qt::CaseInsensitive) == 0;
+                const QString outcome = wasCancelled
+                    ? QStringLiteral("cancelled")
+                    : (res.value(QStringLiteral("ok")).toBool(false)
+                           ? QStringLiteral("succeeded")
+                           : QStringLiteral("technical_failed"));
+                AiRuntimeTelemetry::instance().recordMetricsDelta(
+                    QStringLiteral("tool_attempt"),
+                    outcome,
+                    asyncTimer->elapsed(),
+                    QJsonObject{
+                        {QStringLiteral("tool_name"), tc.name},
+                        {QStringLiteral("runner_type"), QStringLiteral("legacy_chat")},
+                        {QStringLiteral("execution_mode"), QStringLiteral("interactive")},
+                        {QStringLiteral("provider_type"), QStringLiteral("not_used")}
+                    });
+            }
             if (!guard || !guard->mBusy || token != guard->mActiveToolRunToken || !guard->mService) {
                 return;
             }

@@ -102,6 +102,11 @@ public:
     /// without distinct plot IDs). Returns human-readable diagnostic messages (empty = healthy).
     QStringList detectAnomalies() const;
 
+    /// Privacy-safe structured anomalies matching W7 deliverable_anomaly v1 details schema
+    /// (reason in {duplicate, missing, stale, unverified}, format, expected_count, actual_count).
+    /// When checkDiskExistence is true, active slots whose file disappeared after publish emit reason='missing'.
+    QList<QJsonObject> detectStructuredAnomalies(bool checkDiskExistence = true) const;
+
     /// Serialization for session persistence.
     QJsonArray toJson() const;
     void fromJson(const QJsonArray &arr);
