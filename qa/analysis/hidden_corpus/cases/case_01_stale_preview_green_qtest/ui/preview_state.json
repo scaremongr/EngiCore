@@ -1,0 +1,8 @@
+{
+  "target_id": "plan_floor_1",
+  "expected_latest_revision": 10,
+  "expected_latest_hash": "7aa0d151e0c8a2270f1487acb4bbae1f0a18369e873b8f341d2f2c8b89385b3a",
+  "observed_preview_hash": "2a0a19cbf58c3ed662433ad70da0fb35c8f279cd62bc9191b0182251216e3fa1",
+  "matched_revision": 9,
+  "preview_artifact": "ui/preview_after_turn10.png"
+}

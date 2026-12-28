@@ -1,0 +1,10 @@
+{
+  "scenario_id": "PQA-02",
+  "stall_threshold_ms": 350,
+  "external_max_input_latency_ms": 120,
+  "stalls_observed_externally": [],
+  "cancelled_by_user": true,
+  "cancel_completion_ms": 180,
+  "hung_child_processes": 0,
+  "late_writes_after_cancel": 0
+}

@@ -1,0 +1,9 @@
+{
+  "logical_target": "plan_floor_1",
+  "revision": 10,
+  "control_point": [
+    1200,
+    800
+  ],
+  "expected_preview_sha256": "7aa0d151e0c8a2270f1487acb4bbae1f0a18369e873b8f341d2f2c8b89385b3a"
+}

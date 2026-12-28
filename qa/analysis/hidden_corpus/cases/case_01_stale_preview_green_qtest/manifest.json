@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "qa_run_id": "case_01_stale_preview_green_qtest",
+  "scenario": "PQA-01",
+  "seed": 20261228,
+  "repos": {
+    "aicore_sha": "d6a3013",
+    "aicore_branch": "w7/integration",
+    "aicore_dirty": false,
+    "vproject_sha": "unavailable-local"
+  },
+  "artifacts_hashes": {},
+  "data_profile": "synthetic",
+  "environment": {
+    "os": "Windows 11 x64",
+    "qt_version": "6.9.1",
+    "dpi_scale": 1.0,
+    "resolution": "1920x1080",
+    "theme": "light",
+    "locale": "ru_RU"
+  },
+  "started_at_utc": "2026-12-28T10:00:00Z",
+  "finished_at_utc": "2026-12-28T10:00:05Z",
+  "files": [
+    {
+      "rel_path": "documents/deliverables_index.json",
+      "sha256": "3c829f09effdbba17060cb5d6ad24efc8dec89446bd47ea44b710fbc047a57bf",
+      "bytes": 502
+    },
+    {
+      "rel_path": "documents/dwg_a_rev10.json",
+      "sha256": "ed51725fe03be34b5ab35a0c76197c0b682b78216926943955293bb308e6788e",
+      "bytes": 207
+    },
+    {
+      "rel_path": "results.json",
+      "sha256": "8e116591e4e068b51b578d373145c8472a2b556c53d59a1b2ed6bf90138e0020",
+      "bytes": 1066
+    },
+    {
+      "rel_path": "telemetry/events.jsonl",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "rel_path": "timeline.jsonl",
+      "sha256": "e0f9cb1854b205dd522e60bc357d35ded22ad196413cffe42a1b9a990f4d4a0a",
+      "bytes": 326
+    },
+    {
+      "rel_path": "ui/preview_after_turn10.png",
+      "sha256": "2a0a19cbf58c3ed662433ad70da0fb35c8f279cd62bc9191b0182251216e3fa1",
+      "bytes": 32
+    },
+    {
+      "rel_path": "ui/preview_state.json",
+      "sha256": "54f8d7fd033d188f1cca9254310e7e95196a3033e870ead28148c621534e5cdf",
+      "bytes": 343
+    }
+  ],
+  "missing_sources": []
+}

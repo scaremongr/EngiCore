@@ -1,0 +1,15 @@
+{
+  "scenario_id": "PQA-02",
+  "stall_threshold_ms": 350,
+  "external_max_input_latency_ms": 1400,
+  "stalls_observed_externally": [
+    {
+      "at_mono_ms": 1450,
+      "duration_ms": 1400,
+      "operation": "heavy_dwg_build"
+    }
+  ],
+  "cancelled_by_user": false,
+  "hung_child_processes": 0,
+  "late_writes_after_cancel": 0
+}

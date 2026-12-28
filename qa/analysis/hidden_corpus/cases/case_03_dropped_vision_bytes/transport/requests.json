@@ -1,0 +1,13 @@
+{
+  "scenario_id": "PQA-04",
+  "vision_policy": "allowed",
+  "vision_enabled": true,
+  "profile_vision_capable": true,
+  "policy_decision": "allowed",
+  "expected_image_count": 1,
+  "expected_image_bytes": 18432,
+  "image_count_sent": 0,
+  "image_bytes_sent": 0,
+  "http_status": 200,
+  "history_leak_bytes": 0
+}

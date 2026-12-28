@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "qa_run_id": "case_02_duplicate_revision",
+  "scenario": "PQA-01",
+  "seed": 20261229,
+  "repos": {
+    "aicore_sha": "d6a3013",
+    "aicore_branch": "w7/integration",
+    "aicore_dirty": false,
+    "vproject_sha": "unavailable-local"
+  },
+  "artifacts_hashes": {},
+  "data_profile": "synthetic",
+  "environment": {
+    "os": "Windows 11 x64",
+    "qt_version": "6.9.1",
+    "dpi_scale": 1.0,
+    "resolution": "1920x1080",
+    "theme": "light",
+    "locale": "ru_RU"
+  },
+  "started_at_utc": "2026-12-28T10:05:00Z",
+  "finished_at_utc": "2026-12-28T10:05:05Z",
+  "files": [
+    {
+      "rel_path": "documents/deliverables_index.json",
+      "sha256": "bbfc5bece088fad4e1a94a3d44b2d318491684c7e5e337eec6ec7d91aa7c416c",
+      "bytes": 477
+    },
+    {
+      "rel_path": "documents/dwg_a_rev10.json",
+      "sha256": "a09e124a769754c6e5283c65cc7fe494ea5a8b8679f2be5c976f0ca6f5f99c0e",
+      "bytes": 61
+    },
+    {
+      "rel_path": "documents/dwg_a_rev9.json",
+      "sha256": "143cf5c77a8e4ffa204d82917e5ffc649c50e6c85a77ca2e31a6a47f75d199b7",
+      "bytes": 60
+    },
+    {
+      "rel_path": "documents/pdf_a_rev10.json",
+      "sha256": "a09e124a769754c6e5283c65cc7fe494ea5a8b8679f2be5c976f0ca6f5f99c0e",
+      "bytes": 61
+    },
+    {
+      "rel_path": "results.json",
+      "sha256": "df004131bca7ef726e5d01857fce638b0ec8ef61aea1996dd6981f1e2354542b",
+      "bytes": 1066
+    },
+    {
+      "rel_path": "telemetry/events.jsonl",
+      "sha256": "8271fc826602f00f4c7f906614a6c097472241748e28501bb3ef929765cd216b",
+      "bytes": 1054
+    },
+    {
+      "rel_path": "timeline.jsonl",
+      "sha256": "f7cc66a3642b71202b74c5d33cc76122989e8fa8bfc873636c57bb1e74660ca4",
+      "bytes": 326
+    }
+  ],
+  "missing_sources": []
+}

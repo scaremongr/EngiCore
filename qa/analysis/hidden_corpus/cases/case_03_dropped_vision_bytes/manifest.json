@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "qa_run_id": "case_03_dropped_vision_bytes",
+  "scenario": "PQA-04",
+  "seed": 20261230,
+  "repos": {
+    "aicore_sha": "d6a3013",
+    "aicore_branch": "w7/integration",
+    "aicore_dirty": false,
+    "vproject_sha": "unavailable-local"
+  },
+  "artifacts_hashes": {},
+  "data_profile": "synthetic",
+  "environment": {
+    "os": "Windows 11 x64",
+    "qt_version": "6.9.1",
+    "dpi_scale": 1.0,
+    "resolution": "1920x1080",
+    "theme": "light",
+    "locale": "ru_RU"
+  },
+  "started_at_utc": "2026-12-28T10:10:00Z",
+  "finished_at_utc": "2026-12-28T10:10:04Z",
+  "files": [
+    {
+      "rel_path": "results.json",
+      "sha256": "6c1eb9eb9f0de05b109a74b15c165f00673aaae28018595518dee2ee4df35444",
+      "bytes": 1063
+    },
+    {
+      "rel_path": "telemetry/events.jsonl",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "rel_path": "timeline.jsonl",
+      "sha256": "2e2afefd245d8ebea8d971283b8733dcf85983e422b05cb5566df5631274e615",
+      "bytes": 326
+    },
+    {
+      "rel_path": "transport/requests.json",
+      "sha256": "854d77b8d0ca51b895bbf8f03db13dfae44396ffad8f55ac0f169eace4487a80",
+      "bytes": 326
+    }
+  ],
+  "missing_sources": []
+}
