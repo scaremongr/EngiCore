@@ -4,7 +4,7 @@
 # via tools/fetch_aicore_sdk.ps1 (GitLab artifacts + C:\vproj_dep\aicore-sdk\ cache).
 
 variables:
-  QT_ROOT: 'C:\Qt\6.10.1\msvc2022_64'
+  QT_ROOT: 'C:\Qt\6.12.1\msvc2022_64'
   AICORE_SDK_STORE: 'C:\vproj_dep\aicore-sdk'
 
 stages:

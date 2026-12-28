@@ -4,7 +4,7 @@
 param(
     [ValidateSet('ReleaseSdk', 'DebugSdk', 'PortableApps')]
     [string]$Mode = 'ReleaseSdk',
-    [string]$QtRoot = 'C:\Qt\6.10.1\msvc2022_64',
+    [string]$QtRoot = 'C:\Qt\6.12.1\msvc2022_64',
     [string]$SharedStoreDir = 'C:\vproj_dep\aicore-sdk',
     [string]$DwgFramework = 'net48'
 )
@@ -152,7 +152,7 @@ function Resolve-QtRootForSdk {
             $verDir = $_
             Get-ChildItem -LiteralPath $verDir.FullName -Directory -Filter 'msvc*_64' -ErrorAction SilentlyContinue | ForEach-Object {
                 if (Test-Path -LiteralPath (Join-Path $_.FullName 'bin\qmake.exe')) {
-                    $rank = if ($verDir.Name -eq '6.10.1') { 3 } elseif ($verDir.Name -like '6.10.*') { 2 } else { 1 }
+                    $rank = if ($verDir.Name -eq '6.12.1') { 4 } elseif ($verDir.Name -like '6.12.*') { 3 } elseif ($verDir.Name -eq '6.10.1') { 2 } else { 1 }
                     $found.Add([PSCustomObject]@{ Path = $_.FullName; Ver = $verDir.Name; Rank = $rank }) | Out-Null
                 }
             }
@@ -262,7 +262,7 @@ if (-not $vcVarsPreflight) {
 Write-Host "Using runner='$env:COMPUTERNAME' QtRoot='$QtRoot' vcvars64='$vcVarsPreflight'"
 $qmakeExe = Join-Path $QtRoot 'bin\qmake.exe'
 $qtVer = (& $qmakeExe -query QT_VERSION 2>$null | Out-String).Trim()
-if (-not $qtVer) { $qtVer = '6.10.1' }
+if (-not $qtVer) { $qtVer = '6.12.1' }
 
 $fullSha = (& git -C $root rev-parse HEAD 2>$null | Out-String).Trim()
 $shortSha = (& git -C $root rev-parse --short=7 HEAD 2>$null | Out-String).Trim()

@@ -4,7 +4,7 @@
 param(
     [string]$Version = '1.0.0',
     [string[]]$Configs = @('Release', 'Debug'),
-    [string]$QtRoot = 'C:\Qt\6.10.1\msvc2022_64',
+    [string]$QtRoot = 'C:\Qt\6.12.1\msvc2022_64',
     [string]$DwgFramework = 'net48',
     [string]$OutDir = '',
     [string]$ZipPath = '',
@@ -89,7 +89,7 @@ function Resolve-QtRootForSdk {
             return (Resolve-Path -LiteralPath $c).Path
         }
     }
-    # Scan standard Qt roots across C:\ and D:\ preferring 6.10.1, then 6.10.*, then highest 6.*
+    # Scan standard Qt roots across C:\ and D:\ preferring 6.12.1, then 6.12.*, then 6.10.1, then other 6.*
     $found = New-Object 'System.Collections.Generic.List[object]'
     foreach ($qtBase in @('C:\Qt', 'D:\Qt')) {
         if (!(Test-Path -LiteralPath $qtBase)) { continue }
@@ -97,10 +97,10 @@ function Resolve-QtRootForSdk {
             $verDir = $_
             Get-ChildItem -LiteralPath $verDir.FullName -Directory -Filter 'msvc*_64' -ErrorAction SilentlyContinue | ForEach-Object {
                 if (Test-Path -LiteralPath (Join-Path $_.FullName 'bin\qmake.exe')) {
-                    $rank = 0
-                    if ($verDir.Name -eq '6.10.1') { $rank = 3 }
-                    elseif ($verDir.Name -like '6.10.*') { $rank = 2 }
-                    else { $rank = 1 }
+                    $rank = 1
+                    if ($verDir.Name -eq '6.12.1') { $rank = 4 }
+                    elseif ($verDir.Name -like '6.12.*') { $rank = 3 }
+                    elseif ($verDir.Name -eq '6.10.1') { $rank = 2 }
                     $found.Add([PSCustomObject]@{ Path = $_.FullName; Ver = $verDir.Name; Rank = $rank }) | Out-Null
                 }
             }
@@ -140,7 +140,7 @@ function Resolve-VcVarsForSdk {
 
 $QtRoot = Resolve-QtRootForSdk -Preferred $QtRoot
 $qmakeExe = Join-Path $QtRoot 'bin\qmake.exe'
-$qtVersion = '6.10.1'
+$qtVersion = '6.12.1'
 if (Test-Path -LiteralPath $qmakeExe) {
     $qvRaw = (& $qmakeExe -query QT_VERSION 2>$null | Out-String).Trim()
     if ($qvRaw) { $qtVersion = $qvRaw }
