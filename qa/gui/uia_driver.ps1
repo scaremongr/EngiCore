@@ -1,19 +1,31 @@
 # W7-2: External Windows UI Automation Driver
 # Uses .NET UIAutomationClient / UIAutomationTypes / System.Windows.Forms / System.Drawing.
-# Strictly targets ONLY the exact -TargetPid process; never interacts with unrelated windows.
+# Strictly targets ONLY the exact -TargetPid process (or the exact child process spawned by
+# -Action launch-and-inspect); never interacts with unrelated windows.
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('inspect', 'probe-latency', 'click-and-verify')]
+    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect')]
     [string]$Action,
 
-    [Parameter(Mandatory = $true)]
-    [int]$TargetPid,
+    [int]$TargetPid = 0,
 
     [int]$TimeoutMs = 15000,
     [string]$OutDir = '',
     [string]$JsonOut = '',
+
+    # Window selection filters (optional; useful when a process opens multiple top-level windows)
+    [string]$WindowClassName = '',
+    [string]$WindowTitleContains = '',
+    [int]$MaxElements = 500,
+
+    # launch-and-inspect parameters (for short-lived processes such as --smoke-test)
+    [string]$LaunchExe = '',
+    [string]$LaunchArgs = '',
+    [int]$SettleMs = 80,
+    [switch]$UiaFirst,
+    [string]$ScreenshotPrefix = 'action',
 
     # probe-latency parameters
     [int]$DurationMs = 2000,
@@ -21,10 +33,12 @@ param(
 
     # click-and-verify parameters
     [string]$AutomationId = '',
+    [string]$AutomationIdSuffix = '',
     [string]$ElementName = '',
+    [string]$NameContains = '',
     [string]$VerifyAutomationId = '',
-    [string]$ExpectedTextContains = '',
-    [string]$ScreenshotPrefix = 'action'
+    [string]$VerifyAutomationIdSuffix = '',
+    [string]$ExpectedTextContains = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,7 +50,9 @@ Add-Type -AssemblyName System.Drawing
 
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class W7Win32Native {
     public const uint WM_NULL = 0x0000;
@@ -74,6 +90,9 @@ public static class W7Win32Native {
     public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
 
     [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -81,6 +100,20 @@ public static class W7Win32Native {
 
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 }
 "@ -Language CSharp
 
@@ -105,8 +138,43 @@ function Emit-Result {
     exit $ExitCode
 }
 
-function Find-TargetWindow {
-    param([int]$PidToFind, [int]$WaitTimeoutMs)
+function Get-VisibleTopLevelWindowsForPid {
+    param([int]$PidToFind)
+    $target = [uint32]$PidToFind
+    $list = New-Object 'System.Collections.Generic.List[object]'
+    $cb = [W7Win32Native+EnumWindowsProc]{
+        param($h, $lp)
+        $p = [uint32]0
+        [void][W7Win32Native]::GetWindowThreadProcessId($h, [ref]$p)
+        if ($p -eq $target -and [W7Win32Native]::IsWindowVisible($h)) {
+            $r = New-Object W7Win32Native+RECT
+            if ([W7Win32Native]::GetWindowRect($h, [ref]$r)) {
+                $w = $r.Right - $r.Left
+                $ht = $r.Bottom - $r.Top
+                if ($w -gt 50 -and $ht -gt 50) {
+                    $sbT = New-Object System.Text.StringBuilder 512
+                    $sbC = New-Object System.Text.StringBuilder 256
+                    [void][W7Win32Native]::GetWindowText($h, $sbT, 512)
+                    [void][W7Win32Native]::GetClassName($h, $sbC, 256)
+                    $list.Add([ordered]@{
+                        hwnd = $h.ToInt64()
+                        title = $sbT.ToString()
+                        win32_class = $sbC.ToString()
+                        width = $w
+                        height = $ht
+                        area = ([int64]$w * [int64]$ht)
+                    })
+                }
+            }
+        }
+        return $true
+    }
+    [void][W7Win32Native]::EnumWindows($cb, [IntPtr]::Zero)
+    return $list
+}
+
+function Select-TargetWindow {
+    param([int]$PidToFind, [int]$WaitTimeoutMs, [string]$ClassFilter, [string]$TitleFilter)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $cond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
@@ -121,6 +189,7 @@ function Find-TargetWindow {
             [System.Windows.Automation.TreeScope]::Children,
             $cond
         )
+        $candidates = New-Object 'System.Collections.Generic.List[object]'
         if ($wins -and $wins.Count -gt 0) {
             for ($i = 0; $i -lt $wins.Count; $i++) {
                 $w = $wins.Item($i)
@@ -128,14 +197,28 @@ function Find-TargetWindow {
                     $hwnd = $w.Current.NativeWindowHandle
                     $rect = $w.Current.BoundingRectangle
                     if ($hwnd -ne 0 -and -not [double]::IsInfinity($rect.Width) -and $rect.Width -gt 50 -and $rect.Height -gt 50) {
-                        return $w
+                        $cls = [string]$w.Current.ClassName
+                        $title = [string]$w.Current.Name
+                        if ($ClassFilter -and $cls -ne $ClassFilter) { continue }
+                        if ($TitleFilter -and -not $title.Contains($TitleFilter)) { continue }
+                        $isMain = if ($cls -match 'MainWindow' -or $title -match 'AiEngineer') { 1 } else { 0 }
+                        $area = [double]$rect.Width * [double]$rect.Height
+                        $candidates.Add([pscustomobject]@{
+                            element = $w
+                            is_main = $isMain
+                            area = $area
+                        })
                     }
                 } catch {
                     # Window may still be initializing
                 }
             }
         }
-        Start-Sleep -Milliseconds 100
+        if ($candidates.Count -gt 0) {
+            $best = $candidates | Sort-Object -Property @{ Expression = 'is_main'; Descending = $true }, @{ Expression = 'area'; Descending = $true } | Select-Object -First 1
+            return $best.element
+        }
+        Start-Sleep -Milliseconds 30
     }
     return $null
 }
@@ -172,6 +255,42 @@ function Get-ElementTextValue {
     }
 }
 
+function Get-BitmapFrameStats {
+    param([System.Drawing.Bitmap]$Bmp)
+    $nonBlack = 0
+    $total = 0
+    $colorCounts = @{}
+    $maxColorCount = 0
+    $step = 16
+    for ($y = 0; $y -lt $Bmp.Height; $y += $step) {
+        for ($x = 0; $x -lt $Bmp.Width; $x += $step) {
+            $c = $Bmp.GetPixel($x, $y)
+            $total++
+            if ($c.R -gt 8 -or $c.G -gt 8 -or $c.B -gt 8) {
+                $nonBlack++
+            }
+            $bucket = (([int]$c.R -shr 4) -shl 8) -bor (([int]$c.G -shr 4) -shl 4) -bor ([int]$c.B -shr 4)
+            if ($colorCounts.ContainsKey($bucket)) {
+                $cnt = $colorCounts[$bucket] + 1
+            } else {
+                $cnt = 1
+            }
+            $colorCounts[$bucket] = $cnt
+            if ($cnt -gt $maxColorCount) { $maxColorCount = $cnt }
+        }
+    }
+    if ($total -le 0) {
+        return [ordered]@{ non_black_pct = 0.0; dominant_color_pct = 100.0; blank_detected = $true }
+    }
+    $nbPct = [Math]::Round(100.0 * $nonBlack / $total, 2)
+    $domPct = [Math]::Round(100.0 * $maxColorCount / $total, 2)
+    return [ordered]@{
+        non_black_pct = $nbPct
+        dominant_color_pct = $domPct
+        blank_detected = ($nbPct -lt 0.5 -or $domPct -gt 96.0)
+    }
+}
+
 function Capture-WindowScreenshot {
     param(
         [IntPtr]$Hwnd,
@@ -188,25 +307,31 @@ function Capture-WindowScreenshot {
     $w = [Math]::Max(1, $rect.Right - $rect.Left)
     $h = [Math]::Max(1, $rect.Bottom - $rect.Top)
 
+    $captureMethod = 'printwindow_full'
+    $printOk = $false
+    $nonBlackPct = 0.0
     $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     try {
         $gfx = [System.Drawing.Graphics]::FromImage($bmp)
         try {
             $hdc = $gfx.GetHdc()
             try {
-                $printed = [W7Win32Native]::PrintWindow($Hwnd, $hdc, [W7Win32Native]::PW_RENDERFULLCONTENT)
-                if (-not $printed) {
-                    $printed = [W7Win32Native]::PrintWindow($Hwnd, $hdc, 0)
+                $printOk = [W7Win32Native]::PrintWindow($Hwnd, $hdc, [W7Win32Native]::PW_RENDERFULLCONTENT)
+                if (-not $printOk) {
+                    $captureMethod = 'printwindow_basic'
+                    $printOk = [W7Win32Native]::PrintWindow($Hwnd, $hdc, 0)
                 }
             } finally {
                 $gfx.ReleaseHdc($hdc)
             }
-            if (-not $printed) {
+            if (-not $printOk) {
+                $captureMethod = 'copy_from_screen'
                 $gfx.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($w, $h)))
             }
         } finally {
             $gfx.Dispose()
         }
+        $frameStats = Get-BitmapFrameStats -Bmp $bmp
         $bmp.Save($FilePath, [System.Drawing.Imaging.ImageFormat]::Png)
     } finally {
         $bmp.Dispose()
@@ -216,6 +341,11 @@ function Capture-WindowScreenshot {
         width = $w
         height = $h
         bytes = (Get-Item -LiteralPath $FilePath).Length
+        print_ok = $printOk
+        capture_method = $captureMethod
+        non_black_pct = $frameStats.non_black_pct
+        dominant_color_pct = $frameStats.dominant_color_pct
+        blank_detected = $frameStats.blank_detected
     }
 }
 
@@ -255,11 +385,57 @@ function Get-DisplayAndDpiInfo {
     }
 }
 
+function Dump-UiaSubtree {
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [int]$NodeLimit
+    )
+    $elements = New-Object 'System.Collections.Generic.List[object]'
+    $totalCount = 0
+    try {
+        $all = $Root.FindAll(
+            [System.Windows.Automation.TreeScope]::Subtree,
+            [System.Windows.Automation.Condition]::TrueCondition
+        )
+        $totalCount = $all.Count
+        $limit = [Math]::Min($all.Count, $NodeLimit)
+        for ($i = 0; $i -lt $limit; $i++) {
+            $el = $all.Item($i)
+            try {
+                $ct = $el.Current.ControlType.ProgrammaticName
+                if ($ct -and $ct.StartsWith('ControlType.')) {
+                    $ct = $ct.Substring('ControlType.'.Length)
+                }
+                $elements.Add([ordered]@{
+                    Name = [string]$el.Current.Name
+                    ControlType = [string]$ct
+                    AutomationId = [string]$el.Current.AutomationId
+                    ClassName = [string]$el.Current.ClassName
+                    IsEnabled = [bool]$el.Current.IsEnabled
+                    IsOffscreen = [bool]$el.Current.IsOffscreen
+                    BoundingRectangle = (Get-ElementRectObj -Rect $el.Current.BoundingRectangle)
+                })
+            } catch {
+                # Skip transient element
+            }
+        }
+    } catch {
+        # Return whatever was collected
+    }
+    return [ordered]@{
+        elements = $elements
+        total_count = $totalCount
+        truncated = ($totalCount -gt $NodeLimit)
+    }
+}
+
 function Find-ChildElement {
     param(
         [System.Windows.Automation.AutomationElement]$Root,
         [string]$AutoId,
-        [string]$Name
+        [string]$AutoIdSuffix,
+        [string]$Name,
+        [string]$SubName
     )
     if ($AutoId) {
         $c = New-Object System.Windows.Automation.PropertyCondition(
@@ -277,11 +453,187 @@ function Find-ChildElement {
         $found = $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
         if ($found) { return $found }
     }
+    if ($AutoIdSuffix -or $SubName) {
+        $all = $Root.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition
+        )
+        $dotSuffix = if ($AutoIdSuffix) { ".$AutoIdSuffix" } else { '' }
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            $el = $all.Item($i)
+            try {
+                $idMatch = (-not $AutoIdSuffix) -or (
+                    [string]$el.Current.AutomationId -eq $AutoIdSuffix -or
+                    [string]$el.Current.AutomationId.EndsWith($dotSuffix)
+                )
+                $nameMatch = (-not $SubName) -or ([string]$el.Current.Name.Contains($SubName))
+                if ($idMatch -and $nameMatch) { return $el }
+            } catch {
+                # Skip transient element
+            }
+        }
+    }
     return $null
 }
 
+# Handle launch-and-inspect inline so short-lived processes (e.g. --smoke-test) are caught before exit
+if ($Action -eq 'launch-and-inspect') {
+    if (-not $LaunchExe -or -not (Test-Path -LiteralPath $LaunchExe)) {
+        Emit-Result -Payload ([ordered]@{
+            status = 'FAIL'
+            action = 'launch-and-inspect'
+            error = "LaunchExe not found: '$LaunchExe'"
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }) -ExitCode 1
+    }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $LaunchExe
+    $psi.Arguments = $LaunchArgs
+    $psi.UseShellExecute = $false
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $spawnedPid = [int]$proc.Id
+    $firstWindowMs = $null
+    $targetHwnd = [IntPtr]::Zero
+    $allSeen = @{}
+    $topWindows = New-Object 'System.Collections.Generic.List[object]'
+
+    while (-not $proc.HasExited -and $sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $wins = Get-VisibleTopLevelWindowsForPid -PidToFind $spawnedPid
+        foreach ($w in $wins) {
+            $k = $w.hwnd.ToString()
+            if (-not $allSeen.ContainsKey($k)) {
+                $allSeen[$k] = $true
+                $topWindows.Add($w)
+            }
+            if ($targetHwnd -eq [IntPtr]::Zero) {
+                $titleOk = (-not $WindowTitleContains) -or ([string]$w.title).Contains($WindowTitleContains)
+                $classOk = (-not $WindowClassName) -or ([string]$w.win32_class -eq $WindowClassName)
+                if ($titleOk -and $classOk) {
+                    $targetHwnd = [IntPtr]$w.hwnd
+                    $firstWindowMs = [int]$sw.ElapsedMilliseconds
+                }
+            }
+        }
+        if ($targetHwnd -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 15
+    }
+
+    if ($targetHwnd -eq [IntPtr]::Zero) {
+        $exited = $proc.HasExited
+        $code = if ($exited) { $proc.ExitCode } else { $null }
+        if (-not $exited) {
+            try { $proc.Kill() } catch {}
+        }
+        Emit-Result -Payload ([ordered]@{
+            status = 'FAIL'
+            action = 'launch-and-inspect'
+            pid = $spawnedPid
+            error = "No matching visible window for launched PID $spawnedPid within ${TimeoutMs}ms (exited=$exited, exit_code=$code)"
+            windows_seen = $topWindows
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }) -ExitCode 1
+    }
+
+    $displayInfo = Get-DisplayAndDpiInfo -Hwnd $targetHwnd
+    $shotInfo = $null
+    $winTitle = ''
+    $winClass = ''
+    $dump = [ordered]@{ elements = @(); total_count = 0; truncated = $false }
+    if ($UiaFirst) {
+        if (-not $proc.HasExited) {
+            try {
+                $uiaWin = [System.Windows.Automation.AutomationElement]::FromHandle($targetHwnd)
+                $winTitle = [string]$uiaWin.Current.Name
+                $winClass = [string]$uiaWin.Current.ClassName
+                $dump = Dump-UiaSubtree -Root $uiaWin -NodeLimit $MaxElements
+            } catch {
+                # Window may have started closing
+            }
+        }
+        if ($SettleMs -gt 0 -and -not $proc.HasExited) {
+            Start-Sleep -Milliseconds $SettleMs
+        }
+        if ($OutDir -and -not $proc.HasExited) {
+            $shotPath = Join-Path $OutDir ("{0}_pid_{1}.png" -f $ScreenshotPrefix, $spawnedPid)
+            $shotInfo = Capture-WindowScreenshot -Hwnd $targetHwnd -FilePath $shotPath
+        }
+    } else {
+        if ($SettleMs -gt 0 -and -not $proc.HasExited) {
+            Start-Sleep -Milliseconds $SettleMs
+        }
+        if ($OutDir -and -not $proc.HasExited) {
+            $shotPath = Join-Path $OutDir ("{0}_pid_{1}.png" -f $ScreenshotPrefix, $spawnedPid)
+            $shotInfo = Capture-WindowScreenshot -Hwnd $targetHwnd -FilePath $shotPath
+        }
+        if (-not $proc.HasExited) {
+            try {
+                $uiaWin = [System.Windows.Automation.AutomationElement]::FromHandle($targetHwnd)
+                $winTitle = [string]$uiaWin.Current.Name
+                $winClass = [string]$uiaWin.Current.ClassName
+                $dump = Dump-UiaSubtree -Root $uiaWin -NodeLimit $MaxElements
+            } catch {
+                # Window may have started closing right after screenshot
+            }
+        }
+    }
+    if (-not $winTitle -and $topWindows.Count -gt 0) {
+        $winTitle = [string]$topWindows[0].title
+    }
+
+    # Wait briefly for natural exit if this was a smoke test; otherwise leave clean termination to caller
+    $naturalExit = $false
+    $exitCode = $null
+    if ($LaunchArgs -match '--smoke-test') {
+        if ($proc.WaitForExit(10000)) {
+            $naturalExit = $true
+            $exitCode = [int]$proc.ExitCode
+        } else {
+            try { $proc.Kill() } catch {}
+        }
+    } elseif ($proc.HasExited) {
+        $naturalExit = $true
+        $exitCode = [int]$proc.ExitCode
+    }
+    $sw.Stop()
+
+    $ok = ($dump.elements.Count -gt 0) -or ($shotInfo -and $shotInfo.blank_detected -eq $false)
+    Emit-Result -Payload ([ordered]@{
+        status = if ($ok) { 'PASS' } else { 'FAIL' }
+        action = 'launch-and-inspect'
+        pid = $spawnedPid
+        hwnd = $targetHwnd.ToInt64()
+        window_title = $winTitle
+        window_class = $winClass
+        first_window_ms = $firstWindowMs
+        total_elapsed_ms = [int]$sw.ElapsedMilliseconds
+        natural_exit = $naturalExit
+        exit_code = $exitCode
+        windows_seen = $topWindows
+        timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        screen = $displayInfo.screen
+        dpi = $displayInfo.dpi
+        screenshot = $shotInfo
+        element_count = $dump.elements.Count
+        total_uia_count = $dump.total_count
+        truncated = $dump.truncated
+        elements = $dump.elements
+    }) -ExitCode $(if ($ok) { 0 } else { 1 })
+}
+
+# Standard actions require a valid TargetPid
+if ($TargetPid -le 0) {
+    Emit-Result -Payload ([ordered]@{
+        status = 'FAIL'
+        action = $Action
+        error = "Valid -TargetPid is required for action '$Action'"
+        timestamp_utc = [DateTime]::UtcNow.ToString('o')
+    }) -ExitCode 1
+}
+
 # Locate target window strictly by exact PID
-$window = Find-TargetWindow -PidToFind $TargetPid -WaitTimeoutMs $TimeoutMs
+$window = Select-TargetWindow -PidToFind $TargetPid -WaitTimeoutMs $TimeoutMs -ClassFilter $WindowClassName -TitleFilter $WindowTitleContains
 if (-not $window) {
     Emit-Result -Payload ([ordered]@{
         status = 'FAIL'
@@ -294,41 +646,19 @@ if (-not $window) {
 
 $hwnd = [IntPtr]$window.Current.NativeWindowHandle
 $winTitle = [string]$window.Current.Name
+$winClass = [string]$window.Current.ClassName
 $displayInfo = Get-DisplayAndDpiInfo -Hwnd $hwnd
 
 switch ($Action) {
     'inspect' {
-        $elements = New-Object 'System.Collections.Generic.List[object]'
-        $all = $window.FindAll(
-            [System.Windows.Automation.TreeScope]::Subtree,
-            [System.Windows.Automation.Condition]::TrueCondition
-        )
-        $maxNodes = [Math]::Min($all.Count, 500)
-        for ($i = 0; $i -lt $maxNodes; $i++) {
-            $el = $all.Item($i)
-            try {
-                $ct = $el.Current.ControlType.ProgrammaticName
-                if ($ct -and $ct.StartsWith('ControlType.')) {
-                    $ct = $ct.Substring('ControlType.'.Length)
-                }
-                $elements.Add([ordered]@{
-                    Name = [string]$el.Current.Name
-                    ControlType = [string]$ct
-                    AutomationId = [string]$el.Current.AutomationId
-                    IsEnabled = [bool]$el.Current.IsEnabled
-                    IsOffscreen = [bool]$el.Current.IsOffscreen
-                    BoundingRectangle = (Get-ElementRectObj -Rect $el.Current.BoundingRectangle)
-                })
-            } catch {
-                # Skip transient element
-            }
-        }
-
+        $topWindows = Get-VisibleTopLevelWindowsForPid -PidToFind $TargetPid
+        # Capture screenshot first so short-lived windows still produce a valid frame
         $shotInfo = $null
         if ($OutDir) {
             $shotPath = Join-Path $OutDir ("inspect_pid_{0}.png" -f $TargetPid)
             $shotInfo = Capture-WindowScreenshot -Hwnd $hwnd -FilePath $shotPath
         }
+        $dump = Dump-UiaSubtree -Root $window -NodeLimit $MaxElements
 
         Emit-Result -Payload ([ordered]@{
             status = 'PASS'
@@ -336,13 +666,16 @@ switch ($Action) {
             pid = $TargetPid
             hwnd = $hwnd.ToInt64()
             window_title = $winTitle
+            window_class = $winClass
+            windows_seen = $topWindows
             timestamp_utc = [DateTime]::UtcNow.ToString('o')
             screen = $displayInfo.screen
             dpi = $displayInfo.dpi
             screenshot = $shotInfo
-            element_count = $elements.Count
-            truncated = ($all.Count -gt $maxNodes)
-            elements = $elements
+            element_count = $dump.elements.Count
+            total_uia_count = $dump.total_count
+            truncated = $dump.truncated
+            elements = $dump.elements
         }) -ExitCode 0
     }
 
@@ -418,6 +751,7 @@ switch ($Action) {
             pid = $TargetPid
             hwnd = $hwnd.ToInt64()
             window_title = $winTitle
+            window_class = $winClass
             timestamp_utc = [DateTime]::UtcNow.ToString('o')
             duration_ms = [int]$totalSw.ElapsedMilliseconds
             interval_ms = $IntervalMs
@@ -435,33 +769,34 @@ switch ($Action) {
     }
 
     'click-and-verify' {
-        if (-not $AutomationId -and -not $ElementName) {
+        if (-not $AutomationId -and -not $AutomationIdSuffix -and -not $ElementName -and -not $NameContains) {
             Emit-Result -Payload ([ordered]@{
                 status = 'FAIL'
                 action = 'click-and-verify'
                 pid = $TargetPid
-                error = 'Either -AutomationId or -ElementName must be specified'
+                error = 'One of -AutomationId, -AutomationIdSuffix, -ElementName, or -NameContains must be specified'
             }) -ExitCode 1
         }
 
-        $targetEl = Find-ChildElement -Root $window -AutoId $AutomationId -Name $ElementName
+        $targetEl = Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
         if (-not $targetEl) {
             Emit-Result -Payload ([ordered]@{
                 status = 'FAIL'
                 action = 'click-and-verify'
                 pid = $TargetPid
-                error = "Element not found (AutomationId='$AutomationId', Name='$ElementName')"
+                error = "Element not found (AutomationId='$AutomationId', Suffix='$AutomationIdSuffix', Name='$ElementName', NameContains='$NameContains')"
             }) -ExitCode 1
         }
 
-        $verifyElBefore = if ($VerifyAutomationId) {
-            Find-ChildElement -Root $window -AutoId $VerifyAutomationId -Name ''
+        $verifyElBefore = if ($VerifyAutomationId -or $VerifyAutomationIdSuffix) {
+            Find-ChildElement -Root $window -AutoId $VerifyAutomationId -AutoIdSuffix $VerifyAutomationIdSuffix -Name '' -SubName ''
         } else {
             $targetEl
         }
 
         $beforeState = [ordered]@{
             target_name = [string]$targetEl.Current.Name
+            target_automation_id = [string]$targetEl.Current.AutomationId
             target_enabled = [bool]$targetEl.Current.IsEnabled
             target_offscreen = [bool]$targetEl.Current.IsOffscreen
             verify_text = Get-ElementTextValue -El $verifyElBefore
@@ -510,10 +845,10 @@ switch ($Action) {
         $afterVerifyText = ''
         if ($ExpectedTextContains) {
             while ($waitSw.ElapsedMilliseconds -lt $TimeoutMs) {
-                $verifyElAfter = if ($VerifyAutomationId) {
-                    Find-ChildElement -Root $window -AutoId $VerifyAutomationId -Name ''
+                $verifyElAfter = if ($VerifyAutomationId -or $VerifyAutomationIdSuffix) {
+                    Find-ChildElement -Root $window -AutoId $VerifyAutomationId -AutoIdSuffix $VerifyAutomationIdSuffix -Name '' -SubName ''
                 } else {
-                    Find-ChildElement -Root $window -AutoId $AutomationId -Name $ElementName
+                    Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
                 }
                 $afterVerifyText = Get-ElementTextValue -El $verifyElAfter
                 if ($afterVerifyText -and $afterVerifyText.Contains($ExpectedTextContains)) {
@@ -524,19 +859,20 @@ switch ($Action) {
             }
         } else {
             Start-Sleep -Milliseconds 120
-            $verifyElAfter = if ($VerifyAutomationId) {
-                Find-ChildElement -Root $window -AutoId $VerifyAutomationId -Name ''
+            $verifyElAfter = if ($VerifyAutomationId -or $VerifyAutomationIdSuffix) {
+                Find-ChildElement -Root $window -AutoId $VerifyAutomationId -AutoIdSuffix $VerifyAutomationIdSuffix -Name '' -SubName ''
             } else {
-                Find-ChildElement -Root $window -AutoId $AutomationId -Name $ElementName
+                Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
             }
             $afterVerifyText = Get-ElementTextValue -El $verifyElAfter
             $verified = $true
         }
         $waitSw.Stop()
 
-        $targetElAfter = Find-ChildElement -Root $window -AutoId $AutomationId -Name $ElementName
+        $targetElAfter = Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
         $afterState = [ordered]@{
             target_name = if ($targetElAfter) { [string]$targetElAfter.Current.Name } else { '' }
+            target_automation_id = if ($targetElAfter) { [string]$targetElAfter.Current.AutomationId } else { '' }
             target_enabled = if ($targetElAfter) { [bool]$targetElAfter.Current.IsEnabled } else { $false }
             target_offscreen = if ($targetElAfter) { [bool]$targetElAfter.Current.IsOffscreen } else { $true }
             verify_text = $afterVerifyText
@@ -556,10 +892,14 @@ switch ($Action) {
             pid = $TargetPid
             hwnd = $hwnd.ToInt64()
             window_title = $winTitle
+            window_class = $winClass
             timestamp_utc = [DateTime]::UtcNow.ToString('o')
             automation_id = $AutomationId
+            automation_id_suffix = $AutomationIdSuffix
             element_name = $ElementName
+            name_contains = $NameContains
             verify_automation_id = $VerifyAutomationId
+            verify_automation_id_suffix = $VerifyAutomationIdSuffix
             expected_text_contains = $ExpectedTextContains
             invoke_duration_ms = [Math]::Round($invokeSw.Elapsed.TotalMilliseconds, 2)
             verify_wait_ms = [int]$waitSw.ElapsedMilliseconds

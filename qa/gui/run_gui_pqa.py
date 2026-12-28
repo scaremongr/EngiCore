@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """W7-2: External Windows GUI PQA Runner & Synthetic UI Harness.
 
-CLI contract (matching tools/verify_product.ps1):
-  --out-dir <path>      (required)
-  --build-dir <path>    (optional)
-  --exe <path>          (optional)
-  --self-test           (optional)
+CLI contract (backwards-compatible with tools/verify_product.ps1):
+  --out-dir <path>              (required)
+  --build-dir <path>            (optional; accepts build root OR bin/Release)
+  --exe <path>                  (optional; explicit AiEngineer.exe path)
+  --qt-bin <path>               (optional; Qt DLL bin dir prepended to PATH)
+  --dwg-core <path>             (optional; explicit AiDwgCore.exe path)
+  --smoke-test                  (optional; run AiEngineer.exe --smoke-test, HKCU-isolated)
+  --local-pilot                 (optional; pass --local-pilot & AICORE_LOCAL_PILOT=1)
+  --skip-first-run              (optional; set AICORE_SKIP_FIRST_RUN=1)
+  --allow-real-hkcu             (optional; allow non-smoke-test launch when HKCU key exists)
+  --no-loopback                 (optional; skip starting local HTTP replay server)
+  --window-class <name>         (optional; filter top-level window Win32 class)
+  --window-title-contains <s>   (optional; filter top-level window title substring)
+  --self-test                   (optional; run synthetic WinForms fixture self-test)
 
 Exit codes:
   0 = PASS
-  2 = BLOCKED (e.g., AiEngineer.exe not built/supplied; harness self-test still ran)
+  2 = BLOCKED (e.g., AiEngineer.exe missing, or HKCU isolation guard blocked unsafe run)
   1 = FAIL
 """
 
@@ -20,9 +29,11 @@ import datetime as dt
 import hashlib
 import json
 import os
+import platform
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +43,18 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 UIA_DRIVER_PS1 = SCRIPT_DIR / "uia_driver.ps1"
 SYNTHETIC_FIXTURE_PS1 = SCRIPT_DIR / "synthetic_ui_fixture.ps1"
 
+DEFAULT_QT_BIN_CANDIDATES = (
+    Path("C:/Qt/6.10.1/msvc2022_64/bin"),
+    Path("C:/Qt/6.9.1/msvc2022_64/bin"),
+)
+HKCU_AICORE_SUBKEY = r"Software\AiCore\AiAssistant"
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 
 def utc_now() -> str:
-    return dt.datetime.now(dt.timezone.utc).isoformat()
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def sha256_file(path: Path) -> str:
@@ -43,6 +63,70 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def git_info(repo: Path) -> dict[str, Any]:
+    sha = "unknown"
+    branch = "unknown"
+    dirty = False
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "-C", str(repo), "status", "--short"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+        )
+    except Exception:
+        pass
+    return {"aicore_sha": sha, "aicore_branch": branch, "aicore_dirty": dirty}
+
+
+def hkcu_aicore_exists() -> bool:
+    """Read-only check whether the current Windows user already has HKCU\\Software\\AiCore\\AiAssistant."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, HKCU_AICORE_SUBKEY, 0, winreg.KEY_READ):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+class TimelineWriter:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._t0 = time.monotonic()
+        self._seq = 0
+        self.path.write_text("", encoding="utf-8")
+
+    def emit(self, source: str, kind: str, **fields: Any) -> None:
+        self._seq += 1
+        rec = {
+            "seq": self._seq,
+            "utc": utc_now(),
+            "monotonic_ms": int((time.monotonic() - self._t0) * 1000),
+            "source": source,
+            "kind": kind,
+            **fields,
+        }
+        with self.path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
 def terminate_process_cleanly(proc: subprocess.Popen[Any] | None) -> dict[str, Any]:
@@ -68,12 +152,13 @@ def terminate_process_cleanly(proc: subprocess.Popen[Any] | None) -> dict[str, A
 
 def run_uia_driver(
     action: str,
-    target_pid: int,
+    target_pid: int = 0,
     *,
     out_dir: Path | None = None,
     json_out: Path | None = None,
     timeout_ms: int = 15000,
     extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     cmd = [
         "powershell.exe",
@@ -85,11 +170,11 @@ def run_uia_driver(
         str(UIA_DRIVER_PS1),
         "-Action",
         action,
-        "-TargetPid",
-        str(target_pid),
         "-TimeoutMs",
         str(timeout_ms),
     ]
+    if target_pid > 0:
+        cmd.extend(["-TargetPid", str(target_pid)])
     if out_dir is not None:
         cmd.extend(["-OutDir", str(out_dir)])
     if json_out is not None:
@@ -104,6 +189,7 @@ def run_uia_driver(
         encoding="utf-8",
         errors="replace",
         timeout=max(30, timeout_ms // 1000 + 25),
+        env=env,
     )
     raw = completed.stdout.strip()
     parsed: dict[str, Any] = {}
@@ -210,6 +296,52 @@ def collect_screenshots_meta(ui_dir: Path) -> list[dict[str, Any]]:
     return shots
 
 
+def qt_version_from_bin(qt_bin: Path | None) -> str:
+    if qt_bin is None:
+        return "unknown"
+    # C:/Qt/6.10.1/msvc2022_64/bin -> 6.10.1
+    if len(qt_bin.parents) >= 2:
+        return qt_bin.parents[1].name
+    return qt_bin.name
+
+
+def write_manifest(
+    out_dir: Path,
+    run_id: str,
+    started_utc: str,
+    finished_utc: str,
+    *,
+    scenario: str,
+    seed: int = 20261228,
+    artifacts_hashes: dict[str, str] | None = None,
+    environment: dict[str, Any] | None = None,
+    missing_sources: list[dict[str, str]] | None = None,
+) -> Path:
+    files: list[dict[str, Any]] = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.name == "manifest.json":
+            continue
+        rel = p.relative_to(out_dir).as_posix()
+        files.append({"rel_path": rel, "sha256": sha256_file(p), "bytes": p.stat().st_size})
+    manifest = {
+        "schema_version": 1,
+        "qa_run_id": run_id,
+        "scenario": scenario,
+        "seed": seed,
+        "repos": {**git_info(REPO_ROOT), "vproject_sha": "unavailable"},
+        "artifacts_hashes": artifacts_hashes or {},
+        "data_profile": "synthetic",
+        "environment": environment or {"os": platform.platform(), "python": sys.version.split()[0]},
+        "started_at_utc": started_utc,
+        "finished_at_utc": finished_utc,
+        "files": files,
+        "missing_sources": missing_sources or [],
+    }
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest_path
+
+
 def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
     ui_dir = out_dir / "ui"
     ui_dir.mkdir(parents=True, exist_ok=True)
@@ -221,12 +353,10 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
     proc2: subprocess.Popen[str] | None = None
 
     try:
-        # 1. Launch synthetic fixture (first PID)
         ready1 = ui_dir / "fixture_ready_1.json"
         proc1 = launch_synthetic_fixture(ready1, stall_ms=700)
         pid1 = proc1.pid
 
-        # 1a. Inspect: window & accessibility tree discovery + DPI/resolution + screenshot
         rc_ins, ins_data, ins_err = run_uia_driver(
             "inspect",
             pid1,
@@ -240,7 +370,14 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
         shot_ok = bool(ins_data.get("screenshot") and Path(ins_data["screenshot"]["path"]).exists())
         dpi_ok = bool(ins_data.get("dpi", {}).get("window_dpi", 0) > 0)
         screen_ok = bool(ins_data.get("screen", {}).get("width", 0) > 0)
-        inspect_pass = (rc_ins == 0 and ins_data.get("status") == "PASS" and not missing_ids and shot_ok and dpi_ok and screen_ok)
+        inspect_pass = (
+            rc_ins == 0
+            and ins_data.get("status") == "PASS"
+            and not missing_ids
+            and shot_ok
+            and dpi_ok
+            and screen_ok
+        )
         if not inspect_pass:
             errors.append(f"inspect failed: rc={rc_ins}, missing_ids={missing_ids}, shot_ok={shot_ok}, err={ins_err}")
         checks["inspect_and_dpi"] = {
@@ -255,7 +392,6 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
             "screenshot": ins_data.get("screenshot"),
         }
 
-        # 2. PQA-03: Hide preview and restore preview via UI Automation InvokePattern
         rc_hide, hide_data, hide_err = run_uia_driver(
             "click-and-verify",
             pid1,
@@ -268,7 +404,6 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
                 "-ScreenshotPrefix", "pqa03_hide",
             ],
         )
-        # Verify restore button stays visible & enabled after hiding preview
         restore_accessible = bool(
             hide_data.get("after", {}).get("target_enabled") is True
             and hide_data.get("after", {}).get("target_offscreen") is False
@@ -295,7 +430,10 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
             and rest_data.get("verified") is True
         )
         if not pqa03_pass:
-            errors.append(f"PQA-03 failed: hide_rc={rc_hide}, restore_accessible={restore_accessible}, rest_rc={rc_rest}, err={hide_err or rest_err}")
+            errors.append(
+                f"PQA-03 failed: hide_rc={rc_hide}, restore_accessible={restore_accessible}, "
+                f"rest_rc={rc_rest}, err={hide_err or rest_err}"
+            )
         checks["pqa03_preview_hide_restore"] = {
             "status": "PASS" if pqa03_pass else "FAIL",
             "hide": {
@@ -311,7 +449,6 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
             },
         }
 
-        # 3a. PQA-02: Normal input/UI latency (<350ms)
         rc_norm, norm_data, norm_err = run_uia_driver(
             "probe-latency",
             pid1,
@@ -341,7 +478,6 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
             "process_alive": norm_data.get("process_alive"),
         }
 
-        # 3b. PQA-02 sensitivity test: trigger 700ms UI thread stall during external probe
         sens_json = ui_dir / "pqa02_stall_sensitivity.json"
         probe_proc = spawn_uia_driver(
             "probe-latency",
@@ -406,7 +542,6 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
             "click_verified": stall_click_data.get("verified"),
         }
 
-        # 4. Process restart check: cleanly terminate first PID, relaunch fresh PID, verify clean state
         term1 = terminate_process_cleanly(proc1)
         proc1 = None
 
@@ -481,7 +616,9 @@ def resolve_ai_engineer_exe(exe_arg: str | None, build_dir_arg: str | None) -> t
     if exe_arg:
         candidates.append(Path(exe_arg))
     if build_dir_arg:
-        candidates.append(Path(build_dir_arg) / "bin" / "Release" / "AiEngineer.exe")
+        b = Path(build_dir_arg)
+        candidates.append(b / "AiEngineer.exe")
+        candidates.append(b / "bin" / "Release" / "AiEngineer.exe")
     candidates.append(REPO_ROOT / "build_cmake" / "bin" / "Release" / "AiEngineer.exe")
 
     searched = [str(p) for p in candidates]
@@ -491,125 +628,527 @@ def resolve_ai_engineer_exe(exe_arg: str | None, build_dir_arg: str | None) -> t
     return None, searched
 
 
-def run_live_exe(exe_path: Path, out_dir: Path) -> tuple[int, dict[str, Any]]:
+def resolve_qt_bin(qt_bin_arg: str | None) -> Path | None:
+    if qt_bin_arg:
+        p = Path(qt_bin_arg)
+        return p.resolve() if p.is_dir() else None
+    for cand in DEFAULT_QT_BIN_CANDIDATES:
+        if cand.is_dir():
+            return cand.resolve()
+    return None
+
+
+def resolve_dwg_core(dwg_core_arg: str | None, exe_path: Path) -> Path | None:
+    candidates: list[Path] = []
+    if dwg_core_arg:
+        candidates.append(Path(dwg_core_arg))
+    # Infer sibling build root: <root>/build_cmake/bin/Release/AiEngineer.exe
+    for up in (exe_path.parents[3] if len(exe_path.parents) > 3 else None, REPO_ROOT):
+        if up is None:
+            continue
+        candidates.append(up / "dwg_core" / "bin" / "Release" / "net48" / "AiDwgCore.exe")
+        candidates.append(up / "dwg_core" / "bin" / "Release" / "AiDwgCore.exe")
+    for p in candidates:
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def run_live_exe(
+    exe_path: Path,
+    out_dir: Path,
+    *,
+    qt_bin: Path | None = None,
+    dwg_core: Path | None = None,
+    smoke_test: bool = False,
+    local_pilot: bool = False,
+    skip_first_run: bool = False,
+    allow_real_hkcu: bool = False,
+    use_loopback: bool = True,
+    window_class: str = "",
+    window_title_contains: str = "",
+) -> tuple[int, dict[str, Any]]:
+    run_id = out_dir.name or ("qa-gui-" + uuid.uuid4().hex[:8])
     ui_dir = out_dir / "ui"
-    ui_dir.mkdir(parents=True, exist_ok=True)
+    transport_dir = out_dir / "transport"
+    telemetry_path = out_dir / "telemetry" / "flight.jsonl"
     profile_dir = out_dir / "isolated_profile"
     appdata = profile_dir / "AppData" / "Roaming"
     localappdata = profile_dir / "AppData" / "Local"
-    telemetry_path = out_dir / "telemetry" / "runtime_telemetry.jsonl"
-    appdata.mkdir(parents=True, exist_ok=True)
-    localappdata.mkdir(parents=True, exist_ok=True)
-    telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = profile_dir / "tmp"
+    for d in (ui_dir, transport_dir, telemetry_path.parent, appdata, localappdata, tmp_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    timeline = TimelineWriter(out_dir / "timeline.jsonl")
+    started_utc = utc_now()
 
     env = os.environ.copy()
+    if qt_bin is not None:
+        env["PATH"] = str(qt_bin) + os.pathsep + env.get("PATH", "")
     env["APPDATA"] = str(appdata)
     env["LOCALAPPDATA"] = str(localappdata)
+    env["USERPROFILE"] = str(profile_dir)
+    env["HOME"] = str(profile_dir)
+    env["XDG_CONFIG_HOME"] = str(profile_dir / "config")
+    env["TMP"] = str(tmp_dir)
+    env["TEMP"] = str(tmp_dir)
     env["AICORE_TELEMETRY_PATH"] = str(telemetry_path)
+    if dwg_core is not None:
+        env["AICORE_DWG_CORE"] = str(dwg_core)
+    if skip_first_run:
+        env["AICORE_SKIP_FIRST_RUN"] = "1"
+    if local_pilot:
+        env["AICORE_LOCAL_PILOT"] = "1"
+    else:
+        env.pop("AICORE_LOCAL_PILOT", None)
 
-    started_utc = utc_now()
+    artifacts_hashes: dict[str, str] = {"AiEngineer.exe": sha256_file(exe_path)}
+    for sibling in ("AiCore.dll", "AiCoreUi.dll"):
+        sp = exe_path.parent / sibling
+        if sp.is_file():
+            artifacts_hashes[sibling] = sha256_file(sp)
+    if dwg_core is not None:
+        artifacts_hashes["AiDwgCore.exe"] = sha256_file(dwg_core)
+
+    hkcu_present = hkcu_aicore_exists()
+    missing_sources: list[dict[str, str]] = []
+    if dwg_core is None:
+        missing_sources.append({"source": "AiDwgCore.exe", "reason": "Not found; AICORE_DWG_CORE not set"})
+
+    # Fail closed if non-smoke-test launch would touch an existing user HKCU registry key.
+    if not smoke_test and hkcu_present and not allow_real_hkcu:
+        reason = (
+            f"Safety guard blocked non-smoke-test launch: HKCU\\{HKCU_AICORE_SUBKEY} already exists and "
+            "AiEngineer.exe only isolates QSettings via RegOverridePredefKey under --smoke-test. "
+            "Re-run with --smoke-test for HKCU-isolated inspection, or pass --allow-real-hkcu only on a "
+            "dedicated clean QA account/VM."
+        )
+        timeline.emit("harness", "hkcu_isolation_guard_blocked", hkcu_key=f"HKCU\\{HKCU_AICORE_SUBKEY}")
+        finished_utc = utc_now()
+        results_obj = {
+            "schema_version": 1,
+            "qa_run_id": run_id,
+            "overall_status": "BLOCKED",
+            "levels": {"Gui": {"status": "BLOCKED", "mandatory": True, "reason": reason, "duration_ms": 0}},
+            "checks": [
+                {
+                    "check_id": sid,
+                    "level": "Gui",
+                    "expected": desc,
+                    "observed": reason,
+                    "status": "BLOCKED",
+                    "duration_ms": 0,
+                    "evidence_refs": ["timeline.jsonl"],
+                    "uncovered_levels": ["Live-GUI-Isolated-Profile"],
+                }
+                for sid, desc in (
+                    ("PQA-01", "10-turn DWG revision lineage & preview consistency in live GUI"),
+                    ("PQA-02", "Input/UI latency <350ms, watchdog stall detection, and cancel during heavy DWG"),
+                    ("PQA-03", "Preview open/hide/restore, chat focus return, and restart persistence"),
+                    ("PQA-05", "SSE abort/retry/duplicate/late response recovery and restart in live GUI"),
+                )
+            ],
+        }
+        (out_dir / "results.json").write_text(json.dumps(results_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        report = {
+            "schema_version": 1,
+            "mode": "live-exe-blocked-hkcu",
+            "status": "BLOCKED",
+            "reason": reason,
+            "exe_path": str(exe_path),
+            "hkcu_key_exists": hkcu_present,
+            "started_at_utc": started_utc,
+            "finished_at_utc": finished_utc,
+        }
+        (ui_dir / "gui_pqa_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_manifest(
+            out_dir,
+            run_id,
+            started_utc,
+            finished_utc,
+            scenario="live-exe-blocked-hkcu",
+            artifacts_hashes=artifacts_hashes,
+            environment={
+                "os": platform.platform(),
+                "qt_version": qt_version_from_bin(qt_bin),
+                "python": sys.version.split()[0],
+                "qt_bin": str(qt_bin or ""),
+            },
+            missing_sources=missing_sources,
+        )
+        return 2, report
+
+    loopback_srv = None
+    if use_loopback:
+        from qa.replay.loopback_server import LoopbackReplayServer
+
+        loopback_srv = LoopbackReplayServer(transport_dir=transport_dir)
+        loopback_srv.start()
+        timeline.emit("loopback", "server_started", base_url=loopback_srv.base_url)
+
     checks: dict[str, Any] = {}
+    pqa_checks: list[dict[str, Any]] = []
     errors: list[str] = []
     proc1: subprocess.Popen[Any] | None = None
     proc2: subprocess.Popen[Any] | None = None
+    win_filter_args: list[str] = []
+    if window_class:
+        win_filter_args.extend(["-WindowClassName", window_class])
+    if window_title_contains:
+        win_filter_args.extend(["-WindowTitleContains", window_title_contains])
+
+    launch_args_list: list[str] = []
+    if smoke_test:
+        launch_args_list.append("--smoke-test")
+    if local_pilot:
+        launch_args_list.append("--local-pilot")
+    launch_args_str = " ".join(launch_args_list)
 
     try:
-        proc1 = subprocess.Popen([str(exe_path)], env=env)
-        pid1 = proc1.pid
+        if smoke_test:
+            # 1. First HKCU-isolated launch-and-inspect
+            t0 = time.monotonic()
+            timeline.emit("gui", "launch_start", run=1, mode="smoke-test", args=launch_args_str)
+            rc_ins, ins_data, ins_err = run_uia_driver(
+                "launch-and-inspect",
+                out_dir=ui_dir,
+                json_out=ui_dir / "live_inspect_initial.json",
+                timeout_ms=15000,
+                extra_args=[
+                    "-LaunchExe", str(exe_path),
+                    "-LaunchArgs", launch_args_str,
+                    "-SettleMs", "120",
+                    "-ScreenshotPrefix", "live_smoke_1",
+                    *win_filter_args,
+                ],
+                env=env,
+            )
+            dur1 = int((time.monotonic() - t0) * 1000)
+            pid1 = ins_data.get("pid")
+            shot1 = ins_data.get("screenshot") or {}
+            ins_pass = (
+                rc_ins == 0
+                and ins_data.get("status") == "PASS"
+                and ins_data.get("natural_exit") is True
+                and ins_data.get("exit_code") == 0
+                and bool(shot1)
+                and shot1.get("blank_detected") is False
+            )
+            timeline.emit(
+                "gui",
+                "launch_inspect_done",
+                run=1,
+                pid=pid1,
+                status="PASS" if ins_pass else "FAIL",
+                element_count=ins_data.get("element_count", 0),
+                first_window_ms=ins_data.get("first_window_ms"),
+                exit_code=ins_data.get("exit_code"),
+                screenshot_non_black_pct=shot1.get("non_black_pct"),
+            )
+            if not ins_pass:
+                errors.append(f"smoke launch-and-inspect #1 failed: rc={rc_ins}, err={ins_err or ins_data.get('error')}")
+            checks["live_smoke_inspect"] = {
+                "status": "PASS" if ins_pass else "FAIL",
+                "pid": pid1,
+                "window_title": ins_data.get("window_title"),
+                "window_class": ins_data.get("window_class"),
+                "windows_seen": ins_data.get("windows_seen"),
+                "first_window_ms": ins_data.get("first_window_ms"),
+                "element_count": ins_data.get("element_count", 0),
+                "natural_exit": ins_data.get("natural_exit"),
+                "exit_code": ins_data.get("exit_code"),
+                "screen": ins_data.get("screen"),
+                "dpi": ins_data.get("dpi"),
+                "screenshot": shot1,
+                "duration_ms": dur1,
+            }
 
-        rc_ins, ins_data, ins_err = run_uia_driver(
-            "inspect",
-            pid1,
-            out_dir=ui_dir,
-            json_out=ui_dir / "live_inspect_initial.json",
-            timeout_ms=20000,
-        )
-        ins_pass = rc_ins == 0 and ins_data.get("status") == "PASS" and int(ins_data.get("element_count", 0)) > 0
-        if not ins_pass:
-            errors.append(f"live inspect failed: rc={rc_ins}, err={ins_err}")
-        checks["live_inspect"] = {
-            "status": "PASS" if ins_pass else "FAIL",
-            "pid": pid1,
-            "window_title": ins_data.get("window_title"),
-            "element_count": ins_data.get("element_count", 0),
-            "screen": ins_data.get("screen"),
-            "dpi": ins_data.get("dpi"),
-            "screenshot": ins_data.get("screenshot"),
-        }
+            # 2. Second HKCU-isolated process restart verification
+            t1 = time.monotonic()
+            timeline.emit("gui", "launch_start", run=2, mode="smoke-test", args=launch_args_str)
+            rc_ins2, ins2_data, ins2_err = run_uia_driver(
+                "launch-and-inspect",
+                out_dir=ui_dir,
+                json_out=ui_dir / "live_inspect_restarted.json",
+                timeout_ms=15000,
+                extra_args=[
+                    "-LaunchExe", str(exe_path),
+                    "-LaunchArgs", launch_args_str,
+                    "-SettleMs", "0",
+                    "-UiaFirst",
+                    "-ScreenshotPrefix", "live_smoke_2",
+                    *win_filter_args,
+                ],
+                env=env,
+            )
+            dur2 = int((time.monotonic() - t1) * 1000)
+            pid2 = ins2_data.get("pid")
+            restart_pass = (
+                rc_ins2 == 0
+                and ins2_data.get("status") == "PASS"
+                and ins2_data.get("natural_exit") is True
+                and ins2_data.get("exit_code") == 0
+                and pid2 != pid1
+                and int(ins2_data.get("element_count", 0)) > 0
+            )
+            timeline.emit(
+                "gui",
+                "launch_inspect_done",
+                run=2,
+                pid=pid2,
+                status="PASS" if restart_pass else "FAIL",
+                element_count=ins2_data.get("element_count", 0),
+                first_window_ms=ins2_data.get("first_window_ms"),
+                exit_code=ins2_data.get("exit_code"),
+            )
+            if not restart_pass:
+                errors.append(f"smoke restart #2 failed: rc={rc_ins2}, err={ins2_err or ins2_data.get('error')}")
+            checks["live_smoke_restart"] = {
+                "status": "PASS" if restart_pass else "FAIL",
+                "first_pid": pid1,
+                "second_pid": pid2,
+                "window_title": ins2_data.get("window_title"),
+                "element_count": ins2_data.get("element_count", 0),
+                "natural_exit": ins2_data.get("natural_exit"),
+                "exit_code": ins2_data.get("exit_code"),
+                "screenshot": ins2_data.get("screenshot"),
+                "duration_ms": dur2,
+            }
 
-        rc_lat, lat_data, lat_err = run_uia_driver(
-            "probe-latency",
-            pid1,
-            json_out=ui_dir / "live_probe_latency.json",
-            extra_args=["-DurationMs", "2000", "-IntervalMs", "50"],
-        )
-        lat_max = float(lat_data.get("max_latency_ms", 9999.0))
-        lat_pass = rc_lat == 0 and lat_data.get("process_alive") is True and lat_max < 350.0
-        if not lat_pass:
-            errors.append(f"live probe-latency failed: max={lat_max}ms, err={lat_err}")
-        checks["live_probe_latency"] = {
-            "status": "PASS" if lat_pass else "FAIL",
-            "sample_count": lat_data.get("sample_count", 0),
-            "p95_latency_ms": lat_data.get("p95_latency_ms"),
-            "max_latency_ms": lat_max,
-            "stalls_over_350ms": lat_data.get("stalls_over_350ms"),
-            "stalls_over_600ms": lat_data.get("stalls_over_600ms"),
-            "process_alive": lat_data.get("process_alive"),
-        }
+            pqa_checks.extend([
+                {
+                    "check_id": "LIVE-STARTUP-UIA",
+                    "level": "Gui",
+                    "expected": "AiEngineer.exe --smoke-test launches cleanly with isolated HKCU, exposes UIA tree, and exits 0",
+                    "observed": f"pid={pid1}, elements={ins_data.get('element_count', 0)}, exit={ins_data.get('exit_code')}, non_black={shot1.get('non_black_pct')}%",
+                    "status": "PASS" if ins_pass else "FAIL",
+                    "duration_ms": dur1,
+                    "evidence_refs": ["ui/live_inspect_initial.json", "timeline.jsonl"],
+                    "uncovered_levels": ["Interactive-MultiTurn-Live-Session"],
+                },
+                {
+                    "check_id": "LIVE-RESTART-UIA",
+                    "level": "Gui",
+                    "expected": "Second isolated AiEngineer.exe --smoke-test process starts cleanly with distinct PID and exits 0",
+                    "observed": f"pid1={pid1}, pid2={pid2}, elements={ins2_data.get('element_count', 0)}, exit={ins2_data.get('exit_code')}",
+                    "status": "PASS" if restart_pass else "FAIL",
+                    "duration_ms": dur2,
+                    "evidence_refs": ["ui/live_inspect_restarted.json", "timeline.jsonl"],
+                    "uncovered_levels": ["Session-State-Persistence-Across-Restart"],
+                },
+                {
+                    "check_id": "PQA-01",
+                    "level": "Gui",
+                    "expected": "10-turn DWG revision lineage & preview consistency in live GUI",
+                    "observed": "BLOCKED: AiEngineer.exe lacks non-smoke-test HKCU/QSettings isolation flag (--smoke-test closes in 350ms)",
+                    "status": "BLOCKED",
+                    "duration_ms": 0,
+                    "evidence_refs": ["timeline.jsonl"],
+                    "uncovered_levels": ["Live-GUI-10-Turn-DWG"],
+                },
+                {
+                    "check_id": "PQA-02",
+                    "level": "Gui",
+                    "expected": "Input/UI latency <350ms, watchdog stall detection, and cancel during heavy DWG",
+                    "observed": "BLOCKED: --smoke-test exits in 350ms and AiRuntimeTelemetry::startGuiWatchdog() is never called in app/src production code",
+                    "status": "BLOCKED",
+                    "duration_ms": 0,
+                    "evidence_refs": ["timeline.jsonl"],
+                    "uncovered_levels": ["Live-GUI-Latency-Probe", "Production-GUI-Watchdog"],
+                },
+                {
+                    "check_id": "PQA-03",
+                    "level": "Gui",
+                    "expected": "Preview open/hide/restore, chat focus return, and restart persistence",
+                    "observed": "BLOCKED: --smoke-test exits in 350ms before interactive preview toggle & restart persistence can execute",
+                    "status": "BLOCKED",
+                    "duration_ms": 0,
+                    "evidence_refs": ["ui/live_inspect_initial.json"],
+                    "uncovered_levels": ["Live-GUI-Preview-Hide-Restore"],
+                },
+                {
+                    "check_id": "PQA-05",
+                    "level": "Gui",
+                    "expected": "SSE abort/retry/duplicate/late response recovery and restart in live GUI",
+                    "observed": "BLOCKED: requires interactive isolated provider profile configured against loopback replay server",
+                    "status": "BLOCKED",
+                    "duration_ms": 0,
+                    "evidence_refs": ["transport/summary.json"] if use_loopback else ["timeline.jsonl"],
+                    "uncovered_levels": ["Live-GUI-Loopback-SSE-Faults"],
+                },
+            ])
+        else:
+            # Non-smoke-test live launch (clean QA account/VM or explicit --allow-real-hkcu)
+            timeline.emit("gui", "launch_start", run=1, mode="live-exe", args=launch_args_str)
+            proc1 = subprocess.Popen([str(exe_path), *launch_args_list], env=env)
+            pid1 = proc1.pid
 
-        term1 = terminate_process_cleanly(proc1)
-        proc1 = None
+            rc_ins, ins_data, ins_err = run_uia_driver(
+                "inspect",
+                pid1,
+                out_dir=ui_dir,
+                json_out=ui_dir / "live_inspect_initial.json",
+                timeout_ms=20000,
+                extra_args=win_filter_args,
+            )
+            ins_pass = rc_ins == 0 and ins_data.get("status") == "PASS" and int(ins_data.get("element_count", 0)) > 0
+            timeline.emit("gui", "inspect_done", run=1, pid=pid1, status="PASS" if ins_pass else "FAIL", element_count=ins_data.get("element_count", 0))
+            if not ins_pass:
+                errors.append(f"live inspect failed: rc={rc_ins}, err={ins_err}")
+            checks["live_inspect"] = {
+                "status": "PASS" if ins_pass else "FAIL",
+                "pid": pid1,
+                "window_title": ins_data.get("window_title"),
+                "window_class": ins_data.get("window_class"),
+                "windows_seen": ins_data.get("windows_seen"),
+                "element_count": ins_data.get("element_count", 0),
+                "screen": ins_data.get("screen"),
+                "dpi": ins_data.get("dpi"),
+                "screenshot": ins_data.get("screenshot"),
+            }
 
-        proc2 = subprocess.Popen([str(exe_path)], env=env)
-        pid2 = proc2.pid
-        rc_ins2, ins2_data, ins2_err = run_uia_driver(
-            "inspect",
-            pid2,
-            out_dir=ui_dir,
-            json_out=ui_dir / "live_inspect_restarted.json",
-            timeout_ms=20000,
-        )
-        restart_pass = term1.get("terminated") is True and pid2 != pid1 and rc_ins2 == 0 and ins2_data.get("status") == "PASS"
-        if not restart_pass:
-            errors.append(f"live restart failed: rc={rc_ins2}, err={ins2_err}")
-        checks["live_restart"] = {
-            "status": "PASS" if restart_pass else "FAIL",
-            "first_pid": pid1,
-            "second_pid": pid2,
-            "first_termination": term1,
-            "window_title": ins2_data.get("window_title"),
-        }
+            rc_lat, lat_data, lat_err = run_uia_driver(
+                "probe-latency",
+                pid1,
+                json_out=ui_dir / "live_probe_latency.json",
+                extra_args=["-DurationMs", "2000", "-IntervalMs", "50", *win_filter_args],
+            )
+            lat_max = float(lat_data.get("max_latency_ms", 9999.0))
+            lat_pass = rc_lat == 0 and lat_data.get("process_alive") is True and lat_max < 350.0
+            timeline.emit("gui", "latency_probe_done", pid=pid1, status="PASS" if lat_pass else "FAIL", max_latency_ms=lat_max, p95_latency_ms=lat_data.get("p95_latency_ms"))
+            if not lat_pass:
+                errors.append(f"live probe-latency failed: max={lat_max}ms, err={lat_err}")
+            checks["live_probe_latency"] = {
+                "status": "PASS" if lat_pass else "FAIL",
+                "sample_count": lat_data.get("sample_count", 0),
+                "p95_latency_ms": lat_data.get("p95_latency_ms"),
+                "max_latency_ms": lat_max,
+                "stalls_over_350ms": lat_data.get("stalls_over_350ms"),
+                "stalls_over_600ms": lat_data.get("stalls_over_600ms"),
+                "process_alive": lat_data.get("process_alive"),
+            }
+
+            term1 = terminate_process_cleanly(proc1)
+            proc1 = None
+            timeline.emit("gui", "process_terminated", run=1, pid=pid1, result=term1)
+
+            proc2 = subprocess.Popen([str(exe_path), *launch_args_list], env=env)
+            pid2 = proc2.pid
+            timeline.emit("gui", "launch_start", run=2, mode="live-exe", pid=pid2)
+            rc_ins2, ins2_data, ins2_err = run_uia_driver(
+                "inspect",
+                pid2,
+                out_dir=ui_dir,
+                json_out=ui_dir / "live_inspect_restarted.json",
+                timeout_ms=20000,
+                extra_args=win_filter_args,
+            )
+            restart_pass = term1.get("terminated") is True and pid2 != pid1 and rc_ins2 == 0 and ins2_data.get("status") == "PASS"
+            timeline.emit("gui", "inspect_done", run=2, pid=pid2, status="PASS" if restart_pass else "FAIL", element_count=ins2_data.get("element_count", 0))
+            if not restart_pass:
+                errors.append(f"live restart failed: rc={rc_ins2}, err={ins2_err}")
+            checks["live_restart"] = {
+                "status": "PASS" if restart_pass else "FAIL",
+                "first_pid": pid1,
+                "second_pid": pid2,
+                "first_termination": term1,
+                "window_title": ins2_data.get("window_title"),
+            }
     except Exception as exc:
         errors.append(f"unhandled exception: {exc}")
+        timeline.emit("harness", "exception", error=str(exc))
     finally:
         terminate_process_cleanly(proc1)
         terminate_process_cleanly(proc2)
+        if loopback_srv is not None:
+            loopback_srv.stop()
+            timeline.emit("loopback", "server_stopped")
 
-    all_pass = not errors and all(c.get("status") == "PASS" for c in checks.values())
+    telemetry_present = telemetry_path.exists() and telemetry_path.stat().st_size > 0
+    if not telemetry_present:
+        missing_sources.append({
+            "source": "telemetry/flight.jsonl",
+            "reason": "No telemetry events written during run (startGuiWatchdog is not invoked in production app/src)",
+        })
+
+    all_pass = not errors and bool(checks) and all(c.get("status") == "PASS" for c in checks.values())
+    finished_utc = utc_now()
+    mode_label = "live-exe-smoke" if smoke_test else "live-exe"
     report = {
         "schema_version": 1,
-        "mode": "live-exe",
+        "mode": mode_label,
         "status": "PASS" if all_pass else "FAIL",
         "exe_path": str(exe_path),
         "exe_sha256": sha256_file(exe_path),
+        "qt_bin": str(qt_bin) if qt_bin else "",
+        "dwg_core": str(dwg_core) if dwg_core else "",
         "isolated_profile": str(profile_dir),
         "telemetry_path": str(telemetry_path),
+        "telemetry_written": telemetry_present,
+        "hkcu_isolated": bool(smoke_test or not hkcu_present),
         "started_at_utc": started_utc,
-        "finished_at_utc": utc_now(),
+        "finished_at_utc": finished_utc,
         "checks": checks,
         "screenshots": collect_screenshots_meta(ui_dir),
         "errors": errors,
     }
-    report_path = ui_dir / "gui_pqa_report.json"
-    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    (ui_dir / "gui_pqa_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    overall_status = "FAIL" if not all_pass else ("INCOMPLETE" if missing_sources else "PASS")
+    results_obj = {
+        "schema_version": 1,
+        "qa_run_id": run_id,
+        "overall_status": overall_status,
+        "levels": {
+            "Gui": {
+                "status": "PASS" if all_pass else "FAIL",
+                "mandatory": True,
+                "reason": f"{mode_label} checks: {sum(1 for c in checks.values() if c.get('status') == 'PASS')}/{len(checks)} PASS",
+                "duration_ms": sum(int(c.get("duration_ms", 0)) for c in checks.values()),
+            }
+        },
+        "checks": pqa_checks,
+    }
+    (out_dir / "results.json").write_text(json.dumps(results_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    env_meta = {
+        "os": platform.platform(),
+        "qt_version": qt_version_from_bin(qt_bin),
+        "python": sys.version.split()[0],
+        "qt_bin": str(qt_bin) if qt_bin else "",
+        "dwg_core": str(dwg_core) if dwg_core else "",
+        "smoke_test": smoke_test,
+        "local_pilot": local_pilot,
+        "skip_first_run": skip_first_run,
+        "hkcu_present_on_host": hkcu_present,
+    }
+    write_manifest(
+        out_dir,
+        run_id,
+        started_utc,
+        finished_utc,
+        scenario=mode_label,
+        artifacts_hashes=artifacts_hashes,
+        environment=env_meta,
+        missing_sources=missing_sources,
+    )
     return (0 if all_pass else 1), report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="W7-2 External Windows GUI PQA Runner")
     parser.add_argument("--out-dir", required=True, help="Output directory for UI evidence and report")
-    parser.add_argument("--build-dir", default="", help="Optional CMake build directory containing bin/Release/AiEngineer.exe")
+    parser.add_argument("--build-dir", default="", help="Optional CMake build root OR bin/Release directory")
     parser.add_argument("--exe", default="", help="Optional explicit path to AiEngineer.exe")
+    parser.add_argument("--qt-bin", default="", help="Optional Qt bin dir prepended to PATH")
+    parser.add_argument("--dwg-core", default="", help="Optional path to AiDwgCore.exe (AICORE_DWG_CORE)")
+    parser.add_argument("--smoke-test", action="store_true", help="Launch AiEngineer.exe --smoke-test (HKCU-isolated)")
+    parser.add_argument("--local-pilot", action="store_true", help="Launch with --local-pilot and AICORE_LOCAL_PILOT=1")
+    parser.add_argument("--skip-first-run", action="store_true", help="Set AICORE_SKIP_FIRST_RUN=1")
+    parser.add_argument("--allow-real-hkcu", action="store_true", help="Allow non-smoke-test launch when HKCU\\Software\\AiCore\\AiAssistant exists")
+    parser.add_argument("--no-loopback", action="store_true", help="Skip starting local loopback HTTP replay server")
+    parser.add_argument("--window-class", default="", help="Optional Win32 window class filter")
+    parser.add_argument("--window-title-contains", default="", help="Optional window title substring filter")
     parser.add_argument("--self-test", action="store_true", help="Run synthetic WinForms fixture self-test")
     args = parser.parse_args(argv)
 
@@ -658,8 +1197,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    rc, report = run_live_exe(exe_path, out_dir)
-    print(f"GUI_LIVE {report['status']}: exe={exe_path}, report={out_dir / 'ui' / 'gui_pqa_report.json'}")
+    qt_bin = resolve_qt_bin(args.qt_bin or None)
+    dwg_core = resolve_dwg_core(args.dwg_core or None, exe_path)
+    rc, report = run_live_exe(
+        exe_path,
+        out_dir,
+        qt_bin=qt_bin,
+        dwg_core=dwg_core,
+        smoke_test=args.smoke_test,
+        local_pilot=args.local_pilot,
+        skip_first_run=args.skip_first_run,
+        allow_real_hkcu=args.allow_real_hkcu,
+        use_loopback=not args.no_loopback,
+        window_class=args.window_class,
+        window_title_contains=args.window_title_contains,
+    )
+    print(f"GUI_LIVE {report['status']}: mode={report.get('mode')}, exe={exe_path}, report={out_dir / 'ui' / 'gui_pqa_report.json'}")
     return rc
 
 
