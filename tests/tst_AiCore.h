@@ -94,6 +94,7 @@ private slots:
     void testDeliverablesDistinctLocalRootsAndPqa01Restore();
     void testLiveDwgBuildNoGuiFreezeAndTelemetry();
     void testVisionWiringAndUnifiedScenarios();
+    void testCorporateUsageDefaultsAndAuditDetails();
     void testDocumentVisualRegressionPdfAndWord();
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();

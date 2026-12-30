@@ -421,6 +421,7 @@ private:
     void resetStreamingCursorState();
     void applyStatusLabelStyle(int contextPercent = 0);
     void updateIdleStatusLabel();
+    void applyCorporateProfileUsageDefaults(const AiProviderProfile &p, bool showNote);
     int estimateContextChars() const;
     bool compactConversation(bool userInitiated);
     void setBusy(bool busy);
@@ -460,6 +461,7 @@ private:
                                   const QJsonArray &tools,
                                   AiChatOptions &opts);
     void commitCliStatefulResume(const AiLlmResponse &resp, int messageCountUpperBound);
+    void flushPendingChatAudit(const QString &cancelOrErrorNote = QString());
     AiTokenUsage recordTurnUsageAndSecurityAudit(const AiProviderProfile &profile,
                                                  const AiLlmResponse &resp,
                                                  bool isResumedCliTurn,
@@ -729,6 +731,21 @@ private:
     bool mCurrentRequestMasked = false;
     bool mCompactRequestMasked = false;
     bool mBgKbRequestMasked = false;
+
+    struct PendingChatAudit {
+        bool active = false;
+        QString purpose;
+        AiProviderProfile profile;
+        QList<int> projectIds;
+        int messageCount = 0;
+        qint64 payloadBytes = 0;
+        AiOutboundTransformStats stats;
+        bool zdrApplied = false;
+        QString summary;
+        QJsonObject details;
+        qint64 startedAtMs = 0;
+    };
+    PendingChatAudit mPendingChatAudit;
 
     // Background automatic project knowledge tracking (per turn)
     bool mKbUpdatedThisTurn = false;

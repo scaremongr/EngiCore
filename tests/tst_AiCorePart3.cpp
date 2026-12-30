@@ -7406,6 +7406,398 @@ void tst_AiCore::testVisionWiringAndUnifiedScenarios()
         }
     }
 }
+
+void tst_AiCore::testCorporateUsageDefaultsAndAuditDetails()
+{
+    // ── A. AiSettingsDialog::mergeCorporateProfiles parses all 6 usage-default fields ──
+    {
+        class CorpPolicyHost final : public IAiHostBridge
+        {
+        public:
+            QJsonObject loadEnterpriseAdminPolicy() const override { return policy; }
+            void recordRemoteSecurityAuditEvent(const QJsonObject &ev) const override {
+                recordedAuditEvents.append(ev);
+            }
+            QJsonObject policy;
+            mutable QJsonArray recordedAuditEvents;
+        };
+
+        CorpPolicyHost host;
+        host.policy = QJsonObject{
+            {QStringLiteral("corporate_profiles"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("corp_strict_llm")},
+                    {QStringLiteral("display_name"), QStringLiteral("Корпоративный Строгий")},
+                    {QStringLiteral("provider"), static_cast<int>(AiProviderType::CustomOpenAi)},
+                    {QStringLiteral("base_url"), QStringLiteral("https://corp-llm.internal/v1")},
+                    {QStringLiteral("api_key"), QStringLiteral("sk-corp-strict")},
+                    {QStringLiteral("model"), QStringLiteral("qwen3-coder")},
+                    {QStringLiteral("tier"), QStringLiteral("local")},
+                    {QStringLiteral("default_reasoning_effort"), static_cast<int>(AiReasoningEffort::Low)},
+                    {QStringLiteral("default_economy_mode"), 1},
+                    {QStringLiteral("default_tool_scope"), static_cast<int>(AiToolScope::Auto)},
+                    {QStringLiteral("default_max_agent_steps"), 18},
+                    {QStringLiteral("default_prompt_caching"), 1},
+                    {QStringLiteral("enforce_usage_defaults"), true}
+                }
+            }}
+        };
+
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&host);
+        auto restoreHost = qScopeGuard([prevHost]() { AiHostRegistry::setHost(prevHost); });
+
+        AiProviderProfile personal;
+        personal.id = QStringLiteral("my_personal");
+        personal.displayName = QStringLiteral("Мой личный");
+        personal.provider = AiProviderType::Ollama;
+        personal.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        personal.model = QStringLiteral("qwen3:8b");
+
+        QList<AiProviderProfile> merged{personal};
+        int activeIdx = 0;
+        int helperIdx = -1;
+        AiSettingsDialog::mergeCorporateProfiles(merged, activeIdx, helperIdx, nullptr, QJsonObject());
+
+        int corpIdx = -1;
+        for (int i = 0; i < merged.size(); ++i) {
+            if (merged.at(i).id == QLatin1String("corp_strict_llm")) {
+                corpIdx = i;
+                break;
+            }
+        }
+        QVERIFY2(corpIdx >= 0, "Corporate profile must be merged into profiles list");
+        const AiProviderProfile &cp = merged.at(corpIdx);
+        QVERIFY(cp.isCorporate);
+        QCOMPARE(cp.defaultReasoningEffort, static_cast<int>(AiReasoningEffort::Low));
+        QCOMPARE(cp.defaultEconomyMode, 1);
+        QCOMPARE(cp.defaultToolScope, static_cast<int>(AiToolScope::Auto));
+        QCOMPARE(cp.defaultMaxAgentSteps, 18);
+        QCOMPARE(cp.defaultPromptCaching, 1);
+        QVERIFY(cp.enforceUsageDefaults);
+
+        // ── B. AiChatSessionPane applies corporate defaults & locks controls; unlocks on personal switch ──
+        {
+            AiAgentService svc;
+            AiSettingsData s;
+            s.profiles = merged;
+            s.activeProfileIndex = corpIdx;
+
+            AiChatSessionPane pane(&svc, nullptr, s, false, AiExecutionMode::Autonomous);
+            pane.resize(900, 620);
+            pane.show();
+            QTest::qWait(30);
+
+            QComboBox *reasoningCb = nullptr;
+            QComboBox *scopeCb = nullptr;
+            QComboBox *profileCb = nullptr;
+            for (QComboBox *cb : pane.findChildren<QComboBox *>()) {
+                if (cb->findData(static_cast<int>(AiReasoningEffort::Low)) >= 0 &&
+                    cb->itemText(cb->findData(static_cast<int>(AiReasoningEffort::Low))).contains(QStringLiteral("Низк"))) {
+                    reasoningCb = cb;
+                } else if (cb->findData(static_cast<int>(AiToolScope::Auto)) >= 0 &&
+                           cb->itemText(cb->findData(static_cast<int>(AiToolScope::Auto))).contains(QStringLiteral("Авто")) &&
+                           cb->count() == 2) {
+                    scopeCb = cb;
+                } else if (cb->count() >= 2 && cb->itemText(0).contains(QStringLiteral("Корпоративный Строгий"))) {
+                    profileCb = cb;
+                } else if (cb->count() >= 2) {
+                    for (int i = 0; i < cb->count(); ++i) {
+                        if (cb->itemText(i).contains(QStringLiteral("Мой личный"))) {
+                            profileCb = cb;
+                            break;
+                        }
+                    }
+                }
+            }
+            auto *economyBtn = pane.findChild<QPushButton *>(QStringLiteral("aiEconomyBtn"));
+            QVERIFY2(reasoningCb != nullptr, "Reasoning combo must exist");
+            QVERIFY2(scopeCb != nullptr, "Tool scope combo must exist");
+            QVERIFY2(economyBtn != nullptr, "Economy button must exist");
+            QVERIFY2(profileCb != nullptr, "Profile combo must exist");
+
+            // Corporate strict defaults applied & locked immediately
+            QCOMPARE(reasoningCb->currentData().toInt(), static_cast<int>(AiReasoningEffort::Low));
+            QVERIFY(!reasoningCb->isEnabled());
+            QVERIFY(reasoningCb->toolTip().contains(QStringLiteral("администратором")));
+            QVERIFY(economyBtn->isChecked());
+            QVERIFY(!economyBtn->isEnabled());
+            QCOMPARE(scopeCb->currentData().toInt(), static_cast<int>(AiToolScope::Auto));
+            QVERIFY(!scopeCb->isEnabled());
+
+            // Switching to personal profile unlocks all 3 controls
+            int personalRow = -1;
+            for (int i = 0; i < profileCb->count(); ++i) {
+                if (profileCb->itemText(i).contains(QStringLiteral("Мой личный"))) {
+                    personalRow = i;
+                    break;
+                }
+            }
+            QVERIFY(personalRow >= 0);
+            profileCb->setCurrentIndex(personalRow);
+            QTest::qWait(30);
+            QVERIFY(reasoningCb->isEnabled());
+            QVERIFY(economyBtn->isEnabled());
+            QVERIFY(scopeCb->isEnabled());
+
+            pane.close();
+        }
+
+        // ── C. AiPrivacyShield::appendOutboundAuditEntry forwards non-empty block_reason + unredacted details_json ──
+        {
+            host.recordedAuditEvents = QJsonArray{};
+            AiOutboundTransformStats st;
+            st.maskingApplied = true;
+            st.maskedOccurrences = 3;
+            st.uniqueMaskedItems = 2;
+            st.promptTokens = 120;
+            st.completionTokens = 45;
+            st.durationMs = 310;
+            const AiPrivacyConfig prevPriv = AiPrivacyShield::config();
+            AiPrivacyConfig noLocalLog = prevPriv;
+            noLocalLog.auditLogEnabled = false;
+            AiPrivacyShield::setConfig(noLocalLog);
+            auto restorePrivC = qScopeGuard([prevPriv]() { AiPrivacyShield::setConfig(prevPriv); });
+            const QJsonObject det{
+                {QStringLiteral("user_prompt"), QStringLiteral("Проверь договор с ООО «СекретПроект»")},
+                {QStringLiteral("basis"), QStringLiteral("DLP-маскирование")},
+                {QStringLiteral("dlp_mappings"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("original"), QStringLiteral("ООО «СекретПроект»")},
+                        {QStringLiteral("token"), QStringLiteral("[ORG_1]")},
+                        {QStringLiteral("category"), QStringLiteral("org")},
+                        {QStringLiteral("count"), 2}
+                    },
+                    QJsonObject{
+                        {QStringLiteral("original"), QStringLiteral("Иванов И.И.")},
+                        {QStringLiteral("token"), QStringLiteral("[PERSON_1]")},
+                        {QStringLiteral("category"), QStringLiteral("person")},
+                        {QStringLiteral("count"), 1}
+                    }
+                }}
+            };
+            const QString summary = QStringLiteral("DLP: 3 зам. (ООО «СекретПроект» → [ORG_1]) · 120/45 ток.");
+            AiPrivacyShield::appendOutboundAuditEntry(
+                QStringLiteral("llm_request"),
+                cp,
+                {202},
+                4,
+                2048,
+                st,
+                true,
+                false,
+                summary,
+                true,
+                det);
+
+            QVERIFY2(!host.recordedAuditEvents.isEmpty(),
+                     "appendOutboundAuditEntry MUST forward remote audit event even when local JSONL logging is off");
+            const QJsonObject ev = host.recordedAuditEvents.last().toObject();
+            QCOMPARE(ev.value(QStringLiteral("block_reason")).toString(), summary);
+            QCOMPARE(ev.value(QStringLiteral("prompt_tokens")).toInt(), 120);
+            QCOMPARE(ev.value(QStringLiteral("completion_tokens")).toInt(), 45);
+            QCOMPARE(ev.value(QStringLiteral("duration_ms")).toInt(), 310);
+            const QJsonObject evDet = ev.value(QStringLiteral("details")).toObject();
+            QCOMPARE(evDet.value(QStringLiteral("user_prompt")).toString(),
+                     QStringLiteral("Проверь договор с ООО «СекретПроект»"));
+            const QJsonArray maps = evDet.value(QStringLiteral("dlp_mappings")).toArray();
+            QCOMPARE(maps.size(), 2);
+            QCOMPARE(maps.at(0).toObject().value(QStringLiteral("original")).toString(),
+                     QStringLiteral("ООО «СекретПроект»"));
+            QCOMPARE(maps.at(0).toObject().value(QStringLiteral("token")).toString(),
+                     QStringLiteral("[ORG_1]"));
+        }
+
+        // ── D. Live E2E: ONE unified audit row per LLM turn, NO fake turnIndex project_id, bulk catalog filter keeps confidential 777 ──
+        {
+            host.recordedAuditEvents = QJsonArray{};
+            const QJsonObject prevPolicy = host.policy;
+            host.policy.insert(QStringLiteral("confidential_project_ids"), QJsonArray{777});
+            host.policy.insert(QStringLiteral("confidential_allow_russian"), true);
+            auto restorePolicyD = qScopeGuard([&host, prevPolicy]() { host.policy = prevPolicy; });
+            const AiPrivacyConfig prevPriv = AiPrivacyShield::config();
+            AiPrivacyConfig priv = prevPriv;
+            priv.auditLogEnabled = false;
+            priv.confidentialProjectIds = QList<int>{777};
+            priv.confidentialAllowRussian = true;
+            AiPrivacyShield::setConfig(priv);
+            auto restorePrivD = qScopeGuard([prevPriv]() { AiPrivacyShield::setConfig(prevPriv); });
+
+            class MockCatalogProvider final : public IAiToolProvider
+            {
+            public:
+                mutable int execCount = 0;
+                QString providerId() const override { return QStringLiteral("mock_catalog"); }
+                QJsonArray toolDefinitions() const override {
+                    return QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("name"), QStringLiteral("list_projects")},
+                            {QStringLiteral("description"), QStringLiteral("List projects")},
+                            {QStringLiteral("readOnly"), true},
+                            {QStringLiteral("category"), QStringLiteral("vproject")},
+                            {QStringLiteral("inputSchema"), QJsonObject{
+                                {QStringLiteral("type"), QStringLiteral("object")},
+                                {QStringLiteral("properties"), QJsonObject{}}
+                            }}
+                        }
+                    };
+                }
+                QSet<QString> coreToolNames() const override { return {QStringLiteral("list_projects")}; }
+                bool handlesTool(const QString &name) const override { return name == QLatin1String("list_projects"); }
+                QJsonObject executeTool(const QString &, const QJsonObject &) override {
+                    ++execCount;
+                    QJsonArray arr;
+                    for (int i = 10; i < 60; ++i) {
+                        arr.append(QJsonObject{{QStringLiteral("id"), i}, {QStringLiteral("name"), QStringLiteral("P%1").arg(i)}});
+                    }
+                    arr.append(QJsonObject{{QStringLiteral("id"), 777}, {QStringLiteral("name"), QStringLiteral("Secret777")}});
+                    return QJsonObject{
+                        {QStringLiteral("ok"), true},
+                        {QStringLiteral("result"), QJsonObject{{QStringLiteral("projects"), arr}}}
+                    };
+                }
+            };
+
+            QTcpServer mockServer;
+            QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+            QList<QTcpSocket *> sockets;
+            int reqNum = 0;
+            QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+                while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                    sockets.append(sock);
+                    auto buf = std::make_shared<QByteArray>();
+                    QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &reqNum]() {
+                        buf->append(sock->readAll());
+                        const int hdrEnd = buf->indexOf("\r\n\r\n");
+                        if (hdrEnd < 0) return;
+                        int contentLen = 0;
+                        const QByteArray hdrs = buf->left(hdrEnd);
+                        for (const QByteArray &line : hdrs.split('\n')) {
+                            if (line.toLower().startsWith("content-length:")) {
+                                contentLen = line.mid(15).trimmed().toInt();
+                            }
+                        }
+                        if (buf->size() < hdrEnd + 4 + contentLen) return;
+                        buf->clear();
+                        ++reqNum;
+                        QJsonObject body;
+                        if (reqNum == 1) {
+                            body = QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("chatcmpl-1")},
+                                {QStringLiteral("choices"), QJsonArray{
+                                    QJsonObject{
+                                        {QStringLiteral("index"), 0},
+                                        {QStringLiteral("finish_reason"), QStringLiteral("tool_calls")},
+                                        {QStringLiteral("message"), QJsonObject{
+                                            {QStringLiteral("role"), QStringLiteral("assistant")},
+                                            {QStringLiteral("tool_calls"), QJsonArray{
+                                                QJsonObject{
+                                                    {QStringLiteral("id"), QStringLiteral("tc_list_1")},
+                                                    {QStringLiteral("type"), QStringLiteral("function")},
+                                                    {QStringLiteral("function"), QJsonObject{
+                                                        {QStringLiteral("name"), QStringLiteral("list_projects")},
+                                                        {QStringLiteral("arguments"), QStringLiteral("{}")}
+                                                    }}
+                                                }
+                                            }}
+                                        }}
+                                    }
+                                }},
+                                {QStringLiteral("usage"), QJsonObject{
+                                    {QStringLiteral("prompt_tokens"), 100},
+                                    {QStringLiteral("completion_tokens"), 20}
+                                }}
+                            };
+                        } else {
+                            body = QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("chatcmpl-2")},
+                                {QStringLiteral("choices"), QJsonArray{
+                                    QJsonObject{
+                                        {QStringLiteral("index"), 0},
+                                        {QStringLiteral("finish_reason"), QStringLiteral("stop")},
+                                        {QStringLiteral("message"), QJsonObject{
+                                            {QStringLiteral("role"), QStringLiteral("assistant")},
+                                            {QStringLiteral("content"), QStringLiteral("Готово.")}
+                                        }}
+                                    }
+                                }},
+                                {QStringLiteral("usage"), QJsonObject{
+                                    {QStringLiteral("prompt_tokens"), 150},
+                                    {QStringLiteral("completion_tokens"), 30}
+                                }}
+                            };
+                        }
+                        const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+                        sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                    QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    });
+                    QObject::connect(sock, &QTcpSocket::disconnected, sock, [sock, &sockets]() {
+                        sockets.removeAll(sock);
+                        sock->deleteLater();
+                    });
+                }
+            });
+
+            MockCatalogProvider catalogProv;
+            AiAgentService svc;
+            svc.addToolProvider(&catalogProv);
+            AiSettingsData s;
+            s.enableStreaming = false;
+            AiProviderProfile localMock;
+            localMock.id = QStringLiteral("mock_audit_local");
+            localMock.displayName = QStringLiteral("Mock Local");
+            localMock.provider = AiProviderType::CustomOpenAi;
+            localMock.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(mockServer.serverPort());
+            localMock.model = QStringLiteral("mock-model");
+            s.profiles = {localMock};
+            s.activeProfileIndex = 0;
+
+            AiChatSessionPane pane(&svc, nullptr, s, false, AiExecutionMode::Autonomous);
+            pane.setUseCoreAgentRunner(true);
+            pane.setForceCoreRunnerOnLiveChat(true);
+            pane.resize(860, 600);
+            pane.show();
+            QTest::qWait(30);
+
+            pane.submitPromptText(QStringLiteral("Покажи список проектов"), true);
+            QTRY_VERIFY_WITH_TIMEOUT(pane.isBusy(), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 30000);
+
+            // Exactly 2 unified events for 2 LLM turns (NOT 4 split llm_request + llm_usage rows!)
+            QCOMPARE(host.recordedAuditEvents.size(), 2);
+
+            const QJsonObject ev1 = host.recordedAuditEvents.at(0).toObject();
+            QCOMPARE(ev1.value(QStringLiteral("event_type")).toString(), QStringLiteral("llm_request"));
+            QCOMPARE(ev1.value(QStringLiteral("prompt_tokens")).toInt(), 100);
+            QCOMPARE(ev1.value(QStringLiteral("completion_tokens")).toInt(), 20);
+            QVERIFY2(!ev1.value(QStringLiteral("project_ids")).toArray().contains(1),
+                     "Turn index 1 MUST NOT leak into project_ids!");
+
+            const QJsonObject ev2 = host.recordedAuditEvents.at(1).toObject();
+            QCOMPARE(ev2.value(QStringLiteral("event_type")).toString(), QStringLiteral("llm_request"));
+            QCOMPARE(ev2.value(QStringLiteral("prompt_tokens")).toInt(), 150);
+            QCOMPARE(ev2.value(QStringLiteral("completion_tokens")).toInt(), 30);
+            const QJsonArray ev2Pids = ev2.value(QStringLiteral("project_ids")).toArray();
+            QVERIFY2(catalogProv.execCount == 1,
+                     qPrintable(QStringLiteral("Expected list_projects executed once, got %1").arg(catalogProv.execCount)));
+            QVERIFY2(ev2Pids.contains(777),
+                     qPrintable(QStringLiteral("Confidential project 777 MUST be tracked! got %1; ev2=%2")
+                                    .arg(QString::fromUtf8(QJsonDocument(ev2Pids).toJson(QJsonDocument::Compact)),
+                                         QString::fromUtf8(QJsonDocument(ev2).toJson(QJsonDocument::Compact)))));
+            QVERIFY2(ev2Pids.size() <= 3,
+                     qPrintable(QStringLiteral("Bulk list_projects catalog MUST NOT pollute project_ids! got %1 entries")
+                                    .arg(ev2Pids.size())));
+
+            pane.close();
+            for (QTcpSocket *sock : sockets) {
+                if (sock) sock->abort();
+            }
+            mockServer.close();
+        }
+    }
+}
 #endif // AICORE_HAS_UI
 
 void tst_AiCore::testW7TelemetryPipelineTel01To08()

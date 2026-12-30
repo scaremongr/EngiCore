@@ -243,6 +243,9 @@ struct AiOutboundTransformStats {
     int uniqueMaskedItems = 0;
     int imagesStripped = 0;
     int imagesSent = 0;
+    int promptTokens = 0;
+    int completionTokens = 0;
+    int durationMs = 0;
 };
 
 struct AICORE_EXPORT AiDlpMaskMappingEntry {
@@ -438,7 +441,8 @@ public:
                                          bool zdrApplied,
                                          bool blocked,
                                          const QString &blockReason = QString(),
-                                         bool recordToSecurityCenter = true);
+                                         bool recordToSecurityCenter = true,
+                                         const QJsonObject &detailsJson = QJsonObject());
 
     // ── Stale temporary files / renders cleanup ──
     static AiTempCleanupStats cleanupStaleTempFiles(const QStringList &targetDirs,

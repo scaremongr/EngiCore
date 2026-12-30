@@ -233,7 +233,7 @@ public:
         if (!mPane->prepareProtectedOutbound(QStringLiteral("chat"),
                                              req.profile,
                                              req.messages,
-                                             req.turnIndex,
+                                             /*extraProjectId=*/0,
                                              outboundMsgs,
                                              opts,
                                              &usedMask,
@@ -479,6 +479,7 @@ void AiChatSessionPane::onStopClicked()
     }
     mCoreRunnerOwnsLiveClient = false;
     mLlmClient->abort();
+    flushPendingChatAudit(tr("Прервано пользователем"));
     if (mCompactClient) mCompactClient->abort();
     mPendingCompactSplitIndex = -1;
     mPendingCompactResumeChat = false;
@@ -822,6 +823,10 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         sev.projectIds = projectIds;
         sev.messageCount = rawMessages.size();
         AiSecurityAuditCenter::instance().recordEvent(sev);
+        QJsonArray pidArrBlocked;
+        for (int pid : projectIds) {
+            if (pid > 0) pidArrBlocked.append(pid);
+        }
         AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
             {QStringLiteral("event_type"), QStringLiteral("policy_blocked")},
             {QStringLiteral("purpose"), purpose},
@@ -829,8 +834,13 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
             {QStringLiteral("tier"), sev.providerTier},
             {QStringLiteral("host"), sev.host},
             {QStringLiteral("model"), sev.model},
+            {QStringLiteral("project_ids"), pidArrBlocked},
             {QStringLiteral("blocked"), true},
-            {QStringLiteral("block_reason"), sev.basis.left(240)}
+            {QStringLiteral("block_reason"), sev.basis.left(240)},
+            {QStringLiteral("details"), QJsonObject{
+                {QStringLiteral("basis"), sev.basis},
+                {QStringLiteral("provider_name"), profile.displayName}
+            }}
         });
         if (showBlockInChat) {
             setBusy(false);
@@ -884,6 +894,10 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
             sev.projectIds = projectIds;
             sev.messageCount = rawMessages.size();
             AiSecurityAuditCenter::instance().recordEvent(sev);
+            QJsonArray pidArrEg;
+            for (int pid : projectIds) {
+                if (pid > 0) pidArrEg.append(pid);
+            }
             AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
                 {QStringLiteral("event_type"), QStringLiteral("policy_blocked")},
                 {QStringLiteral("purpose"), purpose},
@@ -891,8 +905,13 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
                 {QStringLiteral("tier"), sev.providerTier},
                 {QStringLiteral("host"), sev.host},
                 {QStringLiteral("model"), sev.model},
+                {QStringLiteral("project_ids"), pidArrEg},
                 {QStringLiteral("blocked"), true},
-                {QStringLiteral("block_reason"), sev.basis.left(240)}
+                {QStringLiteral("block_reason"), sev.basis.left(240)},
+                {QStringLiteral("details"), QJsonObject{
+                    {QStringLiteral("basis"), sev.basis},
+                    {QStringLiteral("provider_name"), profile.displayName}
+                }}
             });
             if (showBlockInChat) {
                 setBusy(false);
@@ -935,6 +954,10 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         sev.projectIds = projectIds;
         sev.messageCount = outboundMessagesOut.size();
         AiSecurityAuditCenter::instance().recordEvent(sev);
+        QJsonArray pidArrFin;
+        for (int pid : projectIds) {
+            if (pid > 0) pidArrFin.append(pid);
+        }
         AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
             {QStringLiteral("event_type"), QStringLiteral("policy_blocked")},
             {QStringLiteral("purpose"), purpose},
@@ -942,8 +965,13 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
             {QStringLiteral("tier"), sev.providerTier},
             {QStringLiteral("host"), sev.host},
             {QStringLiteral("model"), sev.model},
+            {QStringLiteral("project_ids"), pidArrFin},
             {QStringLiteral("blocked"), true},
-            {QStringLiteral("block_reason"), sev.basis.left(240)}
+            {QStringLiteral("block_reason"), sev.basis.left(240)},
+            {QStringLiteral("details"), QJsonObject{
+                {QStringLiteral("basis"), sev.basis},
+                {QStringLiteral("provider_name"), profile.displayName}
+            }}
         });
         if (showBlockInChat) {
             setBusy(false);
@@ -958,81 +986,179 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
                               profile.baseUrl.contains(QLatin1String("openrouter.ai"), Qt::CaseInsensitive);
     const bool zdrApplied = isOpenRouter && (optsInOut.openRouterDenyDataCollection || optsInOut.openRouterStrictZdr);
 
-    AiPrivacyShield::appendOutboundAuditEntry(
-        purpose, profile, projectIds, outboundMessagesOut.size(), approxBytes,
-        stats, zdrApplied, false, QString(), /*recordToSecurityCenter=*/false);
-
-    {
-        AiSecurityAuditEvent sev;
-        sev.channel = purpose;
-        sev.outcome = QStringLiteral("allowed");
-        sev.decisionCode = QStringLiteral("outbound_allowed");
-        sev.basis = applyMasking
-            ? QStringLiteral("Запрос обезличен DLP (%1 замен) и разрешён политикой.").arg(stats.maskedOccurrences)
-            : QStringLiteral("Запрос разрешён политикой контура.");
-        sev.dataClass = mSessionHasConfidentialRecord ? QStringLiteral("restricted") : QStringLiteral("confidential");
-        sev.providerId = profile.id;
-        sev.providerName = profile.displayName;
-        sev.providerTier = AiPrivacyShield::tierCode(check.tier);
-        sev.host = explicitUrl.host();
-        sev.model = profile.model;
-        sev.projectIds = projectIds;
-        sev.messageCount = outboundMessagesOut.size();
-        sev.payloadBytes = approxBytes;
-        sev.imagesSent = stats.imagesSent;
-        sev.imagesStripped = stats.imagesStripped;
-        sev.zdrApplied = zdrApplied;
-        sev.dlpMaskedOccurrences = stats.maskedOccurrences;
-        sev.dlpUniqueTokens = stats.uniqueMaskedItems;
-        sev.outboundMaskedPreview = AiSecurityAuditCenter::buildMaskedMessagesPreview(outboundMessagesOut);
-
-        for (const QString &lf : mAttachedLocalFiles) {
-            sev.sourceFiles.append(QFileInfo(lf).fileName());
+    // Build complete audit event (including unredacted DLP mapping table & user prompt excerpt
+    // for the user and administrators in VProject PostgreSQL v_ai_audit_log).
+    QString lastUserPromptFull;
+    for (int mi = rawMessages.size() - 1; mi >= 0; --mi) {
+        const QJsonObject mo = rawMessages.at(mi).toObject();
+        if (mo.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        if (mo.value(QStringLiteral("_aicore_vision_turn")).toBool(false)) continue;
+        const QJsonValue cv = mo.value(QStringLiteral("content"));
+        if (cv.isString()) {
+            lastUserPromptFull = cv.toString().trimmed();
+        } else if (cv.isArray()) {
+            QStringList tparts;
+            for (const QJsonValue &pv : cv.toArray()) {
+                const QJsonObject po = pv.toObject();
+                if (po.value(QStringLiteral("type")).toString() == QLatin1String("text")) {
+                    tparts << po.value(QStringLiteral("text")).toString();
+                }
+            }
+            lastUserPromptFull = tparts.join(QLatin1Char('\n')).trimmed();
         }
-        for (const AiAttachedDoc &ad : mAttachedDocs) {
-            if (!ad.label.isEmpty()) sev.sourceFiles.append(ad.label);
-        }
+        if (!lastUserPromptFull.isEmpty()) break;
+    }
 
-        if (applyMasking) {
-            const QList<AiDlpMaskMappingEntry> snapshot = mDlpVault.snapshotMappings();
-            if (!snapshot.isEmpty()) {
-                QStringList textChunks;
-                textChunks.reserve(outboundMessagesOut.size() * 2);
-                for (const QJsonValue &mv : outboundMessagesOut) {
-                    const QJsonObject mo = mv.toObject();
-                    const QJsonValue cv = mo.value(QStringLiteral("content"));
-                    if (cv.isString()) {
-                        textChunks.append(cv.toString());
-                    } else if (cv.isArray()) {
-                        for (const QJsonValue &pv : cv.toArray()) {
-                            const QJsonObject po = pv.toObject();
-                            if (po.value(QStringLiteral("type")).toString() == QLatin1String("image_url")) {
-                                continue;
-                            }
-                            if (po.contains(QStringLiteral("text"))) {
-                                textChunks.append(po.value(QStringLiteral("text")).toString());
-                            }
+    AiSecurityAuditEvent sev;
+    sev.channel = purpose;
+    sev.outcome = QStringLiteral("allowed");
+    sev.decisionCode = QStringLiteral("outbound_allowed");
+    sev.basis = applyMasking
+        ? QStringLiteral("Запрос обезличен DLP (%1 замен) и разрешён политикой.").arg(stats.maskedOccurrences)
+        : QStringLiteral("Запрос разрешён политикой контура.");
+    sev.dataClass = mSessionHasConfidentialRecord ? QStringLiteral("restricted") : QStringLiteral("confidential");
+    sev.providerId = profile.id;
+    sev.providerName = profile.displayName;
+    sev.providerTier = AiPrivacyShield::tierCode(check.tier);
+    sev.host = explicitUrl.host();
+    sev.model = profile.model;
+    sev.projectIds = projectIds;
+    sev.messageCount = outboundMessagesOut.size();
+    sev.payloadBytes = approxBytes;
+    sev.imagesSent = stats.imagesSent;
+    sev.imagesStripped = stats.imagesStripped;
+    sev.zdrApplied = zdrApplied;
+    sev.dlpMaskedOccurrences = stats.maskedOccurrences;
+    sev.dlpUniqueTokens = stats.uniqueMaskedItems;
+    sev.outboundMaskedPreview = AiSecurityAuditCenter::buildMaskedMessagesPreview(outboundMessagesOut);
+
+    for (const QString &lf : mAttachedLocalFiles) {
+        sev.sourceFiles.append(QFileInfo(lf).fileName());
+    }
+    for (const AiAttachedDoc &ad : mAttachedDocs) {
+        if (!ad.label.isEmpty()) sev.sourceFiles.append(ad.label);
+    }
+
+    if (applyMasking) {
+        const QList<AiDlpMaskMappingEntry> snapshot = mDlpVault.snapshotMappings();
+        if (!snapshot.isEmpty()) {
+            QStringList textChunks;
+            textChunks.reserve(outboundMessagesOut.size() * 2);
+            for (const QJsonValue &mv : outboundMessagesOut) {
+                const QJsonObject mo = mv.toObject();
+                const QJsonValue cv = mo.value(QStringLiteral("content"));
+                if (cv.isString()) {
+                    textChunks.append(cv.toString());
+                } else if (cv.isArray()) {
+                    for (const QJsonValue &pv : cv.toArray()) {
+                        const QJsonObject po = pv.toObject();
+                        if (po.value(QStringLiteral("type")).toString() == QLatin1String("image_url")) {
+                            continue;
+                        }
+                        if (po.contains(QStringLiteral("text"))) {
+                            textChunks.append(po.value(QStringLiteral("text")).toString());
                         }
                     }
-                    const QJsonArray tcs = mo.value(QStringLiteral("tool_calls")).toArray();
-                    for (const QJsonValue &tcv : tcs) {
-                        const QJsonObject fn = tcv.toObject().value(QStringLiteral("function")).toObject();
-                        const QString fnArgs = fn.value(QStringLiteral("arguments")).toString();
-                        if (!fnArgs.isEmpty()) textChunks.append(fnArgs);
-                    }
                 }
-                const QString joinedText = textChunks.join(QLatin1Char('\n'));
+                const QJsonArray tcs = mo.value(QStringLiteral("tool_calls")).toArray();
+                for (const QJsonValue &tcv : tcs) {
+                    const QJsonObject fn = tcv.toObject().value(QStringLiteral("function")).toObject();
+                    const QString fnArgs = fn.value(QStringLiteral("arguments")).toString();
+                    if (!fnArgs.isEmpty()) textChunks.append(fnArgs);
+                }
+            }
+            const QString joinedText = textChunks.join(QLatin1Char('\n'));
+            for (AiDlpMaskMappingEntry entry : snapshot) {
+                const int hits = joinedText.count(entry.token);
+                if (hits > 0) {
+                    entry.occurrences = hits;
+                    sev.maskMappings.append(entry);
+                    sev.categoryCounts[entry.category] = sev.categoryCounts.value(entry.category, 0) + hits;
+                }
+            }
+            // Safety fallback: if DLP reported masked occurrences, never drop the mapping table.
+            if (stats.maskedOccurrences > 0 && sev.maskMappings.isEmpty()) {
                 for (AiDlpMaskMappingEntry entry : snapshot) {
-                    const int hits = joinedText.count(entry.token);
-                    if (hits > 0) {
-                        entry.occurrences = hits;
-                        sev.maskMappings.append(entry);
-                        sev.categoryCounts[entry.category] = sev.categoryCounts.value(entry.category, 0) + hits;
-                    }
+                    entry.occurrences = qMax(1, entry.occurrences);
+                    sev.maskMappings.append(entry);
+                    sev.categoryCounts[entry.category] = sev.categoryCounts.value(entry.category, 0) + entry.occurrences;
                 }
             }
         }
-        AiSecurityAuditCenter::instance().recordEvent(sev);
+    }
+    AiSecurityAuditCenter::instance().recordEvent(sev);
+
+    QJsonArray dlpMappingsArr;
+    QStringList dlpPreviewPairs;
+    for (const AiDlpMaskMappingEntry &m : sev.maskMappings) {
+        dlpMappingsArr.append(QJsonObject{
+            {QStringLiteral("original"), m.original},
+            {QStringLiteral("token"), m.token},
+            {QStringLiteral("category"), m.category},
+            {QStringLiteral("count"), m.occurrences}
+        });
+        if (dlpPreviewPairs.size() < 2) {
+            dlpPreviewPairs << QStringLiteral("%1 → %2").arg(m.original.left(32), m.token);
+        }
+    }
+    QJsonObject dlpCatsObj;
+    for (auto it = sev.categoryCounts.cbegin(); it != sev.categoryCounts.cend(); ++it) {
+        dlpCatsObj.insert(it.key(), it.value());
+    }
+    QString remoteSummary;
+    if (stats.maskedOccurrences > 0) {
+        remoteSummary = QStringLiteral("DLP: %1 замен (%2 уник.)").arg(stats.maskedOccurrences).arg(stats.uniqueMaskedItems);
+        if (!dlpPreviewPairs.isEmpty()) {
+            remoteSummary += QStringLiteral(" · ") + dlpPreviewPairs.join(QStringLiteral(", "));
+        }
+    } else if (!sev.sourceFiles.isEmpty()) {
+        remoteSummary = QStringLiteral("Запрос разрешён (%1 сообщ., %2 КБ) · Файлы: %3")
+                            .arg(outboundMessagesOut.size())
+                            .arg(qMax<qint64>(1, approxBytes / 1024))
+                            .arg(sev.sourceFiles.mid(0, 3).join(QStringLiteral(", ")));
+    } else {
+        remoteSummary = QStringLiteral("Запрос разрешён (%1 сообщ., %2 КБ)")
+                            .arg(outboundMessagesOut.size())
+                            .arg(qMax<qint64>(1, approxBytes / 1024));
+    }
+    if (stats.imagesStripped > 0) {
+        remoteSummary += QStringLiteral(" · Vision скрыто: %1").arg(stats.imagesStripped);
+    } else if (stats.imagesSent > 0) {
+        remoteSummary += QStringLiteral(" · Vision: %1").arg(stats.imagesSent);
+    }
+    const QJsonObject remoteDetails{
+        {QStringLiteral("summary"), remoteSummary},
+        {QStringLiteral("basis"), sev.basis},
+        {QStringLiteral("provider_name"), profile.displayName},
+        {QStringLiteral("user_prompt"), lastUserPromptFull.left(1500)},
+        {QStringLiteral("source_files"), QJsonArray::fromStringList(sev.sourceFiles)},
+        {QStringLiteral("dlp_mappings"), dlpMappingsArr},
+        {QStringLiteral("dlp_categories"), dlpCatsObj},
+        {QStringLiteral("outbound_preview"), sev.outboundMaskedPreview.left(4000)},
+        {QStringLiteral("images_sent"), stats.imagesSent},
+        {QStringLiteral("images_stripped"), stats.imagesStripped},
+        {QStringLiteral("zdr_applied"), zdrApplied},
+        {QStringLiteral("reasoning_effort"), AiLlmClient::reasoningEffortLabel(mReasoningEffort)},
+        {QStringLiteral("economy_mode"), mEconomyMode}
+    };
+
+    if (purpose == QLatin1String("chat")) {
+        flushPendingChatAudit();
+        mPendingChatAudit.active = true;
+        mPendingChatAudit.purpose = purpose;
+        mPendingChatAudit.profile = profile;
+        mPendingChatAudit.projectIds = projectIds;
+        mPendingChatAudit.messageCount = outboundMessagesOut.size();
+        mPendingChatAudit.payloadBytes = approxBytes;
+        mPendingChatAudit.stats = stats;
+        mPendingChatAudit.zdrApplied = zdrApplied;
+        mPendingChatAudit.summary = remoteSummary;
+        mPendingChatAudit.details = remoteDetails;
+        mPendingChatAudit.startedAtMs = QDateTime::currentMSecsSinceEpoch();
+    } else {
+        AiPrivacyShield::appendOutboundAuditEntry(
+            purpose, profile, projectIds, outboundMessagesOut.size(), approxBytes,
+            stats, zdrApplied, false, remoteSummary, /*recordToSecurityCenter=*/false, remoteDetails);
     }
 
     if (applyMasking) {
@@ -1263,6 +1389,29 @@ void AiChatSessionPane::commitCliStatefulResume(const AiLlmResponse &resp, int m
     mCliPendingPrefixHash.clear();
 }
 
+void AiChatSessionPane::flushPendingChatAudit(const QString &cancelOrErrorNote)
+{
+    if (!mPendingChatAudit.active) {
+        return;
+    }
+    PendingChatAudit p = std::move(mPendingChatAudit);
+    mPendingChatAudit = PendingChatAudit{};
+    if (p.stats.durationMs <= 0 && p.startedAtMs > 0) {
+        p.stats.durationMs = static_cast<int>(qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - p.startedAtMs));
+    }
+    if (!cancelOrErrorNote.trimmed().isEmpty()) {
+        p.summary = p.summary.isEmpty()
+            ? cancelOrErrorNote.trimmed()
+            : QStringLiteral("%1 · %2").arg(p.summary, cancelOrErrorNote.trimmed());
+        p.details.insert(QStringLiteral("note"), cancelOrErrorNote.trimmed());
+    }
+    p.details.insert(QStringLiteral("summary"), p.summary);
+    p.details.insert(QStringLiteral("duration_ms"), p.stats.durationMs);
+    AiPrivacyShield::appendOutboundAuditEntry(
+        p.purpose, p.profile, p.projectIds, p.messageCount, p.payloadBytes,
+        p.stats, p.zdrApplied, false, p.summary, /*recordToSecurityCenter=*/false, p.details);
+}
+
 AiTokenUsage AiChatSessionPane::recordTurnUsageAndSecurityAudit(const AiProviderProfile &profile,
                                                                 const AiLlmResponse &resp,
                                                                 bool isResumedCliTurn,
@@ -1287,10 +1436,60 @@ AiTokenUsage AiChatSessionPane::recordTurnUsageAndSecurityAudit(const AiProvider
             mSessionCostUsd += effectiveUsage.costUsd;
             mHasCostInfo = true;
         }
+    }
+
+    if (mPendingChatAudit.active) {
+        PendingChatAudit p = std::move(mPendingChatAudit);
+        mPendingChatAudit = PendingChatAudit{};
+        p.stats.promptTokens = effectiveUsage.promptTokens;
+        p.stats.completionTokens = effectiveUsage.completionTokens;
+        if (p.startedAtMs > 0) {
+            p.stats.durationMs = static_cast<int>(qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - p.startedAtMs));
+        }
+        p.details.insert(QStringLiteral("cached_tokens"), effectiveUsage.cachedTokens);
+        p.details.insert(QStringLiteral("cost_usd"), effectiveUsage.costUsd);
+        p.details.insert(QStringLiteral("duration_ms"), p.stats.durationMs);
+        p.details.insert(QStringLiteral("response_ok"), resp.ok);
+        if (!resp.ok && !resp.error.trimmed().isEmpty()) {
+            p.details.insert(QStringLiteral("response_error"), resp.error.trimmed().left(500));
+        }
+        QString mergedSummary = p.summary;
+        if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
+            const QString tokPart = QStringLiteral("%1/%2 ток.%3")
+                                        .arg(effectiveUsage.promptTokens)
+                                        .arg(effectiveUsage.completionTokens)
+                                        .arg(effectiveUsage.cachedTokens > 0
+                                                 ? QStringLiteral(" (кэш: %1)").arg(effectiveUsage.cachedTokens)
+                                                 : QString());
+            mergedSummary = mergedSummary.isEmpty() ? tokPart : QStringLiteral("%1 · %2").arg(mergedSummary, tokPart);
+        } else if (!resp.ok) {
+            const QString errPart = QStringLiteral("ошибка: %1").arg(resp.error.trimmed().left(80));
+            mergedSummary = mergedSummary.isEmpty() ? errPart : QStringLiteral("%1 · %2").arg(mergedSummary, errPart);
+        }
+        p.details.insert(QStringLiteral("summary"), mergedSummary);
+        AiPrivacyShield::appendOutboundAuditEntry(
+            p.purpose, p.profile, p.projectIds, p.messageCount, p.payloadBytes,
+            p.stats, p.zdrApplied, false, mergedSummary, /*recordToSecurityCenter=*/false, p.details);
+    } else if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
         QJsonArray pidArr;
         for (int pid : collectInvolvedProjectIds()) {
             if (pid > 0) pidArr.append(pid);
         }
+        const QString usageSummary = QStringLiteral("Ответ модели: %1 вх. / %2 вых. ток.%3")
+                                         .arg(effectiveUsage.promptTokens)
+                                         .arg(effectiveUsage.completionTokens)
+                                         .arg(effectiveUsage.cachedTokens > 0
+                                                  ? QStringLiteral(" (кэш: %1)").arg(effectiveUsage.cachedTokens)
+                                                  : QString());
+        const QJsonObject usageDetails{
+            {QStringLiteral("summary"), usageSummary},
+            {QStringLiteral("provider_name"), profile.displayName},
+            {QStringLiteral("cached_tokens"), effectiveUsage.cachedTokens},
+            {QStringLiteral("cost_usd"), effectiveUsage.costUsd},
+            {QStringLiteral("message_count"), msgCountSnapshot},
+            {QStringLiteral("reasoning_effort"), AiLlmClient::reasoningEffortLabel(mReasoningEffort)},
+            {QStringLiteral("economy_mode"), mEconomyMode}
+        };
         AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
             {QStringLiteral("event_type"), QStringLiteral("llm_usage")},
             {QStringLiteral("purpose"), QStringLiteral("chat_usage")},
@@ -1300,9 +1499,12 @@ AiTokenUsage AiChatSessionPane::recordTurnUsageAndSecurityAudit(const AiProvider
             {QStringLiteral("host"), QUrl::fromUserInput(profile.baseUrl.trimmed()).host()},
             {QStringLiteral("model"), profile.model},
             {QStringLiteral("project_ids"), pidArr},
+            {QStringLiteral("messages"), msgCountSnapshot},
             {QStringLiteral("prompt_tokens"), effectiveUsage.promptTokens},
             {QStringLiteral("completion_tokens"), effectiveUsage.completionTokens},
-            {QStringLiteral("blocked"), false}
+            {QStringLiteral("blocked"), false},
+            {QStringLiteral("block_reason"), usageSummary},
+            {QStringLiteral("details"), usageDetails}
         });
     }
     return effectiveUsage;
@@ -1404,21 +1606,49 @@ bool AiChatSessionPane::confirmToolCall(const QString &toolName, const QJsonObje
 
 void AiChatSessionPane::trackPrivacyContext(const QString &toolName, const QJsonObject &args, const QJsonObject &result)
 {
-    QList<int> pids = AiPrivacyShield::extractProjectIdsFromJson(args);
-    pids += AiPrivacyShield::extractProjectIdsFromJson(result);
-    const QList<int> plots = AiPrivacyShield::extractPlotIdsFromJson(args) + AiPrivacyShield::extractPlotIdsFromJson(result);
-    if (!plots.isEmpty()) pids += AiHostRegistry::host()->resolveProjectIdsFromDocuments(plots);
+    static const QSet<QString> kBulkCatalogTools = {
+        QStringLiteral("list_projects"),
+        QStringLiteral("search_projects"),
+        QStringLiteral("search_documents"),
+        QStringLiteral("list_project_emails"),
+        QStringLiteral("list_project_timesheet"),
+        QStringLiteral("run_readonly_sql"),
+        QStringLiteral("get_project_tree"),
+        QStringLiteral("list_all_projects")
+    };
+
+    QList<int> argPids = AiPrivacyShield::extractProjectIdsFromJson(args);
+    const QList<int> argPlots = AiPrivacyShield::extractPlotIdsFromJson(args);
+    if (!argPlots.isEmpty()) argPids += AiHostRegistry::host()->resolveProjectIdsFromDocuments(argPlots);
+    for (int pid : std::as_const(argPids)) {
+        if (pid > 0) mSessionInvolvedProjectIds.insert(pid);
+    }
+
+    QList<int> resPids = AiPrivacyShield::extractProjectIdsFromJson(result);
+    const QList<int> resPlots = AiPrivacyShield::extractPlotIdsFromJson(result);
+    if (!resPlots.isEmpty()) resPids += AiHostRegistry::host()->resolveProjectIdsFromDocuments(resPlots);
     // Catch run_readonly_sql queries directly targeting v_project rows of confidential projects
     if (toolName == QLatin1String("run_readonly_sql") && !mPrivacyConfig.confidentialProjectIds.isEmpty() &&
         args.value(QLatin1String("sql")).toString().contains(QLatin1String("v_project"), Qt::CaseInsensitive)) {
         const QJsonArray rows = result.value(QLatin1String("result")).toObject().value(QLatin1String("rows")).toArray();
         for (const QJsonValue &rv : rows) {
             const int rid = rv.toObject().value(QLatin1String("id")).toInt(0);
-            if (mPrivacyConfig.confidentialProjectIds.contains(rid)) pids.append(rid);
+            if (mPrivacyConfig.confidentialProjectIds.contains(rid)) resPids.append(rid);
         }
     }
-    for (int pid : std::as_const(pids)) {
-        if (pid > 0) mSessionInvolvedProjectIds.insert(pid);
+
+    QSet<int> uniqueResPids;
+    for (int pid : std::as_const(resPids)) {
+        if (pid > 0) uniqueResPids.insert(pid);
+    }
+    const bool allowNormalResPids = !kBulkCatalogTools.contains(toolName) && uniqueResPids.size() <= 5;
+    for (int pid : std::as_const(uniqueResPids)) {
+        // Security invariant: blocked or confidential projects returned by ANY tool are ALWAYS tracked.
+        if (mPrivacyConfig.blockedProjectIds.contains(pid) ||
+            mPrivacyConfig.confidentialProjectIds.contains(pid) ||
+            allowNormalResPids) {
+            mSessionInvolvedProjectIds.insert(pid);
+        }
     }
     if (AiPrivacyShield::containsConfidentialFlag(result)) {
         mSessionHasConfidentialRecord = true;
@@ -1677,17 +1907,24 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rCfg.userRequestText = mLastTurnUserText;
         rCfg.attachVisionImages = profile.supportsVision && !visionBlockedByPolicy;
         rCfg.systemPrompt = effectiveSystemPrompt();
-        rCfg.toolScope = mToolScope;
-        rCfg.compactTools = mEconomyMode;
+        rCfg.toolScope = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultToolScope >= 0)
+            ? AiAgentService::toolScopeFromInt(profile.defaultToolScope) : mToolScope;
+        rCfg.compactTools = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultEconomyMode >= 0)
+            ? (profile.defaultEconomyMode != 0) : mEconomyMode;
         rCfg.readOnlyAttachments = false;
-        rCfg.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : mReasoningEffort;
+        const AiReasoningEffort effReas = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultReasoningEffort >= 0)
+            ? AiLlmClient::reasoningEffortFromInt(profile.defaultReasoningEffort) : mReasoningEffort;
+        rCfg.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : effReas;
         rCfg.contextWindowTokens = ctxWindow;
         rCfg.autoCompactContext = true;
-        rCfg.maxSteps = mMaxAgentSteps > 0 ? mMaxAgentSteps : 250;
+        const int effMaxSteps = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultMaxAgentSteps > 0)
+            ? profile.defaultMaxAgentSteps : mMaxAgentSteps;
+        rCfg.maxSteps = effMaxSteps > 0 ? effMaxSteps : 250;
         rCfg.initialActiveGroups = mActiveToolGroups;
         rCfg.enableParallelReads = true;
         rCfg.enableStreaming = mEnableStreaming;
-        rCfg.enablePromptCaching = mEnablePromptCaching;
+        rCfg.enablePromptCaching = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultPromptCaching >= 0)
+            ? (profile.defaultPromptCaching != 0) : mEnablePromptCaching;
         rCfg.maxOutputTokens = profile.maxOutputTokens;
         rCfg.maxDegenerateRetries = AiCliSubscriptionBackend::isCliProvider(profile.provider) ? 0 : 2;
         if (mMessages.size() > 2 || lastUserIsArray) {
@@ -3811,45 +4048,13 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         }
     }
 
-    // Track active project ID, ALL involved projects & confidential records across the entire session
+    // Track active project ID, involved projects & confidential records (filtering bulk catalog dumps)
     {
-        QList<int> foundPids = AiPrivacyShield::extractProjectIdsFromJson(tc.arguments);
-        for (int pid : AiPrivacyShield::extractProjectIdsFromJson(toolResult)) {
-            if (pid > 0 && !foundPids.contains(pid)) foundPids.append(pid);
-        }
-        QList<int> foundPlots = AiPrivacyShield::extractPlotIdsFromJson(tc.arguments);
-        for (int plid : AiPrivacyShield::extractPlotIdsFromJson(toolResult)) {
-            if (plid > 0 && !foundPlots.contains(plid)) foundPlots.append(plid);
-        }
-        for (int pid : AiHostRegistry::host()->resolveProjectIdsFromDocuments(foundPlots)) {
-            if (pid > 0 && !foundPids.contains(pid)) foundPids.append(pid);
-        }
-        // Catch run_readonly_sql queries directly targeting v_project rows of confidential projects
-        if (tc.name == QLatin1String("run_readonly_sql") && !mPrivacyConfig.confidentialProjectIds.isEmpty()) {
-            const QString sqlLow = tc.arguments.value(QLatin1String("sql")).toString().toLower();
-            if (sqlLow.contains(QLatin1String("v_project"))) {
-                const QJsonArray rows = toolResult.value(QLatin1String("result")).toObject().value(QLatin1String("rows")).toArray();
-                for (const QJsonValue &rv : rows) {
-                    const int rid = rv.toObject().value(QLatin1String("id")).toInt(0);
-                    if (rid > 0 && mPrivacyConfig.confidentialProjectIds.contains(rid) && !foundPids.contains(rid)) {
-                        foundPids.append(rid);
-                    }
-                }
-            }
-        }
-        for (int pid : foundPids) {
-            if (pid > 0) mSessionInvolvedProjectIds.insert(pid);
-        }
-        if (AiPrivacyShield::containsConfidentialFlag(toolResult)) {
-            mSessionHasConfidentialRecord = true;
-        }
+        trackPrivacyContext(tc.name, tc.arguments, toolResult);
 
         int seenPid = tc.arguments.value("project_id").toInt(0);
         if (seenPid <= 0 && toolResult.value("result").isObject()) {
             seenPid = toolResult.value("result").toObject().value("project_id").toInt(0);
-        }
-        if (seenPid <= 0 && !foundPids.isEmpty()) {
-            seenPid = foundPids.first();
         }
         if (seenPid > 0) {
             if (mCurrentSessionProjectId <= 0) mCurrentSessionProjectId = seenPid;

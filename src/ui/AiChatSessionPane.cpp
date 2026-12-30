@@ -530,6 +530,7 @@ AiChatSessionPane::~AiChatSessionPane()
         QObject::disconnect(mLlmClient, nullptr, this, nullptr);
         mLlmClient->abort();
     }
+    flushPendingChatAudit(tr("Сессия закрыта до ответа модели"));
     if (mBgKbClient) {
         QObject::disconnect(mBgKbClient, nullptr, this, nullptr);
         mBgKbClient->abort();
@@ -1602,6 +1603,9 @@ void AiChatSessionPane::setupUi()
     });
     footerRow->addWidget(mPrivacyStatusLabel, 0, Qt::AlignVCenter);
     updatePrivacyBadge();
+    if (mActiveProfileIndex >= 0 && mActiveProfileIndex < mProfiles.size()) {
+        applyCorporateProfileUsageDefaults(mProfiles.at(mActiveProfileIndex), false);
+    }
     root->addWidget(mModeBar);
 }
 
@@ -1772,6 +1776,91 @@ void AiChatSessionPane::onFontDecreaseClicked()
 void AiChatSessionPane::onFontIncreaseClicked()
 {
     emit fontSizeDeltaRequested(+1);
+}
+
+void AiChatSessionPane::applyCorporateProfileUsageDefaults(const AiProviderProfile &p, bool showNote)
+{
+    const bool lockReas = p.isCorporate && p.enforceUsageDefaults && p.defaultReasoningEffort >= 0;
+    const bool lockEcon = p.isCorporate && p.enforceUsageDefaults && p.defaultEconomyMode >= 0;
+    const bool lockScope = p.isCorporate && p.enforceUsageDefaults && p.defaultToolScope >= 0;
+
+    QStringList appliedNotes;
+    if (p.isCorporate) {
+        if (p.defaultReasoningEffort >= 0) {
+            const auto eff = AiLlmClient::reasoningEffortFromInt(p.defaultReasoningEffort);
+            if (mReasoningEffort != eff) {
+                mReasoningEffort = eff;
+                mReasoningFallbackPending = false;
+                appliedNotes << tr("рассуждения: <b>%1</b>").arg(AiLlmClient::reasoningEffortLabel(eff).toHtmlEscaped());
+            }
+        }
+        if (p.defaultEconomyMode >= 0) {
+            const bool econ = (p.defaultEconomyMode != 0);
+            if (mEconomyMode != econ) {
+                mEconomyMode = econ;
+                appliedNotes << tr("экономия токенов: <b>%1</b>").arg(econ ? tr("Вкл") : tr("Выкл"));
+            }
+        }
+        if (p.defaultToolScope >= 0) {
+            const auto sc = AiAgentService::toolScopeFromInt(p.defaultToolScope);
+            if (mToolScope != sc) {
+                mToolScope = sc;
+                appliedNotes << tr("инструменты: <b>%1</b>").arg(sc == AiToolScope::Auto ? tr("Авто") : tr("Все"));
+            }
+        }
+        if (p.defaultMaxAgentSteps > 0) {
+            if (mMaxAgentSteps != p.defaultMaxAgentSteps) {
+                mMaxAgentSteps = qBound(1, p.defaultMaxAgentSteps, 250);
+                appliedNotes << tr("лимит шагов: <b>%1</b>").arg(mMaxAgentSteps);
+            }
+        }
+        if (p.defaultPromptCaching >= 0) {
+            const bool cacheOn = (p.defaultPromptCaching != 0);
+            if (mEnablePromptCaching != cacheOn) {
+                mEnablePromptCaching = cacheOn;
+                appliedNotes << tr("кэш промпта: <b>%1</b>").arg(cacheOn ? tr("Вкл") : tr("Выкл"));
+            }
+        }
+    }
+
+    if (mReasoningCombo) {
+        const QSignalBlocker blk(mReasoningCombo);
+        mReasoningCombo->setCurrentIndex(qBound(0, static_cast<int>(mReasoningEffort), mReasoningCombo->count() - 1));
+        mReasoningCombo->setEnabled(!lockReas);
+        if (lockReas) {
+            mReasoningCombo->setToolTip(tr("🔒 Зафиксировано администратором для корпоративного профиля «%1».").arg(p.displayName));
+        } else {
+            mReasoningCombo->setToolTip(tr("Глубина рассуждений (thinking) модели"));
+        }
+    }
+    if (mEconomyBtn) {
+        const QSignalBlocker blk(mEconomyBtn);
+        mEconomyBtn->setChecked(mEconomyMode);
+        mEconomyBtn->setEnabled(!lockEcon);
+        if (lockEcon) {
+            mEconomyBtn->setToolTip(tr("🔒 Зафиксировано администратором для корпоративного профиля «%1».").arg(p.displayName));
+        } else {
+            mEconomyBtn->setToolTip(tr("Режим экономии токенов (компактные схемы инструментов)"));
+        }
+    }
+    if (mScopeCombo) {
+        const QSignalBlocker blk(mScopeCombo);
+        int sIdx = mScopeCombo->findData(static_cast<int>(mToolScope));
+        if (sIdx < 0) sIdx = 0;
+        mScopeCombo->setCurrentIndex(sIdx);
+        mScopeCombo->setEnabled(!lockScope);
+        if (lockScope) {
+            mScopeCombo->setToolTip(tr("🔒 Зафиксировано администратором для корпоративного профиля «%1».").arg(p.displayName));
+        } else {
+            mScopeCombo->setToolTip(tr("Режим подбора инструментов (Авто экономит токены в 3–5×)"));
+        }
+    }
+
+    if (showNote && !appliedNotes.isEmpty()) {
+        appendSystemNote(tr("🏢 Параметры администратора применены%1: %2.")
+                             .arg(p.enforceUsageDefaults ? tr(" (зафиксированы)") : QString(),
+                                  appliedNotes.join(QStringLiteral(" · "))));
+    }
 }
 
 void AiChatSessionPane::loadSettings()
@@ -2020,6 +2109,7 @@ void AiChatSessionPane::onProfileChanged(int comboIndex)
     mActiveProfileIndex = realIdx;
     mActiveProfileId = mProfiles[realIdx].id;
     mReasoningFallbackPending = false;
+    applyCorporateProfileUsageDefaults(mProfiles[realIdx], true);
     if (mMessages.size() == 1 &&
         mMessages[0].toObject().value(QStringLiteral("role")).toString() == QLatin1String("system")) {
         mMessages[0] = QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
@@ -2516,6 +2606,7 @@ void AiChatSessionPane::setQualityPilotDirectory(const QString &path)
 
 void AiChatSessionPane::resetConversation()
 {
+    flushPendingChatAudit(tr("Диалог сброшен до ответа модели"));
     if (mQualityBar) mQualityBar->clearAnswer();
     mCurrentSessionId = AiSessionStore::generateSessionId();
     mCurrentSessionTitle.clear();
@@ -3008,6 +3099,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     if (sessionId.isEmpty()) return;
     if (sessionId == mCurrentSessionId) return;
 
+    flushPendingChatAudit(tr("Переключение сессии до ответа модели"));
     AiRuntimeTelemetry::instance().rotateSession(QStringLiteral("load_session"));
     mQualityBar->clearAnswer();
     mLlmClient->abort();
@@ -4548,6 +4640,11 @@ void AiChatSessionPane::applySharedSettings(const AiSettingsData &shared,
     if (mEconomyBtn) {
         const QSignalBlocker blk(mEconomyBtn);
         mEconomyBtn->setChecked(mEconomyMode);
+    }
+    if (mActiveProfileIndex >= 0 && mActiveProfileIndex < mProfiles.size()) {
+        applyCorporateProfileUsageDefaults(mProfiles.at(mActiveProfileIndex), false);
+    } else {
+        applyCorporateProfileUsageDefaults(AiProviderProfile{}, false);
     }
     if (!mMessages.isEmpty() && mMessages[0].toObject().value("role").toString() == QLatin1String("system")) {
         mMessages[0] = QJsonObject{{"role", "system"}, {"content", effectiveSystemPrompt()}};
