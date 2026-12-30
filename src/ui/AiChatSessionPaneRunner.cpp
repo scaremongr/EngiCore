@@ -4505,7 +4505,7 @@ void AiChatSessionPane::updateIdleStatusLabel()
 
 void AiChatSessionPane::setBusy(bool busy)
 {
-    if (busy && mQualityBar) mQualityBar->clearAnswer();
+    if (busy && mQualityBar) mQualityBar->notifyTurnStarted();
     const bool wasBusy = mBusy;
     mBusy = busy;
     mSendBtn->setEnabled(!busy);

@@ -17,6 +17,8 @@ public:
     using QObject::QObject;
     virtual bool available() const = 0;
     virtual QString buildId() const = 0;
+    virtual quint64 contextGeneration() const { return 1; }
+    virtual void recordContextDrop() {}
     virtual void submit(const QJsonObject &item) = 0;
     static AiQualitySink *current();
     void install();
@@ -31,6 +33,7 @@ class AICOREUI_EXPORT AiQualityBar final : public QFrame
 public:
     explicit AiQualityBar(QWidget *parent);
     void setPilotDirectory(const QString &path);
+    void notifyTurnStarted();
     void beginAnswer(const QString &delivery);
     void clearAnswer();
 
@@ -39,6 +42,10 @@ private:
     void record(const QString &rating, const QString &reason);
     QString mDirectory;
     QPointer<AiQualitySink> mHost;
+    QPointer<AiQualitySink> mTurnStartSink;
+    quint64 mTurnStartGeneration = 0;
+    quint64 mBoundGeneration = 0;
+    bool mHasTurnStartSnapshot = false;
     QJsonObject mSnapshot;
     QLabel *mStatus;
     QPushButton *mGood;

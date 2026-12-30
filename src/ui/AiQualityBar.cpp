@@ -110,21 +110,46 @@ void AiQualityBar::clearAnswer()
 {
     if (mHost) disconnect(mHost, nullptr, this, nullptr);
     mHost.clear();
+    mBoundGeneration = 0;
     mSnapshot = {};
     hide();
+}
+
+void AiQualityBar::notifyTurnStarted()
+{
+    clearAnswer();
+    mTurnStartSink = AiQualitySink::current();
+    mTurnStartGeneration = mTurnStartSink ? mTurnStartSink->contextGeneration() : 0;
+    mHasTurnStartSnapshot = true;
 }
 
 void AiQualityBar::beginAnswer(const QString &delivery)
 {
     clearAnswer();
+    const bool hadTurnSnapshot = mHasTurnStartSnapshot;
+    const QPointer<AiQualitySink> startSink = mTurnStartSink;
+    const quint64 startGen = mTurnStartGeneration;
+    mHasTurnStartSnapshot = false;
+    mTurnStartSink.clear();
+    mTurnStartGeneration = 0;
     if (delivery == QLatin1String("waiting")) return;
     if (mDirectory.isEmpty()) {
         auto *sink = AiQualitySink::current();
         if (!sink || !sink->available()) return;
+        const quint64 curGen = sink->contextGeneration();
+        if (hadTurnSnapshot && startGen != 0 && (sink != startSink || curGen != startGen)) {
+            sink->recordContextDrop();
+            return;
+        }
         mHost = sink;
+        mBoundGeneration = curGen;
         connect(sink, &AiQualitySink::disabled, this, &AiQualityBar::clearAnswer);
         connect(sink, &QObject::destroyed, this, [this] { clearAnswer(); });
         connect(sink, &AiQualitySink::completed, this, [this](QString id, int rev, bool ok) {
+            if (!mHost || !mHost->available() || mHost->contextGeneration() != mBoundGeneration) {
+                clearAnswer();
+                return;
+            }
             if (id != mSnapshot["answer_id"].toString() || rev != mSnapshot["revision"].toInt()) return;
             const QString rating = mSnapshot["rating"].toString();
             if (!ok) mStatus->setText(tr("Не отправлено. Повторите оценку."));
@@ -148,7 +173,7 @@ void AiQualityBar::beginAnswer(const QString &delivery)
     };
     if (mHost) mSnapshot["build_id"] = mHost->buildId();
     record(QStringLiteral("unrated"), QStringLiteral("none"));
-    show();
+    if (!mSnapshot.isEmpty()) show();
 }
 
 void AiQualityBar::record(const QString &rating, const QString &reason)
@@ -160,7 +185,11 @@ void AiQualityBar::record(const QString &rating, const QString &reason)
     next["reason"] = reason;
     next["revision"] = mSnapshot.value("revision").toInt() + 1;
     if (mHost) {
-        if (!mHost->available()) { clearAnswer(); return; }
+        if (!mHost->available() || mHost->contextGeneration() != mBoundGeneration) {
+            if (mHost) mHost->recordContextDrop();
+            clearAnswer();
+            return;
+        }
         mSnapshot = next;
         mStatus->setText(tr("Отправка…"));
         mHost->submit(next);

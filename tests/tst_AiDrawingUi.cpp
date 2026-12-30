@@ -21,6 +21,7 @@
 #include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
 #include "AiPrivacyShield.h"
+#include "AiQualityBar.h"
 #include "AiRuntimeTelemetry.h"
 #include "AiSessionDeliverables.h"
 #include "security/AiVisionPrivacyGate.h"
@@ -121,6 +122,7 @@ private slots:
     void testApp01SecurityAuditWidgetAndMarkdownReportUi();
     void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
     void testW8RateSuccessfulAnswer();
+    void testW8QualityBarRejectsMidTurnSinkSwitch();
     void testW8OutcomeVerificationTenRenamesPreviewStallAndVision();
     void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
@@ -600,6 +602,77 @@ void tst_AiDrawingUi::testW8RateSuccessfulAnswer()
     submit();
     QVERIFY(bar->isHidden());
     QCOMPARE(files().size(), 2);
+}
+
+void tst_AiDrawingUi::testW8QualityBarRejectsMidTurnSinkSwitch()
+{
+    class TestSink final : public AiQualitySink
+    {
+    public:
+        quint64 gen = 1;
+        bool isAvail = true;
+        int submits = 0;
+        QString lastId;
+        int lastRev = 0;
+        bool available() const override { return isAvail; }
+        QString buildId() const override { return QStringLiteral("test-gen"); }
+        quint64 contextGeneration() const override { return gen; }
+        void submit(const QJsonObject &item) override
+        {
+            ++submits;
+            lastId = item.value(QStringLiteral("answer_id")).toString();
+            lastRev = item.value(QStringLiteral("revision")).toInt();
+        }
+    };
+
+    AiQualityBar bar(nullptr);
+    TestSink sinkA;
+    sinkA.gen = 1;
+    sinkA.install();
+    auto revokeGuard = qScopeGuard([&]() {
+        if (AiQualitySink::current()) AiQualitySink::current()->revoke();
+    });
+
+    // 1. Mid-turn sink switch: turn starts on sinkA (gen 1), sinkB (gen 2) installed before answer finishes.
+    bar.notifyTurnStarted();
+    TestSink sinkB;
+    sinkB.gen = 2;
+    sinkB.install();
+    bar.beginAnswer(QStringLiteral("answer"));
+    QVERIFY2(bar.isHidden(), "Quality bar must NOT attach to a switched sink after turn started");
+    QCOMPARE(sinkB.submits, 0);
+
+    // 2. Normal same-generation turn succeeds and shows confirmation
+    bar.notifyTurnStarted();
+    bar.beginAnswer(QStringLiteral("answer"));
+    QVERIFY(!bar.isHidden());
+    QCOMPARE(sinkB.submits, 1);
+    emit sinkB.completed(sinkB.lastId, sinkB.lastRev, true);
+    auto *status = bar.findChild<QLabel *>();
+    QVERIFY(status && status->text().contains(QStringLiteral("Результат подошёл")));
+
+    // 3. Stale completion after generation bump must clear and NEVER display "Принято"
+    auto *good = bar.findChild<QPushButton *>("aiQualityGood");
+    QVERIFY(good);
+    good->click();
+    QCOMPARE(sinkB.submits, 2);
+    const QString voteId = sinkB.lastId;
+    const int voteRev = sinkB.lastRev;
+    sinkB.gen = 3;
+    emit sinkB.completed(voteId, voteRev, true);
+    QVERIFY(bar.isHidden());
+    QVERIFY(!status->text().contains(QStringLiteral("Принято")));
+
+    // 4. Subsequent fresh turn on new generation works again
+    bar.notifyTurnStarted();
+    bar.beginAnswer(QStringLiteral("verified_delivery"));
+    QVERIFY(!bar.isHidden());
+    QCOMPARE(sinkB.submits, 3);
+    emit sinkB.completed(sinkB.lastId, sinkB.lastRev, true);
+    good->click();
+    QCOMPARE(sinkB.submits, 4);
+    emit sinkB.completed(sinkB.lastId, sinkB.lastRev, true);
+    QVERIFY(status->text().contains(QStringLiteral("Принято")));
 }
 
 void tst_AiDrawingUi::testW8OutcomeVerificationTenRenamesPreviewStallAndVision()
