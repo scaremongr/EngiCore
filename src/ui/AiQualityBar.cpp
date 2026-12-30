@@ -12,6 +12,21 @@
 #include <QSaveFile>
 #include <QUuid>
 
+// Installed and used exclusively on the GUI thread, for the current login.
+static QPointer<AiQualitySink> activeSink;
+
+AiQualitySink *AiQualitySink::current() { return activeSink.data(); }
+void AiQualitySink::install()
+{
+    if (activeSink) activeSink->revoke();
+    activeSink = this;
+}
+void AiQualitySink::revoke()
+{
+    if (activeSink == this) activeSink.clear();
+    emit disabled();
+}
+
 AiQualityBar::AiQualityBar(QWidget *parent)
     : QFrame(parent)
 {
@@ -77,6 +92,8 @@ void AiQualityBar::setPilotDirectory(const QString &path)
 
 void AiQualityBar::clearAnswer()
 {
+    if (mHost) disconnect(mHost, nullptr, this, nullptr);
+    mHost.clear();
     mSnapshot = {};
     hide();
 }
@@ -84,7 +101,26 @@ void AiQualityBar::clearAnswer()
 void AiQualityBar::beginAnswer(const QString &delivery)
 {
     clearAnswer();
-    if (mDirectory.isEmpty() || delivery == QLatin1String("waiting")) return;
+    if (delivery == QLatin1String("waiting")) return;
+    if (mDirectory.isEmpty()) {
+        auto *sink = AiQualitySink::current();
+        if (!sink || !sink->available()) return;
+        mHost = sink;
+        connect(sink, &AiQualitySink::disabled, this, &AiQualityBar::clearAnswer);
+        connect(sink, &QObject::destroyed, this, [this] { clearAnswer(); });
+        connect(sink, &AiQualitySink::completed, this, [this](QString id, int rev, bool ok) {
+            if (id != mSnapshot["answer_id"].toString() || rev != mSnapshot["revision"].toInt()) return;
+            const QString rating = mSnapshot["rating"].toString();
+            if (!ok) mStatus->setText(tr("Не отправлено. Повторите оценку."));
+            else if (rating == "unrated") mStatus->setText(tr("Результат подошёл?"));
+            else if (rating == "positive") mStatus->setText(tr("Принято — полезно"));
+            else mStatus->setText(tr("Принято — %1").arg(mReasons->itemText(
+                mReasons->findData(mSnapshot["reason"].toString()))));
+        });
+        setToolTip(tr("Оценка и статус выдачи поступят в тестовую БД без текста беседы и имён файлов."));
+    } else {
+        setToolTip(tr("Оценка хранится в локальном каталоге пилота."));
+    }
     mSnapshot = QJsonObject{
         {"schema_version", 1},
         {"answer_id", QUuid::createUuid().toString(QUuid::WithoutBraces)},
@@ -94,18 +130,26 @@ void AiQualityBar::beginAnswer(const QString &delivery)
             ? QStringLiteral("unknown") : QCoreApplication::instance()->property("aiQualityBuild").toString()},
         {"delivery", delivery}
     };
+    if (mHost) mSnapshot["build_id"] = mHost->buildId();
     record(QStringLiteral("unrated"), QStringLiteral("none"));
     show();
 }
 
 void AiQualityBar::record(const QString &rating, const QString &reason)
 {
-    if (mSnapshot.isEmpty() || mDirectory.isEmpty()) return;
+    if (mSnapshot.isEmpty() || (!mHost && mDirectory.isEmpty())) return;
     showReasons(false);
     QJsonObject next = mSnapshot;
     next["rating"] = rating;
     next["reason"] = reason;
     next["revision"] = mSnapshot.value("revision").toInt() + 1;
+    if (mHost) {
+        if (!mHost->available()) { clearAnswer(); return; }
+        mSnapshot = next;
+        mStatus->setText(tr("Отправка…"));
+        mHost->submit(next);
+        return;
+    }
     const QByteArray bytes = QJsonDocument(next).toJson(QJsonDocument::Compact);
     QSaveFile file(QDir(mDirectory).filePath(next.value("answer_id").toString() + ".json"));
     if (!QDir().mkpath(mDirectory) || !file.open(QIODevice::WriteOnly) ||
