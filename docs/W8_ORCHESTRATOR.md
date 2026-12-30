@@ -27,6 +27,26 @@ git -C $ai worktree add --detach C:/2_WORK/vproject-w8/ai_core 9cdec409
 
 Сначала сверить `git rev-parse --show-toplevel`, `git status --short --branch`, `git log -1 --oneline`, `git worktree list` для двух репозиториев. В VProject выполнить `git ls-tree HEAD ai_core` и `git -C ai_core rev-parse HEAD`. Оба значения должны совпасть. Публикация требует отдельного решения, при публикации сначала сделать доступным код AiCore, потом gitlink хоста.
 
+## Передача следующему исполнителю (актуально после R1–R4)
+
+Все карточки `W8-R1-01` → `W8-R4-02` выполнены на стенде. Для решения владельца см. [W8_OWNER_DECISION.md](specs/W8_OWNER_DECISION.md) и [журнал](parallel/W8.md). Ограничение `environment == "test"` сохранено.
+
+Новые команды проверки и эксплуатации:
+
+```powershell
+# Полный набор Python-проверок качества (вкл. test_w8_acceptance.py и PG12)
+$env:PYTHONUTF8 = '1'
+python -m unittest discover -s qa/quality -v
+
+# Внешняя проверка здоровья сборщика (0 HEALTHY, 2 NO_ANSWERS, 1 ERROR/STOPPED)
+python -m qa.quality.watch --check-health --out C:\QA\test01 --max-age-minutes 35
+
+# Оценка независимого QA-агента на синтетическом корпусе (18 кейсов)
+python -c "import json; from qa.quality.agent import evaluate_corpus; print(json.dumps(evaluate_corpus(), indent=2))"
+```
+
+Откат API без потери данных: применить `qa/quality/outcomes_disable_rollback.sql` (`vproject-w8/DATABASE/2026-12-30-w8-quality-outcomes-rollback.sql`). См. раздел 6 [W8_OWNER_DECISION.md](specs/W8_OWNER_DECISION.md).
+
 ## Как разделить работу
 
 | Поток | Свои файлы и ответственность | Начало |
