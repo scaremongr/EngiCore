@@ -3417,12 +3417,10 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
                                                bool zdrApplied,
                                                bool blocked,
                                                const QString &blockReason,
-                                               bool recordToSecurityCenter)
+                                               bool recordToSecurityCenter,
+                                               const QJsonObject &detailsJson)
 {
-    const AiPrivacyConfig cfg = config();
-    if (!cfg.auditLogEnabled && !cfg.serverPolicyEnforced) {
-        return;
-    }
+    const AiPrivacyConfig cfg = effectiveConfig(config());
 
     const QUrl url = QUrl::fromUserInput(profile.baseUrl.trimmed());
     QJsonArray pids;
@@ -3449,8 +3447,20 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
         {"zdr", zdrApplied},
         {"blocked", blocked}
     };
-    if (blocked && !blockReason.isEmpty()) {
-        rec.insert("block_reason", blockReason.left(240));
+    if (stats.promptTokens > 0) {
+        rec.insert("prompt_tokens", stats.promptTokens);
+    }
+    if (stats.completionTokens > 0) {
+        rec.insert("completion_tokens", stats.completionTokens);
+    }
+    if (stats.durationMs > 0) {
+        rec.insert("duration_ms", stats.durationMs);
+    }
+    if (!blockReason.trimmed().isEmpty()) {
+        rec.insert("block_reason", blockReason.trimmed().left(240));
+    }
+    if (!detailsJson.isEmpty()) {
+        rec.insert("details", detailsJson);
     }
 
     if (cfg.auditLogEnabled) {

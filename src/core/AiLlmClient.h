@@ -59,6 +59,13 @@ struct AiProviderProfile {
     int discoveredContextWindowTokens = 0; // cached context_length from provider /models or CLI discovery
     bool isCorporate = false;              // Provisioned centrally via admin policy (v_ai_admin_policy)
     bool hasCorporateApiKey = false;       // Shared API key supplied by admin (never shown in plain text or saved locally)
+    // Optional admin-defined usage defaults for corporate profiles (-1/0 = keep user setting)
+    int defaultReasoningEffort = -1;       // -1=user, 0=Auto, 1=Off, 2=Low, 3=Medium, 4=High
+    int defaultEconomyMode = -1;           // -1=user, 0=Off, 1=On
+    int defaultToolScope = -1;             // -1=user, 0=All, 1=Auto
+    int defaultMaxAgentSteps = 0;          // 0=user, >0=max agent steps
+    int defaultPromptCaching = -1;         // -1=user, 0=Off, 1=On
+    bool enforceUsageDefaults = false;     // true = lock/override user controls when this corporate profile is active
 };
 
 struct AiModelInfo {

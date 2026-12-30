@@ -273,6 +273,17 @@ void AiSettingsDialog::mergeCorporateProfiles(QList<AiProviderProfile> &profiles
             : -1.0;
         p.contextWindowTokens = o.value(QStringLiteral("context_window_tokens")).toInt(0);
         p.maxOutputTokens = o.value(QStringLiteral("max_output_tokens")).toInt(0);
+        p.defaultReasoningEffort = o.contains(QStringLiteral("default_reasoning_effort"))
+            ? qBound(-1, o.value(QStringLiteral("default_reasoning_effort")).toInt(-1), 4) : -1;
+        p.defaultEconomyMode = o.contains(QStringLiteral("default_economy_mode"))
+            ? qBound(-1, o.value(QStringLiteral("default_economy_mode")).toInt(-1), 1) : -1;
+        p.defaultToolScope = o.contains(QStringLiteral("default_tool_scope"))
+            ? qBound(-1, o.value(QStringLiteral("default_tool_scope")).toInt(-1), 1) : -1;
+        p.defaultMaxAgentSteps = o.contains(QStringLiteral("default_max_agent_steps"))
+            ? qBound(0, o.value(QStringLiteral("default_max_agent_steps")).toInt(0), 250) : 0;
+        p.defaultPromptCaching = o.contains(QStringLiteral("default_prompt_caching"))
+            ? qBound(-1, o.value(QStringLiteral("default_prompt_caching")).toInt(-1), 1) : -1;
+        p.enforceUsageDefaults = o.value(QStringLiteral("enforce_usage_defaults")).toBool(false);
         p.isCorporate = true;
 
         const QString sharedKey = o.value(QStringLiteral("api_key")).toString().trimmed();
@@ -2152,6 +2163,34 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         const bool isCorp = hasProfiles && clamped >= 0 && mData.profiles[clamped].isCorporate;
         emptyStateLabel->setVisible(!hasProfiles);
         corpBannerLbl->setVisible(isCorp);
+        if (isCorp) {
+            const auto &p = mData.profiles[clamped];
+            QStringList defs;
+            if (p.defaultReasoningEffort >= 0) {
+                defs << tr("рассуждения: %1").arg(AiLlmClient::reasoningEffortLabel(
+                    AiLlmClient::reasoningEffortFromInt(p.defaultReasoningEffort)));
+            }
+            if (p.defaultEconomyMode >= 0) {
+                defs << tr("экономия: %1").arg(p.defaultEconomyMode ? tr("Вкл") : tr("Выкл"));
+            }
+            if (p.defaultToolScope >= 0) {
+                defs << tr("инструменты: %1").arg(p.defaultToolScope ? tr("Авто") : tr("Все"));
+            }
+            if (p.defaultMaxAgentSteps > 0) {
+                defs << tr("лимит шагов: %1").arg(p.defaultMaxAgentSteps);
+            }
+            if (p.defaultPromptCaching >= 0) {
+                defs << tr("кэш: %1").arg(p.defaultPromptCaching ? tr("Вкл") : tr("Выкл"));
+            }
+            QString banner = tr("<b>Корпоративный профиль (настроен администратором).</b> "
+                                "Вы можете выбрать его активным для чата или переключиться на свой личный профиль.");
+            if (!defs.isEmpty()) {
+                banner += tr("<br><b>Параметры по умолчанию:</b> %1%2")
+                              .arg(defs.join(QStringLiteral(" · ")).toHtmlEscaped(),
+                                   p.enforceUsageDefaults ? tr(" <i>(зафиксировано администратором)</i>") : QString());
+            }
+            corpBannerLbl->setText(banner);
+        }
         connGroup->setEnabled(hasProfiles);
         paramsGroup->setEnabled(hasProfiles);
         infoFrame->setEnabled(hasProfiles);
@@ -2441,6 +2480,33 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         const bool corpHasKey = isCorp && p.hasCorporateApiKey;
 
         corpBannerLbl->setVisible(isCorp);
+        if (isCorp) {
+            QStringList defs;
+            if (p.defaultReasoningEffort >= 0) {
+                defs << tr("рассуждения: %1").arg(AiLlmClient::reasoningEffortLabel(
+                    AiLlmClient::reasoningEffortFromInt(p.defaultReasoningEffort)));
+            }
+            if (p.defaultEconomyMode >= 0) {
+                defs << tr("экономия: %1").arg(p.defaultEconomyMode ? tr("Вкл") : tr("Выкл"));
+            }
+            if (p.defaultToolScope >= 0) {
+                defs << tr("инструменты: %1").arg(p.defaultToolScope ? tr("Авто") : tr("Все"));
+            }
+            if (p.defaultMaxAgentSteps > 0) {
+                defs << tr("лимит шагов: %1").arg(p.defaultMaxAgentSteps);
+            }
+            if (p.defaultPromptCaching >= 0) {
+                defs << tr("кэш: %1").arg(p.defaultPromptCaching ? tr("Вкл") : tr("Выкл"));
+            }
+            QString banner = tr("<b>Корпоративный профиль (настроен администратором).</b> "
+                                "Вы можете выбрать его активным для чата или переключиться на свой личный профиль.");
+            if (!defs.isEmpty()) {
+                banner += tr("<br><b>Параметры по умолчанию:</b> %1%2")
+                              .arg(defs.join(QStringLiteral(" · ")).toHtmlEscaped(),
+                                   p.enforceUsageDefaults ? tr(" <i>(зафиксировано администратором)</i>") : QString());
+            }
+            corpBannerLbl->setText(banner);
+        }
         refreshModelsBtn->setEnabled(!isCorp);
         dupProfileBtn->setEnabled(!customProvidersLocked);
         delProfileBtn->setEnabled(!isCorp);
