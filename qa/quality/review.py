@@ -63,8 +63,8 @@ def validate(result, size):
     return checks
 
 
-def run(out, ask=None):
-    from qa.quality import watch
+def run(out, ask=None, *, model_version=None, synthetic_root=None):
+    from qa.quality import agent, watch
     issues = watch.history(out)[:12]
     batch = [{k: item[k] for k in ("reason", "count", "days", "after_success")} for item in issues]
     key = hashlib.sha256(json.dumps(issues, sort_keys=True).encode()).hexdigest()
@@ -92,10 +92,24 @@ def run(out, ask=None):
                     status = "REJECTED"
     result = dict(status=status, source=key, checks=checks)
     monitor.save(path, json.dumps(result, indent=2))
+    resolved_model = model_version or ("loopback" if ask else "rules_only")
+    agent_report = agent.run_agent(
+        out,
+        issues,
+        ask=None,
+        model_version=resolved_model,
+        synthetic_root=synthetic_root,
+        model_status=status,
+        selected_checks=checks,
+    )
     lines = ["# Выбор проверок QA", "", status, ""]
     for check in checks:
         issue = issues[check["index"]]
         lines.append(f"- {monitor.REASONS[issue['reason']]} · {issue['build_id']} · "
                      f"[{issue['last']}](days/{issue['last']}.json) — {CHECKS[check['check']]}")
+    agent_md = agent.render_review_markdown(agent_report)
+    marker = "## Анализ независимого QA-агента"
+    if marker in agent_md:
+        lines.extend(["", agent_md[agent_md.index(marker):].rstrip()])
     monitor.save(out / "review.md", "\n".join(lines) + "\n")
     return result
