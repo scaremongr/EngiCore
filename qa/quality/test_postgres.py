@@ -4,36 +4,67 @@ import json
 import os
 from unittest.mock import patch
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from qa.db.test_pg_telemetry import DisposablePg12
 from qa.quality import monitor
 from qa.quality.test_outcomes import example
 
+MIGRATION = Path(__file__).with_name("outcomes.sql")
+ROLLBACK = Path(__file__).with_name("outcomes_disable_rollback.sql")
+LEGACY_W8_1_SQL = """
+CREATE TABLE public.ai_user_feedback (
+    answer_id uuid PRIMARY KEY,
+    revision integer NOT NULL CHECK (revision > 0),
+    day date NOT NULL,
+    build_id varchar(64) NOT NULL CHECK (build_id ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'),
+    delivery text NOT NULL CHECK (delivery IN ('answer','verified_delivery','draft','partial_result','error')),
+    rating text NOT NULL,
+    reason text NOT NULL,
+    received_at timestamptz NOT NULL DEFAULT now(),
+    CHECK ((rating IN ('unrated','positive') AND reason='none') OR
+           (rating='negative' AND reason IN
+            ('incorrect','incomplete','missing_files','slow','freeze','misunderstood','other')))
+);
+CREATE INDEX ix_ai_feedback_day ON public.ai_user_feedback(day,build_id);
+REVOKE ALL ON public.ai_user_feedback FROM PUBLIC;
+"""
+
 
 class RoundTrip(unittest.TestCase):
-    def test_feedback(self):
+    def _start_pg(self):
         pg = DisposablePg12()
+        pg.start()
+        pg.run_sql("CREATE DATABASE w7_telemetry_test", dbname="postgres")
+        pg.run_sql("""
+          CREATE ROLE w8_writer LOGIN;
+          CREATE ROLE w8_writer_b LOGIN;
+          CREATE ROLE w8_reader LOGIN;
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        """)
+        return pg
+
+    def _grant(self, pg):
+        call = "public.fn_ai_quality_feedback_v1(jsonb)"
+        pg.run_sql(f"""GRANT EXECUTE ON FUNCTION {call} TO w8_writer;
+                      GRANT EXECUTE ON FUNCTION {call} TO w8_writer_b;
+                      GRANT SELECT ON public.v_ai_task_metrics_daily TO w8_reader;""")
+
+    def _send(self, pg, row, user="w8_writer", error=False):
+        doc = json.dumps(row).replace("'", "''")
+        return pg.run_sql(f"SELECT public.fn_ai_quality_feedback_v1('{doc}'::jsonb)",
+                          user=user, expect_error=error).stdout.strip()
+
+    def test_feedback(self):
+        pg = self._start_pg()
         try:
-            pg.start()
-            pg.run_sql("CREATE DATABASE w7_telemetry_test", dbname="postgres")
-            pg.run_sql("""
-              CREATE ROLE w8_writer LOGIN;
-              CREATE ROLE w8_reader LOGIN;
-              REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-            """)
-            migration = Path(__file__).with_name("outcomes.sql")
-            self.assertTrue(migration.exists(), "W8 migration missing")
+            self.assertTrue(MIGRATION.exists(), "W8 migration missing")
             for _ in range(2):
-                pg.run_file(migration, user="postgres")
-            call = "public.fn_ai_quality_feedback_v1(jsonb)"
-            pg.run_sql(f"""GRANT EXECUTE ON FUNCTION {call} TO w8_writer;
-                          GRANT SELECT ON public.v_ai_task_metrics_daily TO w8_reader;""")
+                pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
 
             def send(row, error=False):
-                doc = json.dumps(row).replace("'", "''")
-                return pg.run_sql(f"SELECT public.fn_ai_quality_feedback_v1('{doc}'::jsonb)",
-                                  user="w8_writer", expect_error=error).stdout.strip()
+                return self._send(pg, row, user="w8_writer", error=error)
 
             ok = example(rating="positive")
             bad = example(delivery="verified_delivery", rating="negative", reason="incorrect")
@@ -82,6 +113,222 @@ class RoundTrip(unittest.TestCase):
                 prev = date.fromisoformat(snapshot["day"])
                 expected = [snapshot] + ([bad, newer] if prev == d else [])
                 self.assertEqual(monitor.from_db("w8test", prev, prev), monitor.analyze(expected))
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_legacy_upgrade_and_double_apply(self):
+        pg = self._start_pg()
+        try:
+            today = datetime.now(timezone.utc).date().isoformat()
+            pg.run_sql(LEGACY_W8_1_SQL)
+            legacy_row = example(day=today, rating="positive", reason="none")
+            pg.run_sql(
+                "INSERT INTO public.ai_user_feedback(answer_id, revision, day, build_id, delivery, rating, reason) "
+                f"VALUES ('{legacy_row['answer_id']}'::uuid, 1, '{today}'::date, "
+                f"'{legacy_row['build_id']}', '{legacy_row['delivery']}', 'positive', 'none')"
+            )
+            for _ in range(2):
+                pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+
+            # New 8-field v1 client payload still works after legacy upgrade
+            fresh = example(day=today, rating="negative", reason="incomplete")
+            self.assertEqual(self._send(pg, fresh, user="w8_writer"), "accepted")
+            count = pg.run_sql("SELECT count(*) FROM public.ai_user_feedback").stdout.strip()
+            self.assertEqual(count, "2")
+            legacy_cols = pg.run_sql(
+                "SELECT org_id, environment, actor_hash IS NULL FROM public.ai_user_feedback "
+                f"WHERE answer_id = '{legacy_row['answer_id']}'::uuid"
+            ).stdout.strip()
+            self.assertEqual(legacy_cols, "default_test_org|test|t")
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_ownership_boundaries_rate_limit_disable_and_isolation(self):
+        pg = self._start_pg()
+        try:
+            for _ in range(2):
+                pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            today = datetime.now(timezone.utc).date()
+            today_s = today.isoformat()
+
+            # Cross-user tamper rejection (both same revision and higher revision)
+            row_a = example(day=today_s, rating="positive", reason="none")
+            self.assertEqual(self._send(pg, row_a, user="w8_writer"), "accepted")
+            self.assertEqual(self._send(pg, row_a, user="w8_writer_b"), "conflict")
+            self.assertEqual(
+                self._send(pg, dict(row_a, revision=2, rating="negative", reason="incorrect"), user="w8_writer_b"),
+                "conflict",
+            )
+            stored = pg.run_sql(
+                "SELECT revision, rating, reason FROM public.ai_user_feedback "
+                f"WHERE answer_id = '{row_a['answer_id']}'::uuid"
+            ).stdout.strip()
+            self.assertEqual(stored, "1|positive|none")
+
+            # Out-of-range dates and revision=33 must be rejected
+            for bad_row in (
+                example(day=(today - timedelta(days=45)).isoformat()),
+                example(day=(today + timedelta(days=3)).isoformat()),
+                example(day=today_s, revision=33),
+            ):
+                self._send(pg, bad_row, user="w8_writer", error=True)
+
+            # Rate limit trigger & duplicate retry does not consume rate limit
+            pg.run_sql("UPDATE public.ai_quality_config SET rate_limit_per_min = 3 WHERE id = 1")
+            pg.run_sql("DELETE FROM public.ai_quality_rate_limits")
+            r1 = example(day=today_s, rating="positive")
+            r2 = example(day=today_s, rating="positive")
+            r3 = example(day=today_s, rating="positive")
+            r4 = example(day=today_s, rating="positive")
+            self.assertEqual(self._send(pg, r1, user="w8_writer"), "accepted")
+            # Post-disconnect idempotent retries must NOT consume rate limit
+            for _ in range(5):
+                self.assertEqual(self._send(pg, r1, user="w8_writer"), "duplicate")
+            self.assertEqual(self._send(pg, r2, user="w8_writer"), "accepted")
+            self.assertEqual(self._send(pg, r3, user="w8_writer"), "accepted")
+            self.assertEqual(self._send(pg, r4, user="w8_writer"), "rate_limited")
+            # Duplicate retry still succeeds even while rate-limited
+            self.assertEqual(self._send(pg, r1, user="w8_writer"), "duplicate")
+            # Verify r4 was not inserted
+            r4_cnt = pg.run_sql(
+                f"SELECT count(*) FROM public.ai_user_feedback WHERE answer_id = '{r4['answer_id']}'::uuid"
+            ).stdout.strip()
+            self.assertEqual(r4_cnt, "0")
+
+            # Consent disable (feedback_enabled = false) inserts/updates nothing
+            pg.run_sql("UPDATE public.ai_quality_config SET feedback_enabled = false WHERE id = 1")
+            disabled_row = example(day=today_s, rating="negative", reason="incorrect")
+            self.assertEqual(self._send(pg, disabled_row, user="w8_writer"), "disabled")
+            self.assertEqual(
+                self._send(pg, dict(r1, revision=2, rating="negative", reason="slow"), user="w8_writer"),
+                "disabled",
+            )
+            disabled_cnt = pg.run_sql(
+                f"SELECT count(*) FROM public.ai_user_feedback WHERE answer_id = '{disabled_row['answer_id']}'::uuid"
+            ).stdout.strip()
+            self.assertEqual(disabled_cnt, "0")
+            self.assertEqual(
+                pg.run_sql(
+                    f"SELECT revision, rating FROM public.ai_user_feedback WHERE answer_id = '{r1['answer_id']}'::uuid"
+                ).stdout.strip(),
+                "1|positive",
+            )
+
+            # Prod disable (environment = 'prod') inserts/updates nothing
+            pg.run_sql("UPDATE public.ai_quality_config SET feedback_enabled = true, environment = 'prod' WHERE id = 1")
+            self.assertEqual(self._send(pg, disabled_row, user="w8_writer"), "disabled")
+            disabled_cnt = pg.run_sql(
+                f"SELECT count(*) FROM public.ai_user_feedback WHERE answer_id = '{disabled_row['answer_id']}'::uuid"
+            ).stdout.strip()
+            self.assertEqual(disabled_cnt, "0")
+
+            # Role isolation across all tables and purge function
+            for role in ("w8_writer", "w8_writer_b", "w8_reader"):
+                for tbl in ("public.ai_user_feedback", "public.ai_quality_config", "public.ai_quality_rate_limits"):
+                    pg.run_sql(f"SELECT * FROM {tbl}", user=role, expect_error=True)
+                    pg.run_sql(f"UPDATE {tbl} SET org_id = 'x'" if tbl != "public.ai_quality_rate_limits"
+                               else f"UPDATE {tbl} SET write_count = 0", user=role, expect_error=True)
+                pg.run_sql("SELECT public.fn_ai_quality_purge_expired_v1()", user=role, expect_error=True)
+
+            # View must strictly expose (day, build_id, delivery, rating, reason, answers) with zero PII
+            cols = pg.run_sql(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'v_ai_task_metrics_daily' "
+                "ORDER BY ordinal_position"
+            ).stdout.strip().splitlines()
+            self.assertEqual(cols, ["day", "build_id", "delivery", "rating", "reason", "answers"])
+            self.assertNotIn("actor_hash", cols)
+            self.assertNotIn("org_id", cols)
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_retention_purge(self):
+        pg = self._start_pg()
+        try:
+            pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            today = datetime.now(timezone.utc).date().isoformat()
+            fresh = example(day=today, rating="positive")
+            old1 = example(day=today, rating="negative", reason="slow")
+            old2 = example(day=today, rating="unrated")
+            self.assertEqual(self._send(pg, fresh), "accepted")
+            self.assertEqual(self._send(pg, old1), "accepted")
+            self.assertEqual(self._send(pg, old2), "accepted")
+
+            pg.run_sql("UPDATE public.ai_quality_config SET retention_days = 30 WHERE id = 1")
+            pg.run_sql(
+                "UPDATE public.ai_user_feedback SET received_at = now() - interval '45 days' "
+                f"WHERE answer_id IN ('{old1['answer_id']}'::uuid, '{old2['answer_id']}'::uuid)"
+            )
+            pg.run_sql(
+                "INSERT INTO public.ai_quality_rate_limits(actor_hash, window_start, write_count) VALUES "
+                f"('{('a' * 64)}', now() - interval '2 hours', 5), "
+                f"('{('b' * 64)}', now() - interval '10 minutes', 1)"
+            )
+
+            deleted = pg.run_sql("SELECT public.fn_ai_quality_purge_expired_v1()").stdout.strip()
+            self.assertEqual(deleted, "2")
+            remaining_fb = pg.run_sql("SELECT answer_id FROM public.ai_user_feedback").stdout.strip()
+            self.assertEqual(remaining_fb, fresh["answer_id"])
+            remaining_rl = pg.run_sql(
+                f"SELECT count(*) FROM public.ai_quality_rate_limits WHERE actor_hash IN ('{'a' * 64}', '{'b' * 64}')"
+            ).stdout.strip()
+            self.assertEqual(remaining_rl, "1")
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_rollback_preserves_data_and_reapply_restores(self):
+        pg = self._start_pg()
+        try:
+            pg.run_sql("CREATE VIEW public.v_ai_audit_log AS SELECT 'sentinel_ok'::text AS status")
+            pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            today = datetime.now(timezone.utc).date().isoformat()
+            row = example(day=today, rating="negative", reason="incorrect")
+            self.assertEqual(self._send(pg, row, user="w8_writer"), "accepted")
+
+            self.assertTrue(ROLLBACK.exists(), "Rollback script missing")
+            pg.run_file(ROLLBACK, user="postgres")
+            # Idempotent double rollback
+            pg.run_file(ROLLBACK, user="postgres")
+
+            # Function and view must be dropped
+            self.assertEqual(
+                pg.run_sql("SELECT to_regprocedure('public.fn_ai_quality_feedback_v1(jsonb)') IS NULL").stdout.strip(),
+                "t",
+            )
+            self.assertEqual(
+                pg.run_sql("SELECT to_regclass('public.v_ai_task_metrics_daily') IS NULL").stdout.strip(),
+                "t",
+            )
+            # All feedback rows and sentinel view remain intact
+            self.assertEqual(
+                pg.run_sql("SELECT answer_id FROM public.ai_user_feedback").stdout.strip(),
+                row["answer_id"],
+            )
+            self.assertEqual(
+                pg.run_sql("SELECT status FROM public.v_ai_audit_log").stdout.strip(),
+                "sentinel_ok",
+            )
+
+            # Re-applying outcomes.sql restores function and view on top of preserved rows
+            pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            metrics = pg.run_sql(
+                "SELECT day, build_id, delivery, rating, reason, answers FROM public.v_ai_task_metrics_daily",
+                user="w8_reader",
+            ).stdout.strip()
+            self.assertEqual(metrics, f"{today}|build1|answer|negative|incorrect|1")
+            # Rollback disabled collection; stays disabled until explicitly re-enabled
+            self.assertEqual(self._send(pg, example(day=today), user="w8_writer"), "disabled")
+            pg.run_sql("UPDATE public.ai_quality_config SET feedback_enabled = true WHERE id = 1")
+            self.assertEqual(self._send(pg, example(day=today), user="w8_writer"), "accepted")
+            self.assertEqual(
+                pg.run_sql("SELECT count(*) FROM public.ai_user_feedback").stdout.strip(),
+                "2",
+            )
         finally:
             pg.stop_and_cleanup()
 
