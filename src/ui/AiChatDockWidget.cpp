@@ -485,7 +485,7 @@ void AiChatDockWidget::openSettings(int initialTab)
 void AiChatDockWidget::reloadEnterpriseSettings()
 {
     const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
-    QSettings s(appId.settingsOrg, appId.settingsApp);
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope, appId.settingsOrg, appId.settingsApp);
     const QString savedActiveId = s.value(QStringLiteral("activeProfileId")).toString().trimmed();
 
     loadSharedSettings();
@@ -682,7 +682,7 @@ bool AiChatDockWidget::eventFilter(QObject *watched, QEvent *event)
 void AiChatDockWidget::loadSharedSettings()
 {
     const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
-    QSettings s(appId.settingsOrg, appId.settingsApp);
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope, appId.settingsOrg, appId.settingsApp);
     d->settings.profiles = AiSettingsDialog::loadProfilesFromSettings(s, d->settings.activeProfileIndex, d->settings.helperProfileIndex);
     d->settings.chatFontPointSize = qBound(7, s.value("chatFontPointSize", 9).toInt(), 18);
     d->settings.maxAgentSteps = qBound(5, s.value("maxAgentSteps", 30).toInt(), 100);
@@ -728,7 +728,7 @@ void AiChatDockWidget::loadSharedSettings()
 void AiChatDockWidget::saveSharedSettings()
 {
     const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
-    QSettings s(appId.settingsOrg, appId.settingsApp);
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope, appId.settingsOrg, appId.settingsApp);
     AiSettingsDialog::saveProfilesToSettings(s, d->settings.profiles, d->settings.activeProfileIndex, d->settings.helperProfileIndex);
     s.setValue("systemPrompt", d->settings.systemPrompt);
     s.setValue("hasCustomSystemPrompt", mHasCustomSystemPrompt);
@@ -934,7 +934,7 @@ void AiChatDockWidget::setupUi()
     connect(mToggleTelemetryAction, &QAction::toggled, this, [this](bool checked) {
         mShowTelemetryBar = checked;
         const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
-        QSettings s(appId.settingsOrg, appId.settingsApp);
+        QSettings s(QSettings::defaultFormat(), QSettings::UserScope, appId.settingsOrg, appId.settingsApp);
         s.setValue(QStringLiteral("ui/showTelemetryBar"), checked);
         for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
             if (it.value()) it.value()->setTelemetryBarPinnedVisible(checked);

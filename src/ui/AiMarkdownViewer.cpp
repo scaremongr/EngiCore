@@ -36,7 +36,7 @@ AiMarkdownViewerWidget::AiMarkdownViewerWidget(QWidget *parent)
     : QWidget(parent)
 {
     const auto id = AiHostRegistry::identity();
-    QSettings s(id.settingsOrg, id.settingsApp);
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
     mFontPointSize = qBound(8, s.value("mdViewerFontPointSize", 10).toInt(), 18);
 
     auto *root = new QVBoxLayout(this);
