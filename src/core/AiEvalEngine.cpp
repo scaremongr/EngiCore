@@ -4464,8 +4464,9 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Позиция «Кран шаровой Ду50» просуммирована (10)"),
                  xml.contains(QStringLiteral("Кран шаровой Ду50").toUtf8()) && xml.contains(">10<"),
                  QStringLiteral("6 + 4 = 10"));
-        addCheck(QStringLiteral("В сводной таблице есть живая формула SUM"),
-                 xml.contains("SUM(") || xml.contains("СУММ("), QStringLiteral("live SUM formula"));
+        addCheck(QStringLiteral("В сводной таблице есть живая формула SUM / SUMIF"),
+                 xml.contains("SUM(") || xml.contains("SUMIF(") || xml.contains("СУММ(") || xml.contains("СУММЕСЛИ("),
+                 QStringLiteral("live SUM/SUMIF formula"));
     } else if (caseId == QLatin1String("expertise_remarks_to_response")) {
         addCheck(QStringLiteral("Замечания прочитаны (parse_expertise_remarks / read_document_content)"),
                  calledTool(QStringLiteral("parse_expertise_remarks")) || calledTool(QStringLiteral("read_document_content")),
