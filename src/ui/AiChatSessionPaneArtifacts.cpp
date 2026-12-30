@@ -1512,9 +1512,8 @@ bool cardsRepresentSameDeliverable(const AiChatFileCard &older, const AiChatFile
     const QString newKind = newer.kind.trimmed().toLower();
     if (!oldKind.isEmpty() && !newKind.isEmpty() && oldKind != newKind) return false;
 
-    if (!older.slotId.trimmed().isEmpty() && !newer.slotId.trimmed().isEmpty() &&
-        older.slotId.compare(newer.slotId, Qt::CaseInsensitive) == 0) {
-        return true;
+    if (!older.slotId.trimmed().isEmpty() && !newer.slotId.trimmed().isEmpty()) {
+        return older.slotId.compare(newer.slotId, Qt::CaseInsensitive) == 0;
     }
 
     const QString oldPathNorm = QDir::cleanPath(older.filePath.trimmed()).toLower();
@@ -1531,14 +1530,28 @@ bool cardsRepresentSameDeliverable(const AiChatFileCard &older, const AiChatFile
 
     const QString oldTk = older.targetKey.trimmed().toLower();
     const QString newTk = newer.targetKey.trimmed().toLower();
-    if (!oldTk.isEmpty() && !newTk.isEmpty() && oldTk == newTk) return true;
+    if (!oldTk.isEmpty() && !newTk.isEmpty() && oldTk == newTk) {
+        const bool isGenKey = oldTk.startsWith(QLatin1String("gen:"));
+        if (!isGenKey ||
+            (!AiSessionDeliverables::areIndependentLocalRoots(older.filePath, oldTk, newer.filePath, newTk) &&
+             !AiSessionDeliverables::areDistinctNumberedSiblings(older.filePath, newer.filePath))) {
+            return true;
+        }
+    }
+
+    if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:"))) return true;
+    if (oldTk.startsWith(QLatin1String("boq:")) && newTk.startsWith(QLatin1String("boq:"))) return true;
+
+    if (oldTk.startsWith(QLatin1String("plot:")) && newTk.startsWith(QLatin1String("plot:")) && oldTk != newTk) {
+        return false;
+    }
+    if (AiSessionDeliverables::areIndependentLocalRoots(older.filePath, oldTk, newer.filePath, newTk)) {
+        return false;
+    }
 
     const QString oldName = QFileInfo(older.filePath).fileName().toLower();
     const QString newName = QFileInfo(newer.filePath).fileName().toLower();
     if (!oldName.isEmpty() && oldName == newName) return true;
-
-    if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:"))) return true;
-    if (oldTk.startsWith(QLatin1String("boq:")) && newTk.startsWith(QLatin1String("boq:"))) return true;
 
     if (!AiSessionDeliverables::areDistinctNumberedSiblings(older.filePath, newer.filePath)) {
         const QString oldStem = AiSessionDeliverables::normalizeDeliverableStem(older.filePath);

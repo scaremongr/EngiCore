@@ -6609,6 +6609,234 @@ void tst_AiCore::testDeliverablesSlotRegistryAndGoldenReplay()
     pane.close();
 }
 
+void tst_AiCore::testDeliverablesDistinctLocalRootsAndPqa01Restore()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QStandardPaths::setTestModeEnabled(true);
+    auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+
+    const QString dirA = tmpDir.filePath(QStringLiteral("dir_a"));
+    const QString dirB = tmpDir.filePath(QStringLiteral("dir_b"));
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+
+    auto writeDummy = [](const QString &absPath, const QByteArray &bytes) {
+        QFile f(absPath);
+        QVERIFY2(f.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(absPath));
+        f.write(bytes);
+        f.close();
+    };
+
+    // 1. Exact probe.cpp reproducer: identical filename in distinct local roots (keyed=false & keyed=true)
+    for (bool keyed : {false, true}) {
+        AiSessionDeliverables reg;
+        const QStringList relPaths{
+            QStringLiteral("dir_a/plan_a_v1.dwg"),
+            QStringLiteral("dir_b/plan_a_v1.dwg")
+        };
+        int turn = 0;
+        for (const QString &rel : relPaths) {
+            AiDeliverablePublishInput in;
+            in.filePath = tmpDir.filePath(rel);
+            in.kind = QStringLiteral("dwg");
+            in.sourceTool = QStringLiteral("build_dwg_drawing");
+            in.turnIndex = ++turn;
+            if (keyed) {
+                in.targetKey = QStringLiteral("local:%1").arg(in.filePath);
+            }
+            reg.publish(in);
+        }
+        QCOMPARE(reg.slotCount(), 2);
+        const auto active = reg.activeSlots(false);
+        QCOMPARE(active.size(), 2);
+        QCOMPARE(reg.totalSupersededCount(), 0);
+        QStringList tails;
+        for (const auto &s : active) {
+            QCOMPARE(s.current.versionNum, 1);
+            QVERIFY(s.history.isEmpty());
+            tails << s.current.filePath.section(QLatin1Char('/'), -2);
+        }
+        QVERIFY(tails.contains(QStringLiteral("dir_a/plan_a_v1.dwg")));
+        QVERIFY(tails.contains(QStringLiteral("dir_b/plan_a_v1.dwg")));
+    }
+
+    // 1b. Generic gen:<tool> targetKey must also NOT merge independent local roots
+    {
+        AiSessionDeliverables reg;
+        for (int i = 0; i < 2; ++i) {
+            AiDeliverablePublishInput in;
+            in.filePath = (i == 0) ? QDir(dirA).filePath(QStringLiteral("plan_a_v1.dwg"))
+                                   : QDir(dirB).filePath(QStringLiteral("plan_a_v1.dwg"));
+            in.kind = QStringLiteral("dwg");
+            in.sourceTool = QStringLiteral("build_dwg_drawing");
+            in.targetKey = QStringLiteral("gen:build_dwg_drawing");
+            in.turnIndex = i + 1;
+            reg.publish(in);
+        }
+        QCOMPARE(reg.slotCount(), 2);
+    }
+
+    // 2. Full 10-turn PQA-01 sequence in AiSessionDeliverables (both keyed=false and keyed=true):
+    //    dir_a/plan_a_v1..v4, dir_b/plan_a_v1, dir_a/plan_a_tmp_6..9, dir_a/plan_a_final.dwg + dir_a/plan_a_final.pdf
+    const QStringList pqa01Turns{
+        QStringLiteral("dir_a/plan_a_v1.dwg"),
+        QStringLiteral("dir_a/plan_a_v2.dwg"),
+        QStringLiteral("dir_a/plan_a_v3.dwg"),
+        QStringLiteral("dir_a/plan_a_v4.dwg"),
+        QStringLiteral("dir_b/plan_a_v1.dwg"),
+        QStringLiteral("dir_a/plan_a_tmp_6.dwg"),
+        QStringLiteral("dir_a/plan_a_tmp_7.dwg"),
+        QStringLiteral("dir_a/plan_a_tmp_8.dwg"),
+        QStringLiteral("dir_a/plan_a_tmp_9.dwg"),
+        QStringLiteral("dir_a/plan_a_final.dwg")
+    };
+    const QString pqa01FinalPdfRel = QStringLiteral("dir_a/plan_a_final.pdf");
+
+    for (bool keyed : {false, true}) {
+        AiSessionDeliverables reg;
+        for (int t = 0; t < pqa01Turns.size(); ++t) {
+            AiDeliverablePublishInput in;
+            in.filePath = tmpDir.filePath(pqa01Turns.at(t));
+            in.kind = QStringLiteral("dwg");
+            in.sourceTool = QStringLiteral("build_dwg_drawing");
+            in.turnIndex = t + 1;
+            if (keyed) in.targetKey = QStringLiteral("local:%1").arg(in.filePath);
+            reg.publish(in);
+        }
+        AiDeliverablePublishInput pdfIn;
+        pdfIn.filePath = tmpDir.filePath(pqa01FinalPdfRel);
+        pdfIn.kind = QStringLiteral("pdf");
+        pdfIn.sourceTool = QStringLiteral("export_dwg_to_pdf");
+        pdfIn.turnIndex = 10;
+        if (keyed) pdfIn.targetKey = QStringLiteral("local:%1").arg(pdfIn.filePath);
+        reg.publish(pdfIn);
+
+        const auto active = reg.activeSlots(false);
+        QCOMPARE(active.size(), 3);
+        QStringList tails;
+        int dirAVersion = 0;
+        int dirBVersion = 0;
+        for (const auto &s : active) {
+            const QString tail = s.current.filePath.section(QLatin1Char('/'), -2);
+            tails << tail;
+            if (tail == QLatin1String("dir_a/plan_a_final.dwg")) dirAVersion = s.current.versionNum;
+            if (tail == QLatin1String("dir_b/plan_a_v1.dwg")) dirBVersion = s.current.versionNum;
+        }
+        QVERIFY(tails.contains(QStringLiteral("dir_a/plan_a_final.dwg")));
+        QVERIFY(tails.contains(QStringLiteral("dir_b/plan_a_v1.dwg")));
+        QVERIFY(tails.contains(QStringLiteral("dir_a/plan_a_final.pdf")));
+        QCOMPARE(dirAVersion, 9);
+        QCOMPARE(dirBVersion, 1);
+        QCOMPARE(reg.totalSupersededCount(), 8);
+    }
+
+    // 3. Full 10-turn PQA-01 sequence in REAL AiChatSessionPane UI + DeliverablesBar + Save & Reload!
+    AiAgentService svc;
+    AiChatSessionPane pane(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging);
+    pane.resize(960, 720);
+    pane.show();
+    QTest::qWait(30);
+
+    // Attach both independent local folders so ingestToolResultDeliverables generates explicit local: keys
+    pane.attachLocalFolders(QStringList{dirA, dirB});
+
+    AiTranscriptEntry userPrompt;
+    userPrompt.kind = AiTranscriptEntry::Kind::Message;
+    userPrompt.roleTitle = QStringLiteral("Инженер");
+    userPrompt.rawText = QStringLiteral("PQA-01: 10 итераций чертежа A, отдельный чертёж B и итоговый PDF A.");
+    userPrompt.isUser = true;
+    pane.mTranscript.append(userPrompt);
+
+    for (int t = 0; t < pqa01Turns.size(); ++t) {
+        const QString fullPath = tmpDir.filePath(pqa01Turns.at(t));
+        writeDummy(fullPath, "AC1027");
+        const QJsonObject args{{QStringLiteral("output_path"), fullPath}};
+        const QJsonObject resSub{{QStringLiteral("output_path"), fullPath}};
+        const QJsonObject result{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resSub}};
+
+        QList<AiChatImageItem> imgs;
+        QList<AiChatFileCard> files;
+        AiChatSessionPane::extractToolVisualsAndFiles(
+            QStringLiteral("build_dwg_drawing"), resSub, QJsonArray{}, pane.sessionMediaDir(), imgs, files);
+        pane.ingestToolResultDeliverables(QStringLiteral("build_dwg_drawing"), args, result, false, imgs, files);
+
+        // On Turn 10 also publish companion PDF for dir_a/plan_a_final.dwg
+        if (t == pqa01Turns.size() - 1) {
+            const QString pdfPath = tmpDir.filePath(pqa01FinalPdfRel);
+            writeDummy(pdfPath, "%PDF-1.4\n%%EOF\n");
+            const QJsonObject pdfArgs{
+                {QStringLiteral("file_path"), fullPath},
+                {QStringLiteral("output_path"), pdfPath}
+            };
+            const QJsonObject pdfResSub{{QStringLiteral("pdf_output_path"), pdfPath}};
+            const QJsonObject pdfResult{{QStringLiteral("ok"), true}, {QStringLiteral("result"), pdfResSub}};
+
+            QList<AiChatImageItem> pImgs;
+            QList<AiChatFileCard> pFiles;
+            AiChatSessionPane::extractToolVisualsAndFiles(
+                QStringLiteral("export_dwg_to_pdf"), pdfResSub, QJsonArray{}, pane.sessionMediaDir(), pImgs, pFiles);
+            pane.ingestToolResultDeliverables(QStringLiteral("export_dwg_to_pdf"), pdfArgs, pdfResult, false, pImgs, pFiles);
+        }
+
+        pane.flushTurnFinalVisualsIfAny();
+    }
+    QTest::qWait(30);
+
+    auto verifyThreeDeliverables = [&](AiChatSessionPane &targetPane, const char *stageLabel) {
+        const auto slotsList = targetPane.sessionDeliverables().activeSlots(true);
+        QStringList slotTails;
+        for (const auto &s : slotsList) {
+            slotTails << QDir::cleanPath(s.current.filePath).section(QLatin1Char('/'), -2);
+        }
+        QVERIFY2(slotsList.size() == 3,
+                 qPrintable(QStringLiteral("[%1] Expected 3 active slots, got %2: %3")
+                                .arg(QString::fromLatin1(stageLabel))
+                                .arg(slotsList.size())
+                                .arg(slotTails.join(QStringLiteral(", ")))));
+        QVERIFY(slotTails.contains(QStringLiteral("dir_a/plan_a_final.dwg")));
+        QVERIFY(slotTails.contains(QStringLiteral("dir_b/plan_a_v1.dwg")));
+        QVERIFY(slotTails.contains(QStringLiteral("dir_a/plan_a_final.pdf")));
+
+        const auto genPairs = targetPane.generatedArtifactFiles();
+        QCOMPARE(genPairs.size(), 3);
+        QCOMPARE(genPairs, targetPane.sessionDeliverables().activeFilePairs(24, true));
+
+        QVERIFY(targetPane.mDeliverablesBar != nullptr);
+        QVERIFY2(targetPane.mDeliverablesBar->isVisible(),
+                 qPrintable(QStringLiteral("[%1] Deliverables bar must be visible").arg(QString::fromLatin1(stageLabel))));
+        const auto primaryBtns = targetPane.mDeliverablesBar->findChildren<QPushButton *>(QStringLiteral("aiDeliverablePrimaryBtn"));
+        QCOMPARE(primaryBtns.size(), 3);
+
+        QString allBarText;
+        for (QLabel *lbl : targetPane.mDeliverablesBar->findChildren<QLabel *>()) {
+            allBarText += lbl->text() + QLatin1Char('\n');
+        }
+        QVERIFY2(allBarText.contains(QStringLiteral("plan_a_final.dwg")), qPrintable(allBarText));
+        QVERIFY2(allBarText.contains(QStringLiteral("plan_a_v1.dwg")), qPrintable(allBarText));
+        QVERIFY2(allBarText.contains(QStringLiteral("plan_a_final.pdf")), qPrintable(allBarText));
+    };
+
+    verifyThreeDeliverables(pane, "after_turn_10");
+
+    // Save session and restore into a brand-new AiChatSessionPane
+    pane.saveSessionNow();
+    const QString savedId = pane.sessionId();
+    QVERIFY(!savedId.isEmpty());
+
+    AiChatSessionPane reloaded(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging, savedId);
+    reloaded.resize(960, 720);
+    reloaded.show();
+    QTest::qWait(30);
+
+    verifyThreeDeliverables(reloaded, "after_session_restore");
+    QCOMPARE(reloaded.sessionDeliverables().totalSupersededCount(),
+             pane.sessionDeliverables().totalSupersededCount());
+
+    reloaded.close();
+    pane.close();
+}
+
 void tst_AiCore::testLiveDwgBuildNoGuiFreezeAndTelemetry()
 {
     QTemporaryDir tmpDir;

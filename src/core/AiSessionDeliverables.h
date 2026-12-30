@@ -118,6 +118,14 @@ public:
     /// True if two file paths share a numbered series prefix with different indices (e.g. floor_1 vs floor_2).
     static bool areDistinctNumberedSiblings(const QString &pathA, const QString &pathB);
 
+    /// True if two deliverables belong to independent local parent directories
+    /// (via explicit "local:<path>" target keys or their file paths).
+    /// Fallback matching by filename/stem/gen-tool MUST NOT merge across independent local roots.
+    static bool areIndependentLocalRoots(const QString &pathA,
+                                         const QString &targetKeyA,
+                                         const QString &pathB,
+                                         const QString &targetKeyB);
+
     /// Extracts an existing slot's file path if a script/command text (e.g. Python or AutoCAD script)
     /// explicitly references one of the session's tracked deliverables.
     QString detectReferencedSlotFile(const QString &scriptOrCommandText) const;

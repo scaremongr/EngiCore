@@ -91,6 +91,7 @@ private slots:
     void testIteration8PromptsTelemetryAndAutocadHang();
     void testUserJourneyStartupPreviewAndTenIterations();
     void testDeliverablesSlotRegistryAndGoldenReplay();
+    void testDeliverablesDistinctLocalRootsAndPqa01Restore();
     void testLiveDwgBuildNoGuiFreezeAndTelemetry();
     void testVisionWiringAndUnifiedScenarios();
     void testDocumentVisualRegressionPdfAndWord();

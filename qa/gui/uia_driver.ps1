@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect', 'send-chat', 'send-hotkey')]
+    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect', 'send-chat', 'send-hotkey', 'check-visibility', 'list-items', 'click-popup-item')]
     [string]$Action,
 
     [int]$TargetPid = 0,
@@ -42,7 +42,15 @@ param(
 
     # send-chat parameters
     [string]$InputText = '',
-    [int]$WaitReplyMs = 12000
+    [int]$WaitReplyMs = 12000,
+
+    # check-visibility / click-popup-item parameters
+    [int]$MinWidth = 50,
+    [int]$MinHeight = 50,
+    [int]$ItemIndex = -1,
+    [string]$ExcludeNameContains = '',
+    [string]$SearchBoxSuffix = '',
+    [string]$SearchText = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -127,6 +135,62 @@ public static class W7Win32Native {
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_KEYUP = 0x0101;
+    public const uint WM_MOUSEMOVE = 0x0200;
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
+    public const uint MK_LBUTTON = 0x0001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    private static IntPtr MakeKeyLParam(ushort vk, bool keyUp) {
+        uint scan = MapVirtualKey(vk, 0) & 0xFF;
+        uint lparam = 1u | (scan << 16);
+        if (keyUp) {
+            lparam |= (1u << 30) | (1u << 31);
+        }
+        return (IntPtr)unchecked((int)lparam);
+    }
+
+    public static bool PostVkChord(IntPtr hWnd, ushort[] modifiers, ushort mainVk) {
+        bool ok = true;
+        foreach (ushort mod in modifiers) {
+            ok = PostMessage(hWnd, WM_KEYDOWN, (UIntPtr)mod, MakeKeyLParam(mod, false)) && ok;
+        }
+        ok = PostMessage(hWnd, WM_KEYDOWN, (UIntPtr)mainVk, MakeKeyLParam(mainVk, false)) && ok;
+        System.Threading.Thread.Sleep(25);
+        ok = PostMessage(hWnd, WM_KEYUP, (UIntPtr)mainVk, MakeKeyLParam(mainVk, true)) && ok;
+        for (int i = modifiers.Length - 1; i >= 0; i--) {
+            ok = PostMessage(hWnd, WM_KEYUP, (UIntPtr)modifiers[i], MakeKeyLParam(modifiers[i], true)) && ok;
+        }
+        return ok;
+    }
+
+    public static bool PostClientClick(IntPtr hWnd, int screenX, int screenY) {
+        POINT pt = new POINT { X = screenX, Y = screenY };
+        if (!ScreenToClient(hWnd, ref pt)) {
+            return false;
+        }
+        IntPtr lParam = (IntPtr)((pt.Y << 16) | (pt.X & 0xFFFF));
+        PostMessage(hWnd, WM_MOUSEMOVE, UIntPtr.Zero, lParam);
+        System.Threading.Thread.Sleep(20);
+        bool down = PostMessage(hWnd, WM_LBUTTONDOWN, (UIntPtr)MK_LBUTTON, lParam);
+        System.Threading.Thread.Sleep(30);
+        bool up = PostMessage(hWnd, WM_LBUTTONUP, UIntPtr.Zero, lParam);
+        return down && up;
+    }
 }
 "@ -Language CSharp
 
@@ -356,11 +420,16 @@ function Capture-WindowScreenshot {
     } finally {
         $bmp.Dispose()
     }
+    $sha = ''
+    try {
+        $sha = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    } catch { }
     return [ordered]@{
         path = $FilePath
         width = $w
         height = $h
         bytes = (Get-Item -LiteralPath $FilePath).Length
+        sha256 = $sha
         print_ok = $printOk
         capture_method = $captureMethod
         non_black_pct = $frameStats.non_black_pct
@@ -950,68 +1019,27 @@ switch ($Action) {
             }) -ExitCode 1
         }
 
-        [void][W7Win32Native]::ShowWindow($hwnd, 9)
-        [void][W7Win32Native]::SetForegroundWindow($hwnd)
-        Start-Sleep -Milliseconds 120
-
-        # Click inside the input box center using real mouse/focus, then confirm foreground PID
-        $rect = $inputEl.Current.BoundingRectangle
-        if (-not [double]::IsInfinity($rect.X) -and $rect.Width -gt 4 -and $rect.Height -gt 4) {
-            $cx = [int]($rect.X + $rect.Width / 2)
-            $cy = [int]($rect.Y + $rect.Height / 2)
-            [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point($cx, $cy)
-            [void][W7Win32Native]::PostMessage($hwnd, 0x0000, [UIntPtr]::Zero, [IntPtr]::Zero)
-            try { $inputEl.SetFocus() } catch {}
-        } else {
-            try { $inputEl.SetFocus() } catch {}
-        }
-        Start-Sleep -Milliseconds 100
-
+        # Pure UIA ValuePattern + InvokePattern: zero cursor movement, zero foreground stealing,
+        # zero clipboard mutation, 100% keyboard-layout independent.
         $typedOk = $false
-        $method = 'sendkeys'
-        # Guard: only emit keyboard input when the exact TargetPid owns the foreground window
-        $fgHwnd = [W7Win32Native]::GetForegroundWindow()
-        $fgPid = [uint32]0
-        [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
-        if ($fgPid -ne [uint32]$TargetPid) {
-            [void][W7Win32Native]::SetForegroundWindow($hwnd)
-            Start-Sleep -Milliseconds 150
-            try { $inputEl.SetFocus() } catch {}
-            $fgHwnd = [W7Win32Native]::GetForegroundWindow()
-            $fgPid = [uint32]0
-            [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
-        }
-
-        # Try UIA ValuePattern first (does not steal clipboard or depend on keyboard layout)
+        $method = 'value_pattern'
         $vpObj = $null
         if ($inputEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpObj)) {
             try {
                 $vpObj.SetValue($InputText)
                 $typedOk = $true
-                $method = 'value_pattern'
             } catch {}
         }
         if (-not $typedOk) {
-            if ($fgPid -ne [uint32]$TargetPid) {
-                Emit-Result -Payload ([ordered]@{
-                    status = 'FAIL'
-                    action = 'send-chat'
-                    pid = $TargetPid
-                    error = "Foreground window belongs to PID $fgPid, refusing to send keys"
-                    timestamp_utc = [DateTime]::UtcNow.ToString('o')
-                }) -ExitCode 1
-            }
-            [System.Windows.Forms.Clipboard]::SetText($InputText)
-            Start-Sleep -Milliseconds 40
-            [System.Windows.Forms.SendKeys]::SendWait('^v')
-            Start-Sleep -Milliseconds 80
-            $typedOk = $true
-            $method = 'clipboard_paste'
+            Emit-Result -Payload ([ordered]@{
+                status = 'FAIL'
+                action = 'send-chat'
+                pid = $TargetPid
+                error = "Input element does not support ValuePattern (refusing to move cursor or steal focus)"
+                timestamp_utc = [DateTime]::UtcNow.ToString('o')
+            }) -ExitCode 1
         }
 
-        # Submit strictly via UIA InvokePattern on ASCII AutomationIdSuffix 'aiSendBtn' first
-        # (100% immune to PS 5.1 UTF-8/CP1251 string issues and works even without foreground focus);
-        # fall back to SendKeys Enter only if button not found and TargetPid owns foreground.
         $submitted = $false
         $sendBtn = Find-ChildElement -Root $window -AutoId '' -AutoIdSuffix 'aiSendBtn' -Name '' -SubName ''
         if ($sendBtn) {
@@ -1023,10 +1051,14 @@ switch ($Action) {
                 } catch {}
             }
         }
-        if (-not $submitted -and $fgPid -eq [uint32]$TargetPid) {
-            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        if (-not $submitted) {
+            # Fallback: post Enter directly to target HWND without stealing focus
+            [void][W7Win32Native]::PostVkChord($hwnd, [uint16[]]@(), [uint16]0x0D)
             $submitted = $true
         }
+        $fgHwnd = [W7Win32Native]::GetForegroundWindow()
+        $fgPid = [uint32]0
+        [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
 
         $verified = $false
         $afterVerifyText = ''
@@ -1071,17 +1103,59 @@ switch ($Action) {
     }
 
     'send-hotkey' {
-        [void][W7Win32Native]::ShowWindow($hwnd, 9)
-        [void][W7Win32Native]::SetForegroundWindow($hwnd)
-        Start-Sleep -Milliseconds 120
-        $fgHwnd = [W7Win32Native]::GetForegroundWindow()
-        $fgPid = [uint32]0
-        [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+        $modsList = New-Object 'System.Collections.Generic.List[uint16]'
+        $mainVk = [uint16]0
+        $rawKey = ($InputText -as [string]).Trim()
+        if ($rawKey -match '^[\^\+%]+.+$' -and $rawKey -notmatch '\+[A-Za-z0-9]{2,}') {
+            # Legacy SendKeys-style prefix (^=Ctrl, +=Shift, %=Alt) -> convert to explicit Win32 VK codes
+            $idx = 0
+            while ($idx -lt $rawKey.Length - 1) {
+                $ch = $rawKey[$idx]
+                if ($ch -eq '^') { $modsList.Add([uint16]0x11); $idx++ }
+                elseif ($ch -eq '+') { $modsList.Add([uint16]0x10); $idx++ }
+                elseif ($ch -eq '%') { $modsList.Add([uint16]0x12); $idx++ }
+                else { break }
+            }
+            $tail = $rawKey.Substring($idx).Trim('{', '}').ToUpperInvariant()
+            if ($tail.Length -eq 1 -and (($tail[0] -ge 'A' -and $tail[0] -le 'Z') -or ($tail[0] -ge '0' -and $tail[0] -le '9'))) {
+                $mainVk = [uint16][char]$tail[0]
+            } elseif ($tail -eq 'ESC' -or $tail -eq 'ESCAPE') { $mainVk = [uint16]0x1B }
+            elseif ($tail -eq 'ENTER' -or $tail -eq 'RETURN') { $mainVk = [uint16]0x0D }
+        } else {
+            # Explicit chord format e.g. "Ctrl+Shift+P", "Ctrl+B", "Escape"
+            $parts = $rawKey -split '\+' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+            foreach ($pt in $parts) {
+                $u = $pt.ToUpperInvariant()
+                switch ($u) {
+                    'CTRL'    { $modsList.Add([uint16]0x11) }
+                    'CONTROL' { $modsList.Add([uint16]0x11) }
+                    'SHIFT'   { $modsList.Add([uint16]0x10) }
+                    'ALT'     { $modsList.Add([uint16]0x12) }
+                    'ESC'     { $mainVk = [uint16]0x1B }
+                    'ESCAPE'  { $mainVk = [uint16]0x1B }
+                    'ENTER'   { $mainVk = [uint16]0x0D }
+                    'RETURN'  { $mainVk = [uint16]0x0D }
+                    'TAB'     { $mainVk = [uint16]0x09 }
+                    'SPACE'   { $mainVk = [uint16]0x20 }
+                    default {
+                        if ($u.Length -eq 1 -and (($u[0] -ge 'A' -and $u[0] -le 'Z') -or ($u[0] -ge '0' -and $u[0] -le '9'))) {
+                            $mainVk = [uint16][char]$u[0]
+                        } elseif ($u -match '^F([1-9]|1[0-2])$') {
+                            $mainVk = [uint16](0x6F + [int]$Matches[1])
+                        }
+                    }
+                }
+            }
+        }
+
+        # Direct PostMessage(WM_KEYDOWN/WM_KEYUP) to target HWND: zero foreground stealing,
+        # zero mouse movement, 100% keyboard-layout independent!
         $sent = $false
-        if ($fgPid -eq [uint32]$TargetPid -and $InputText) {
-            [System.Windows.Forms.SendKeys]::SendWait($InputText)
-            Start-Sleep -Milliseconds 250
-            $sent = $true
+        $method = 'postmessage_vk'
+        if ($mainVk -ne 0) {
+            $modArr = [uint16[]]$modsList.ToArray()
+            $sent = [W7Win32Native]::PostVkChord($hwnd, $modArr, $mainVk)
+            Start-Sleep -Milliseconds 300
         }
         $afterShot = $null
         if ($OutDir) {
@@ -1091,11 +1165,222 @@ switch ($Action) {
             status = if ($sent) { 'PASS' } else { 'FAIL' }
             action = 'send-hotkey'
             pid = $TargetPid
-            foreground_pid = [int]$fgPid
             keys = $InputText
+            method = $method
+            vk_modifiers = @($modsList)
+            vk_main = [int]$mainVk
             sent = $sent
             after_screenshot = $afterShot
             timestamp_utc = [DateTime]::UtcNow.ToString('o')
         }) -ExitCode $(if ($sent) { 0 } else { 1 })
+    }
+
+    'check-visibility' {
+        $el = Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
+        if (-not $el) {
+            Start-Sleep -Milliseconds 150
+            $el = Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
+        }
+        $found = ($el -ne $null)
+        $isOffscreen = $true
+        $isEnabled = $false
+        $elName = ''
+        $elAutoId = ''
+        $rectObj = [ordered]@{ x = 0; y = 0; width = 0; height = 0; valid = $false }
+        if ($found) {
+            try { $isOffscreen = [bool]$el.Current.IsOffscreen } catch { $isOffscreen = $true }
+            try { $isEnabled = [bool]$el.Current.IsEnabled } catch { $isEnabled = $false }
+            try { $elName = [string]$el.Current.Name } catch { $elName = '' }
+            try { $elAutoId = [string]$el.Current.AutomationId } catch { $elAutoId = '' }
+            try { $rectObj = Get-ElementRectObj -Rect $el.Current.BoundingRectangle } catch { }
+        }
+        $visible = $found -and (-not $isOffscreen) -and $rectObj.valid -and ($rectObj.width -gt $MinWidth) -and ($rectObj.height -gt $MinHeight)
+        $shotInfo = $null
+        if ($OutDir) {
+            $shotInfo = Capture-WindowScreenshot -Hwnd $hwnd -FilePath (Join-Path $OutDir ("{0}_vis.png" -f $ScreenshotPrefix))
+        }
+        Emit-Result -Payload ([ordered]@{
+            status = 'PASS'
+            action = 'check-visibility'
+            pid = $TargetPid
+            hwnd = $hwnd.ToInt64()
+            automation_id = $AutomationId
+            automation_id_suffix = $AutomationIdSuffix
+            found = $found
+            visible = $visible
+            is_offscreen = $isOffscreen
+            is_enabled = $isEnabled
+            element_name = $elName
+            element_automation_id = $elAutoId
+            bounding_rectangle = $rectObj
+            min_width = $MinWidth
+            min_height = $MinHeight
+            screenshot = $shotInfo
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }) -ExitCode 0
+    }
+
+    'list-items' {
+        $container = Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
+        $items = New-Object 'System.Collections.Generic.List[object]'
+        $found = ($container -ne $null)
+        if ($found) {
+            try {
+                $condItem = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::ListItem
+                )
+                $children = $container.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condItem)
+                for ($i = 0; $i -lt $children.Count; $i++) {
+                    $it = $children.Item($i)
+                    try {
+                        $items.Add([ordered]@{
+                            index = $i
+                            Name = [string]$it.Current.Name
+                            HelpText = [string]$it.Current.HelpText
+                            AutomationId = [string]$it.Current.AutomationId
+                            IsOffscreen = [bool]$it.Current.IsOffscreen
+                            BoundingRectangle = (Get-ElementRectObj -Rect $it.Current.BoundingRectangle)
+                        })
+                    } catch { }
+                }
+            } catch { }
+        }
+        Emit-Result -Payload ([ordered]@{
+            status = 'PASS'
+            action = 'list-items'
+            pid = $TargetPid
+            automation_id_suffix = $AutomationIdSuffix
+            found = $found
+            count = $items.Count
+            items = $items
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }) -ExitCode 0
+    }
+
+    'click-popup-item' {
+        # Searches ALL top-level windows of TargetPid (including Qt::Popup windows like aiSessionsPopupFrame)
+        $condPid = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+            $TargetPid
+        )
+        $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            $condPid
+        )
+        $container = $null
+        $popupRoot = $null
+        $popupHwnd = [IntPtr]::Zero
+        for ($wi = 0; $wi -lt $wins.Count; $wi++) {
+            $w = $wins.Item($wi)
+            $c = Find-ChildElement -Root $w -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName ''
+            if ($c) {
+                $container = $c
+                $popupRoot = $w
+                try { $popupHwnd = [IntPtr]$w.Current.NativeWindowHandle } catch { }
+                break
+            }
+        }
+        if (-not $container) {
+            Emit-Result -Payload ([ordered]@{
+                status = 'FAIL'
+                action = 'click-popup-item'
+                pid = $TargetPid
+                error = "Popup container not found (suffix='$AutomationIdSuffix')"
+                timestamp_utc = [DateTime]::UtcNow.ToString('o')
+            }) -ExitCode 1
+        }
+        if ($SearchBoxSuffix -and $SearchText -and $popupRoot) {
+            $sb = Find-ChildElement -Root $popupRoot -AutoId '' -AutoIdSuffix $SearchBoxSuffix -Name '' -SubName ''
+            if ($sb) {
+                $vp = $null
+                if ($sb.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+                    try {
+                        $vp.SetValue($SearchText)
+                        Start-Sleep -Milliseconds 250
+                    } catch { }
+                }
+            }
+        }
+        $condItem = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::ListItem
+        )
+        $children = $container.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condItem)
+        $candidates = New-Object 'System.Collections.Generic.List[object]'
+        $chosen = $null
+        for ($i = 0; $i -lt $children.Count; $i++) {
+            $it = $children.Item($i)
+            $nm = ''
+            $help = ''
+            try { $nm = [string]$it.Current.Name } catch { }
+            try { $help = [string]$it.Current.HelpText } catch { }
+            # Also collect descendant Text element names (custom itemWidget inside QListWidget)
+            $subTexts = New-Object 'System.Collections.Generic.List[string]'
+            try {
+                $txtCond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::Text
+                )
+                $txts = $it.FindAll([System.Windows.Automation.TreeScope]::Descendants, $txtCond)
+                for ($ti = 0; $ti -lt $txts.Count; $ti++) {
+                    $tn = [string]$txts.Item($ti).Current.Name
+                    if ($tn) { $subTexts.Add($tn) }
+                }
+            } catch { }
+            $combined = ($nm + ' ' + $help + ' ' + ($subTexts -join ' ')).Trim()
+            $r = Get-ElementRectObj -Rect $it.Current.BoundingRectangle
+            $candidates.Add([ordered]@{ index = $i; text = $combined; rect = $r })
+            if ($chosen -eq $null) {
+                $matchInclude = (-not $NameContains) -or $combined.Contains($NameContains)
+                $matchExclude = (-not $ExcludeNameContains) -or (-not $combined.Contains($ExcludeNameContains))
+                $matchIndex = ($ItemIndex -lt 0) -or ($i -eq $ItemIndex)
+                if ($matchInclude -and $matchExclude -and $matchIndex -and $r.valid -and $r.width -gt 10 -and $r.height -gt 10) {
+                    $chosen = [pscustomobject]@{ el = $it; index = $i; text = $combined; rect = $r }
+                }
+            }
+        }
+        if (-not $chosen) {
+            Emit-Result -Payload ([ordered]@{
+                status = 'FAIL'
+                action = 'click-popup-item'
+                pid = $TargetPid
+                error = "No matching popup item found (NameContains='$NameContains', Exclude='$ExcludeNameContains', ItemIndex=$ItemIndex)"
+                candidates = $candidates
+                timestamp_utc = [DateTime]::UtcNow.ToString('o')
+            }) -ExitCode 1
+        }
+        $cx = [int]($chosen.rect.x + [Math]::Min(80, [Math]::Max(12, $chosen.rect.width / 4)))
+        $cy = [int]($chosen.rect.y + $chosen.rect.height / 2)
+        # 1) Select item via pure UIA SelectionItemPattern (zero cursor movement, zero focus stealing)
+        $selPat = $null
+        if ($chosen.el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
+            try { $selPat.Select() } catch { }
+            Start-Sleep -Milliseconds 120
+        }
+        # 2) Activate via direct PostVkChord(VK_RETURN) to popup HWND (triggers returnPressed/itemActivated)
+        $targetClickHwnd = if ($popupHwnd -ne [IntPtr]::Zero) { $popupHwnd } else { $hwnd }
+        [void][W7Win32Native]::PostVkChord($targetClickHwnd, [uint16[]]@(), [uint16]0x0D)
+        Start-Sleep -Milliseconds 200
+        # 3) Fallback direct PostClientClick (zero cursor movement)
+        $clicked = [W7Win32Native]::PostClientClick($targetClickHwnd, $cx, $cy)
+        Start-Sleep -Milliseconds 450
+        $afterShot = $null
+        if ($OutDir) {
+            $afterShot = Capture-WindowScreenshot -Hwnd $hwnd -FilePath (Join-Path $OutDir ("{0}_after.png" -f $ScreenshotPrefix))
+        }
+        Emit-Result -Payload ([ordered]@{
+            status = if ($clicked) { 'PASS' } else { 'FAIL' }
+            action = 'click-popup-item'
+            pid = $TargetPid
+            popup_hwnd = $popupHwnd.ToInt64()
+            chosen_index = $chosen.index
+            chosen_text = $chosen.text
+            click_xy = @($cx, $cy)
+            clicked = $clicked
+            candidate_count = $candidates.Count
+            after_screenshot = $afterShot
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }) -ExitCode $(if ($clicked) { 0 } else { 1 })
     }
 }
