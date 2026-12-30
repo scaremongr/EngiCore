@@ -1352,8 +1352,19 @@ switch ($Action) {
         }
         $cx = [int]($chosen.rect.x + [Math]::Min(80, [Math]::Max(12, $chosen.rect.width / 4)))
         $cy = [int]($chosen.rect.y + $chosen.rect.height / 2)
-        # Direct PostMessage(WM_LBUTTONDOWN/UP) to popup HWND: zero cursor movement, zero focus stealing!
+        # 1) Select item via pure UIA SelectionItemPattern (zero cursor movement, zero focus stealing)
+        $selPat = $null
+        if ($chosen.el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
+            try { $selPat.Select() } catch { }
+            Start-Sleep -Milliseconds 120
+        }
+        # 2) Activate via direct PostMessage(WM_KEYDOWN/UP VK_RETURN) to popup HWND (triggers returnPressed/itemActivated)
         $targetClickHwnd = if ($popupHwnd -ne [IntPtr]::Zero) { $popupHwnd } else { $hwnd }
+        [void][W7Win32Native]::PostMessage($targetClickHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 40
+        [void][W7Win32Native]::PostMessage($targetClickHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
+        # 3) Fallback direct PostClientClick (zero cursor movement)
         $clicked = [W7Win32Native]::PostClientClick($targetClickHwnd, $cx, $cy)
         Start-Sleep -Milliseconds 450
         $afterShot = $null

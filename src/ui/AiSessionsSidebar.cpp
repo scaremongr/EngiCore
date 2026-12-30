@@ -702,6 +702,13 @@ AiSessionsSidebar::AiSessionsSidebar(QWidget *parent)
         }
         rebuildVisibleList();
     });
+    connect(mSearchEdit, &QLineEdit::returnPressed, this, [this]() {
+        if (!mList || mList->count() <= 0) return;
+        QListWidgetItem *item = mList->currentItem() ? mList->currentItem() : mList->item(0);
+        if (!item) return;
+        const QString id = item->data(Qt::UserRole).toString();
+        if (!id.isEmpty()) emit sessionActivated(id);
+    });
     root->addWidget(mSearchEdit);
 
     // Filter row: All / Active + cleanup old
@@ -747,6 +754,11 @@ AiSessionsSidebar::AiSessionsSidebar(QWidget *parent)
     mList->setSelectionMode(QAbstractItemView::SingleSelection);
     mList->setSpacing(2);
     connect(mList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        const QString id = item->data(Qt::UserRole).toString();
+        if (!id.isEmpty()) emit sessionActivated(id);
+    });
+    connect(mList, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
         if (!item) return;
         const QString id = item->data(Qt::UserRole).toString();
         if (!id.isEmpty()) emit sessionActivated(id);
