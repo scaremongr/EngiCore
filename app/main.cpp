@@ -4,6 +4,8 @@
 #include "AiRuntimeTelemetry.h"
 
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QFile>
 #include <QDir>
 #include <QFileInfo>
 #include <QSettings>
@@ -75,6 +77,15 @@ int main(int argc, char *argv[])
     QStringList args = app.arguments().mid(1);
     const bool smokeTest = args.removeAll(QStringLiteral("--smoke-test")) > 0;
     args.removeAll(QStringLiteral("--isolated-settings"));
+    if (args.removeAll(QStringLiteral("--quality-pilot")) > 0) {
+        if (smokeTest || !wantsIsolated || !QDir::isAbsolutePath(envSettingsDir))
+            return 4;
+        app.setProperty("aiQualityPilotPath", QDir(envSettingsDir).filePath(QStringLiteral("quality")));
+        QFile executable(QCoreApplication::applicationFilePath());
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (executable.open(QIODevice::ReadOnly) && hash.addData(&executable))
+            app.setProperty("aiQualityBuild", QString::fromLatin1(hash.result().toHex()));
+    }
     const bool localPilotFlag = args.removeAll(QStringLiteral("--local-pilot")) > 0;
     if (localPilotFlag) {
         AiPrivacyShield::setRuntimeProfile(AiRuntimeProfile::LocalPilot);

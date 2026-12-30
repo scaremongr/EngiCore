@@ -14,6 +14,7 @@
 #include "AiKnowledgeBrowserWidget.h"
 #include <QMessageBox>
 #include <QPushButton>
+#include <QUuid>
 #include <QScopeGuard>
 #include <QTextBlock>
 #include "AiLlmClient.h"
@@ -116,6 +117,7 @@ private slots:
     void testCad03LegacyFiveSevenElementJsonF02ProvenanceAndTruncation();
     void testApp01SecurityAuditWidgetAndMarkdownReportUi();
     void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
+    void testW8RateSuccessfulAnswer();
     void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
@@ -528,6 +530,72 @@ void tst_AiDrawingUi::testApp01SecurityAuditWidgetAndMarkdownReportUi()
     QVERIFY(widget.exportSiemToPath(siemFile, false));
     QVERIFY(QFile::exists(mdFile));
     QVERIFY(QFile::exists(siemFile));
+}
+
+void tst_AiDrawingUi::testW8RateSuccessfulAnswer()
+{
+    AiAgentService svc;
+    AiChatSessionPane pane(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging);
+    const auto submit = [&pane]() {
+        AiRecordedTurn t;
+        t.responseId = QUuid::createUuid().toString();
+        t.response.ok = true;
+        t.response.content = QStringLiteral("Ответ с ошибкой в расчёте SECRET_42");
+        t.response.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", t.response.content}};
+        pane.setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t}));
+        pane.submitPromptText(QStringLiteral("Проверь результат PRIVATE_123"), true);
+    };
+    QTemporaryDir out;
+    QVERIFY(out.isValid());
+    auto *bar = pane.findChild<QWidget *>("aiQualityBar");
+    QVERIFY2(bar, "No controls for rating a completed answer");
+    QVERIFY(bar->isHidden());
+    pane.setQualityPilotDirectory(out.path());
+    submit();
+    QTRY_VERIFY(!bar->isHidden());
+    auto *bad = bar->findChild<QPushButton *>("aiQualityBad");
+    auto *good = bar->findChild<QPushButton *>("aiQualityGood");
+    auto *reason = bar->findChild<QComboBox *>("aiQualityReason");
+    auto *cancel = bar->findChild<QPushButton *>("aiQualityCancel");
+    QVERIFY(bad && good && reason && cancel);
+    QDir dir(out.path());
+    const auto files = [&]() { return dir.entryList({"*.json"}, QDir::Files); };
+    auto read = [&]() {
+        QFile file(dir.filePath(files().value(0)));
+        if (!file.open(QIODevice::ReadOnly)) return QJsonObject{};
+        return QJsonDocument::fromJson(file.readAll()).object();
+    };
+    QCOMPARE(files().size(), 1);
+    const auto original = read();
+    QCOMPARE(original.value("delivery").toString(), QStringLiteral("answer"));
+    QCOMPARE(original.value("rating").toString(), QStringLiteral("unrated"));
+    bad->click();
+    cancel->click();
+    QCOMPARE(read(), original);
+    bad->click();
+    const int wrong = reason->findData(QStringLiteral("incorrect"));
+    QVERIFY(wrong > 0);
+    reason->setCurrentIndex(wrong);
+    QVERIFY(QMetaObject::invokeMethod(reason, "activated", Q_ARG(int, wrong)));
+    QCOMPARE(read().value("rating").toString(), QStringLiteral("negative"));
+    QCOMPARE(read().value("reason").toString(), QStringLiteral("incorrect"));
+    QVERIFY(!QJsonDocument(read()).toJson().contains("SECRET_42"));
+    QVERIFY(!QJsonDocument(read()).toJson().contains("PRIVATE_123"));
+    // Only the synthetic case is eligible for the standalone PostgreSQL integration check.
+    if (qEnvironmentVariableIsSet("AICORE_W8_SYNTHETIC_QTEST"))
+        qInfo().noquote() << "W8_FIXTURE" << QString::fromUtf8(QJsonDocument(read()).toJson(QJsonDocument::Compact));
+    good->click();
+    QCOMPARE(files().size(), 1);
+    QCOMPARE(read().value("rating").toString(), QStringLiteral("positive"));
+    QCOMPARE(read().value("answer_id"), original.value("answer_id"));
+    QCOMPARE(read().value("revision").toInt(), 3);
+    submit();
+    QTRY_COMPARE(files().size(), 2);
+    pane.setQualityPilotDirectory(QString());
+    QVERIFY(bar->isHidden());
+    submit();
+    QVERIFY(bar->isHidden());
+    QCOMPARE(files().size(), 2);
 }
 
 void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()

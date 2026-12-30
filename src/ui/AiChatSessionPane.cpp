@@ -9,6 +9,7 @@
 #include "runtime/AiSpecialistDelegator.h"
 #include "AiAgentService.h"
 #include "AiAgentTelemetryBar.h"
+#include "AiQualityBar.h"
 #include "AiPromptLibraryDialog.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
@@ -1099,6 +1100,9 @@ void AiChatSessionPane::setupUi()
     mChatView->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     connect(mChatView, &QTextBrowser::anchorClicked, this, &AiChatSessionPane::onAnchorClicked);
     root->addWidget(mChatView, 1);
+    mQualityBar = new AiQualityBar(container);
+    root->addWidget(mQualityBar);
+    setQualityPilotDirectory(qApp->property("aiQualityPilotPath").toString());
 
     // Visual drop zone banner (shown while dragging local files or folders over the chat)
     mDropHintLabel = new QLabel(
@@ -2505,8 +2509,14 @@ void AiChatSessionPane::onProjectTeamModeToggled(bool checked)
         : tr("Режим «Проектная команда» выключен: используется обычный одноагентный режим."));
 }
 
+void AiChatSessionPane::setQualityPilotDirectory(const QString &path)
+{
+    mQualityBar->setPilotDirectory(path);
+}
+
 void AiChatSessionPane::resetConversation()
 {
+    if (mQualityBar) mQualityBar->clearAnswer();
     mCurrentSessionId = AiSessionStore::generateSessionId();
     mCurrentSessionTitle.clear();
     mCurrentSessionCreatedAt = QDateTime::currentDateTime();
@@ -2999,6 +3009,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     if (sessionId == mCurrentSessionId) return;
 
     AiRuntimeTelemetry::instance().rotateSession(QStringLiteral("load_session"));
+    mQualityBar->clearAnswer();
     mLlmClient->abort();
     if (mCompactClient) mCompactClient->abort();
     if (mBgKbClient) mBgKbClient->abort();

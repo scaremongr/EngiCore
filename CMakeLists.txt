@@ -378,6 +378,7 @@ if(AICORE_BUILD_UI)
     set(AICORE_UI_HEADERS
         src/ui/AiCoreUi_global.h
         src/ui/AiAgentTelemetryBar.h
+        src/ui/AiQualityBar.h
         src/ui/AiArtifactPreviewPane.h
         src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
@@ -404,6 +405,7 @@ if(AICORE_BUILD_UI)
 
     set(AICORE_UI_SOURCES
         src/ui/AiAgentTelemetryBar.cpp
+        src/ui/AiQualityBar.cpp
         src/ui/AiArtifactPreviewPane.cpp
         src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp

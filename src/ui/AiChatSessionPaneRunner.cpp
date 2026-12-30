@@ -1,4 +1,5 @@
 #include "AiChatSessionPane.h"
+#include "AiQualityBar.h"
 #include "AiChatSessionPaneInternal.h"
 #include "AiDialogTheme.h"
 #include "runtime/AiAgentRunner.h"
@@ -1460,6 +1461,8 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
 
 void AiChatSessionPane::finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive)
 {
+    if (mActiveScheduleRunId.isEmpty())
+        mQualityBar->beginAnswer(aiRunDeliveryStatusToString(mLastDeliveryStatus));
     if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
         QStringList details;
         for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
@@ -4502,6 +4505,7 @@ void AiChatSessionPane::updateIdleStatusLabel()
 
 void AiChatSessionPane::setBusy(bool busy)
 {
+    if (busy && mQualityBar) mQualityBar->clearAnswer();
     const bool wasBusy = mBusy;
     mBusy = busy;
     mSendBtn->setEnabled(!busy);

@@ -36,6 +36,7 @@ class QDragMoveEvent;
 class QDropEvent;
 class QComboBox;
 class QFrame;
+class AiQualityBar;
 class QGridLayout;
 class QHBoxLayout;
 class QLabel;
@@ -113,6 +114,7 @@ public:
     void renameSessionTitle(const QString &newTitle);
     void stopExecution();
     void saveSessionNow();
+    void setQualityPilotDirectory(const QString &path);
     void scheduleSessionSave(int delayMs = 250);
     void applySharedSettings(const AiSettingsData &shared,
                              bool hasCustomSystemPrompt,
@@ -585,6 +587,7 @@ private:
 
     // Staging / Plan review bar
     QFrame *mDeliverablesBar = nullptr;
+    AiQualityBar *mQualityBar = nullptr;
     QVBoxLayout *mDeliverablesLayout = nullptr;
     QFrame *mStagingBar = nullptr;
     QLabel *mStagingLabel = nullptr;
