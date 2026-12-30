@@ -114,7 +114,21 @@ $id = ($json | ConvertFrom-Json).answer_id
 python -m qa.quality.watch --input "$demo\input" --out "$demo\report" --lookback 1
 ```
 
-Открыть `report\index.html`. Для изолированного AiEngineer задать `AICORE_SETTINGS_DIR` новым абсолютным каталогом и запустить `AiEngineer.exe --isolated-settings --local-pilot --quality-pilot`. Источник монитора тогда `<каталог>\quality`. Локальная отправка отдельной командой `python -m qa.quality.upload --input <каталог> --service <стендовый_writer>` требует разрешённой тестовой конфигурации. У встроенного VProject есть собственная асинхронная доставка.
+Открыть `report\index.html`.
+
+### Автономный режим `AiEngineer` (без VProject, PostgreSQL и Python)
+
+1. В `AiEngineer.exe` открыть `Сервис → Мониторинг качества и телеметрия (W7/W8)…` (`Ctrl+Shift+Q`) или нажать кнопку `📊 Качество: выкл.` в статус-баре.
+2. Указать локальную папку и включить чекбокс «Включить локальный мониторинг качества (W8) и телеметрии рантайма (W7)». По умолчанию сбор **выключен**. Тексты запросов, ответов и пути к документам не сохраняются.
+3. Данные накапливаются в `<папка>\<answer_id>.json` (с полями R2-01), `<папка>\runtime\daily_metrics.json` и `<папка>\runtime\anomalies.jsonl`.
+4. Из диалога доступны 4 готовых вопроса, фильтры по периоду/сборке/операции/причине, очистка просроченных записей (`purgeExpired`) и экспорт **CSV**, **JSON** (без UUID) и автономного **HTML-пакета** (`index.html`, `runtime.html`, `tasks.md`).
+5. Для CLI-сценариев:
+   - `python -m qa.quality.watch --input <папка> --out <отчёт> --runtime-test --lookback 7` — офлайн-отчёт с `runtime.html` и `dimensions.json`.
+   - `python -m qa.quality.upload --input <папка> --dry-run` — предпросмотр без подключения к БД.
+   - `python -m qa.quality.upload --input <папка> --service <стендовый_writer> --incremental` — инкрементальная выгрузка (состояние хранится в `<папка>\.upload_state`).
+   - Изолированный CLI-пилот: задать `AICORE_SETTINGS_DIR` новым абсолютным каталогом и запустить `AiEngineer.exe --isolated-settings --local-pilot --quality-pilot` (источник `<каталог>\quality`).
+
+У встроенного VProject есть собственная асинхронная доставка через `AiDbWorker`.
 
 На подготовленном стенде применить `qa/quality/outcomes.sql` владельцем с правами на схему. Образец GRANT и изоляции ролей находится в `tools/test_w7_telemetry_pg12.py`. В тестовой политике задать `{"telemetry":{"enabled":true,"environment":"test","feedback_enabled":true}}`. В GUI переключатель доступен при уже настроенной среде test. Для постоянного наблюдения использовать сервис PostgreSQL из отдельной конфигурации чтения без пароля в командной строке.
 
