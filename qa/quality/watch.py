@@ -1,5 +1,6 @@
 """Observe W8 feedback. No background service or external calls are installed on import."""
 import argparse
+import hashlib
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from html import escape
@@ -198,6 +199,13 @@ def publish(out, day, report, *, refresh=True):
 
 def update_index(out, stale=False):
     issues = history(out)
+    queue = []
+    for issue in issues:
+        key = [issue[k] for k in ("build_id", "reason", "after_success")]
+        ident = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
+        queue.append(dict(issue, id="W8-" + ident, state="needs_verification",
+                          check=review.DEFAULTS[issue["reason"]], evidence=f"days/{issue['last']}.json"))
+    monitor.save(out / "queue.json", json.dumps(queue, indent=2))
     monitor.save(out / "findings.json", json.dumps(issues, ensure_ascii=False, indent=2))
     monitor.save(out / "tasks.md", tasks(issues))
     monitor.save(out / "index.html", dashboard(days(out), issues, stale, (out / "runtime.html").exists()))
@@ -226,6 +234,19 @@ def collect(source, service, out, today, lookback):
 
 def run_once(source, service, out, lookback, ask=None, runtime=False):
     now = datetime.now(timezone.utc)
+    if source and source.resolve() == out.resolve():
+        return 1
+    scope = "file:" + str(source.resolve()) if source else "service:" + str(service)
+    fingerprint = hashlib.sha256(scope.encode()).hexdigest()
+    marker = out / "source.id"
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        with marker.open("x", encoding="ascii") as f:
+            f.write(fingerprint)
+    except FileExistsError:
+        if marker.read_text(encoding="ascii") != fingerprint:
+            print("Use a dedicated output directory for each source.", file=sys.stderr)
+            return 1
     try:
         status = collect(source, service, out, now.date(), lookback)
         if runtime:

@@ -1,6 +1,7 @@
 from datetime import date
 from pathlib import Path
 import tempfile
+import json
 import unittest
 
 from qa.quality import monitor, watch
@@ -20,16 +21,32 @@ class WatchTests(unittest.TestCase):
             issue, = watch.history(out)
             self.assertEqual(issue["days"], 1)
             self.assertEqual(issue["count"], 1)
+            task, = json.loads((out / "queue.json").read_text(encoding="utf8"))
+            self.assertEqual(task["state"], "needs_verification")
             self.assertNotIn(bad["answer_id"], (out / "index.html").read_text(encoding="utf8"))
             next_day = date(2026, 12, 31)
             watch.publish(out, next_day, monitor.analyze([dict(bad, day=next_day.isoformat())]))
             issue, = watch.history(out)
             self.assertEqual(issue["days"], 2)
+            second, = json.loads((out / "queue.json").read_text(encoding="utf8"))
+            self.assertEqual(second["id"], task["id"])
+            self.assertEqual(second["count"], 2)
             watch.publish(out, day, monitor.analyze([dict(bad, rating="positive", reason="none")]))
             issue, = watch.history(out)
             self.assertEqual(issue["days"], 1)
             self.assertEqual(issue["count"], 1)
             self.assertIn("2026-12-31", (out / "index.html").read_text(encoding="utf8"))
+
+    def test_no_mixing_of_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b, out = root / "a", root / "b", root / "out"
+            a.mkdir()
+            b.mkdir()
+            self.assertEqual(watch.run_once(a, None, out, 1), 2)
+            self.assertEqual(watch.run_once(b, None, out, 1), 1)
+            self.assertNotIn(str(a), (out / "source.id").read_text())
+            self.assertEqual(watch.run_once(a, None, out, 1), 2)
 
     def test_baseline_needs_data(self):
         with tempfile.TemporaryDirectory() as tmp:
