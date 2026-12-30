@@ -251,6 +251,7 @@ void AiAgentRunner::transitionTo(AiAgentRunState next,
     }
     if (isTerminalState(next) && mFinishedAtUtcMs == 0) {
         mFinishedAtUtcMs = nowUtcMs();
+        AiRuntimeTelemetry::instance().endRunUuid(mRunCtx.runId);
     }
     if (!isTerminalState(next) || next == AiAgentRunState::Completed) {
         emitEvent(kind, stepId, payload);
@@ -370,6 +371,7 @@ AiAgentCommandResult AiAgentRunner::start(quint64 expectedStateVersion, const QS
     }
 
     mStartedAtUtcMs = nowUtcMs();
+    AiRuntimeTelemetry::instance().beginRunUuid(mRunCtx.runId);
     const QString stepId = QStringLiteral("step_0");
     if (!refreshAndValidatePolicy(QStringLiteral("start"), stepId)) {
         return AiAgentCommandResult{false, QStringLiteral("policy_denied"), mLastError, mStateVersion, mState};

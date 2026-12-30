@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-W7-2 Interactive Live GUI PQA Runner (PQA-01, PQA-02, PQA-03, PQA-05).
+W7-2 Interactive Live GUI Smoke / Component Runner (NOT full PQA acceptance).
 
-Launches the real compiled AiEngineer.exe with full settings/workspace/MCP isolation:
-  - --isolated-settings
-  - AICORE_SETTINGS_DIR=<run>/isolated_settings  (INI-backed QSettings; zero HKCU writes)
-  - AICORE_WORKSPACE_DIR=<run>/isolated_workspace (seeded with synthetic B/KB/MB files)
-  - AICORE_MCP_PIPE_NAME=aicore-qa-isolated       (zero OS username leak)
-  - AICORE_TELEMETRY_PATH=<run>/telemetry/flight.jsonl
-  - AICORE_SKIP_FIRST_RUN=1
-  - Local loopback HTTP replay server (127.0.0.1:0) serving OpenAI-compatible SSE
+Preserves the fast isolated live-window smoke & component checks:
+  - settings/workspace/MCP isolation & zero HKCU mutation
+  - 1-turn loopback chat roundtrip
+  - idle UIA input latency probe
+  - preview pane button toggle
+  - HTTP 503 auto-retry recovery
+  - process restart persistence
 
-Drives ONLY the exact spawned PID via Windows UI Automation (qa/gui/uia_driver.ps1),
-checks real HKCU snapshot is unchanged, and writes a W7 evidence bundle.
+Full contract PQA-01/02/03/05 scenarios live in qa/gui/run_full_gui_pqa.py.
 """
 
 from __future__ import annotations
@@ -325,8 +323,9 @@ def main() -> int:
         )
         recs_after_1 = server.get_records()
         pqa01_ok = rc1 == 0 and send1.get("verified") is True and len(recs_after_1) >= 1
-        checks["PQA-01"] = {
+        checks["smoke_loopback_chat"] = {
             "status": "PASS" if pqa01_ok else "FAIL",
+            "scope": "smoke/component",
             "loopback_requests": len(recs_after_1),
             "uia_rc": rc1,
             "method": send1.get("method"),
@@ -335,9 +334,9 @@ def main() -> int:
             "screenshot": send1.get("after_screenshot"),
             "error": err1 or send1.get("error"),
         }
-        timeline.emit("scenario", "PQA-01", status=checks["PQA-01"]["status"], reqs=len(recs_after_1))
+        timeline.emit("smoke", "smoke_loopback_chat", status=checks["smoke_loopback_chat"]["status"], reqs=len(recs_after_1))
         if not pqa01_ok:
-            errors.append(f"PQA-01 failed: rc={rc1}, reqs={len(recs_after_1)}, err={err1 or send1.get('error')}")
+            errors.append(f"smoke_loopback_chat failed: rc={rc1}, reqs={len(recs_after_1)}, err={err1 or send1.get('error')}")
 
         # ── PQA-02: Live input latency & stall check ─────────────────────────
         rc2, lat2, err2 = run_uia_driver(
@@ -352,17 +351,18 @@ def main() -> int:
         p95_lat = float(lat2.get("p95_latency_ms") or lat2.get("p95_ms") or 0.0)
         stalls_600 = int(lat2.get("stalls_ge_600ms") or 0)
         pqa02_ok = rc2 == 0 and max_lat < 600.0 and stalls_600 == 0
-        checks["PQA-02"] = {
+        checks["smoke_idle_latency"] = {
             "status": "PASS" if pqa02_ok else "FAIL",
+            "scope": "smoke/component",
             "max_latency_ms": max_lat,
             "p95_latency_ms": p95_lat,
             "samples": lat2.get("sample_count") or lat2.get("samples"),
             "stalls_ge_600ms": stalls_600,
             "error": err2 or lat2.get("error"),
         }
-        timeline.emit("scenario", "PQA-02", status=checks["PQA-02"]["status"], max_ms=max_lat, stalls=stalls_600)
+        timeline.emit("smoke", "smoke_idle_latency", status=checks["smoke_idle_latency"]["status"], max_ms=max_lat, stalls=stalls_600)
         if not pqa02_ok:
-            errors.append(f"PQA-02 failed: max_ms={max_lat}, stalls_600={stalls_600}")
+            errors.append(f"smoke_idle_latency failed: max_ms={max_lat}, stalls_600={stalls_600}")
 
         # ── PQA-03: Live preview pane toggle open/hide/restore ───────────────
         rc3a, clk_open, _ = run_uia_driver(
@@ -402,17 +402,18 @@ def main() -> int:
             env=env,
         )
         pqa03_ok = rc3a == 0 and rc3b == 0 and rc3c == 0
-        checks["PQA-03"] = {
+        checks["smoke_preview_toggle"] = {
             "status": "PASS" if pqa03_ok else "FAIL",
+            "scope": "smoke/component",
             "open_rc": rc3a,
             "hide_rc": rc3b,
             "restore_rc": rc3c,
             "open_screenshot": clk_open.get("after_screenshot"),
             "restore_screenshot": clk_restore.get("after_screenshot"),
         }
-        timeline.emit("scenario", "PQA-03", status=checks["PQA-03"]["status"])
+        timeline.emit("smoke", "smoke_preview_toggle", status=checks["smoke_preview_toggle"]["status"])
         if not pqa03_ok:
-            errors.append(f"PQA-03 failed: open={rc3a}, hide={rc3b}, restore={rc3c}")
+            errors.append(f"smoke_preview_toggle failed: open={rc3a}, hide={rc3b}, restore={rc3c}")
 
         # ── PQA-05: Live transport error (503) auto-retry & SSE recovery ─────
         reqs_before_5 = len(server.get_records())
@@ -435,8 +436,9 @@ def main() -> int:
         reqs_after_5 = len(server.get_records())
         alive_after_5 = proc1.poll() is None
         pqa05_ok = alive_after_5 and rc5 == 0 and send5.get("verified") is True and (reqs_after_5 - reqs_before_5) >= 2
-        checks["PQA-05"] = {
+        checks["smoke_503_auto_retry"] = {
             "status": "PASS" if pqa05_ok else "FAIL",
+            "scope": "smoke/component",
             "alive_after_503": alive_after_5,
             "new_requests": reqs_after_5 - reqs_before_5,
             "auto_retry_detected": (reqs_after_5 - reqs_before_5) >= 2,
@@ -445,9 +447,9 @@ def main() -> int:
             "recovery_screenshot": send5.get("after_screenshot"),
             "error": err5 or send5.get("error"),
         }
-        timeline.emit("scenario", "PQA-05", status=checks["PQA-05"]["status"], new_reqs=reqs_after_5 - reqs_before_5)
+        timeline.emit("smoke", "smoke_503_auto_retry", status=checks["smoke_503_auto_retry"]["status"], new_reqs=reqs_after_5 - reqs_before_5)
         if not pqa05_ok:
-            errors.append(f"PQA-05 failed: alive={alive_after_5}, new_reqs={reqs_after_5 - reqs_before_5}, rc5={rc5}")
+            errors.append(f"smoke_503_auto_retry failed: alive={alive_after_5}, new_reqs={reqs_after_5 - reqs_before_5}, rc5={rc5}")
 
         # ── Clean shutdown #1 & Restart persistence #2 ───────────────────────
         term1 = terminate_process_cleanly(proc1)
@@ -498,7 +500,8 @@ def main() -> int:
 
     report = {
         "schema_version": 1,
-        "mode": "live-interactive-pqa",
+        "mode": "live-interactive-smoke",
+        "scope": "smoke/component (NOT full PQA-01..05 acceptance)",
         "status": overall,
         "exe_path": str(exe_path),
         "exe_sha256": sha256_file(exe_path),
@@ -521,7 +524,7 @@ def main() -> int:
             {
                 "schema_version": 1,
                 "qa_run_id": out_dir.name,
-                "scenario": "PQA-01,PQA-02,PQA-03,PQA-05",
+                "scenario": "live-interactive-smoke",
                 "repos": git_info,
                 "data_profile": "synthetic",
                 "started_at_utc": started_utc,

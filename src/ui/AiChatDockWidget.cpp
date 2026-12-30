@@ -1159,6 +1159,7 @@ void AiChatDockWidget::switchToPane(AiChatSessionPane *pane)
         if (prev->isDirty() && prev->hasUserMessages()) {
             prev->saveSessionNow();
         }
+        AiRuntimeTelemetry::instance().rotateSession(QStringLiteral("switch_pane"));
     }
 
     mActiveSessionId = pane->sessionId();

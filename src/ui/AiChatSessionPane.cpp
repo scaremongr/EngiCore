@@ -1,4 +1,5 @@
 #include "AiChatSessionPane.h"
+#include "AiRuntimeTelemetry.h"
 #include <algorithm>
 #include "AiChatSessionPaneInternal.h"
 #include "AiFileBoundaryPolicy.h"
@@ -2997,6 +2998,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     if (sessionId.isEmpty()) return;
     if (sessionId == mCurrentSessionId) return;
 
+    AiRuntimeTelemetry::instance().rotateSession(QStringLiteral("load_session"));
     mLlmClient->abort();
     if (mCompactClient) mCompactClient->abort();
     if (mBgKbClient) mBgKbClient->abort();

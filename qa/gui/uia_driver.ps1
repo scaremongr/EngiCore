@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect', 'send-chat')]
+    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect', 'send-chat', 'send-hotkey')]
     [string]$Action,
 
     [int]$TargetPid = 0,
@@ -474,10 +474,14 @@ function Find-ChildElement {
         if ($found) { return $found }
     }
     if ($AutoIdSuffix -or $SubName) {
-        $all = $Root.FindAll(
-            [System.Windows.Automation.TreeScope]::Descendants,
-            [System.Windows.Automation.Condition]::TrueCondition
-        )
+        try {
+            $all = $Root.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition
+            )
+        } catch {
+            return $null
+        }
         $dotSuffix = if ($AutoIdSuffix) { ".$AutoIdSuffix" } else { '' }
         for ($i = 0; $i -lt $all.Count; $i++) {
             $el = $all.Item($i)
@@ -1005,17 +1009,23 @@ switch ($Action) {
             $method = 'clipboard_paste'
         }
 
-        # Submit with Enter (fallback: click Send button)
-        if ($fgPid -eq [uint32]$TargetPid) {
-            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        } else {
-            $sendBtn = Find-ChildElement -Root $window -AutoId '' -AutoIdSuffix '' -Name 'Отправить' -SubName 'Отправить'
-            if ($sendBtn) {
-                $invObj = $null
-                if ($sendBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invObj)) {
+        # Submit strictly via UIA InvokePattern on ASCII AutomationIdSuffix 'aiSendBtn' first
+        # (100% immune to PS 5.1 UTF-8/CP1251 string issues and works even without foreground focus);
+        # fall back to SendKeys Enter only if button not found and TargetPid owns foreground.
+        $submitted = $false
+        $sendBtn = Find-ChildElement -Root $window -AutoId '' -AutoIdSuffix 'aiSendBtn' -Name '' -SubName ''
+        if ($sendBtn) {
+            $invObj = $null
+            if ($sendBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invObj)) {
+                try {
                     $invObj.Invoke()
-                }
+                    $submitted = $true
+                } catch {}
             }
+        }
+        if (-not $submitted -and $fgPid -eq [uint32]$TargetPid) {
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            $submitted = $true
         }
 
         $verified = $false
@@ -1058,5 +1068,34 @@ switch ($Action) {
             after_screenshot = $afterShot
             timestamp_utc = [DateTime]::UtcNow.ToString('o')
         }) -ExitCode $(if ($verified) { 0 } else { 1 })
+    }
+
+    'send-hotkey' {
+        [void][W7Win32Native]::ShowWindow($hwnd, 9)
+        [void][W7Win32Native]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 120
+        $fgHwnd = [W7Win32Native]::GetForegroundWindow()
+        $fgPid = [uint32]0
+        [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+        $sent = $false
+        if ($fgPid -eq [uint32]$TargetPid -and $InputText) {
+            [System.Windows.Forms.SendKeys]::SendWait($InputText)
+            Start-Sleep -Milliseconds 250
+            $sent = $true
+        }
+        $afterShot = $null
+        if ($OutDir) {
+            $afterShot = Capture-WindowScreenshot -Hwnd $hwnd -FilePath (Join-Path $OutDir ("{0}_after.png" -f $ScreenshotPrefix))
+        }
+        Emit-Result -Payload ([ordered]@{
+            status = if ($sent) { 'PASS' } else { 'FAIL' }
+            action = 'send-hotkey'
+            pid = $TargetPid
+            foreground_pid = [int]$fgPid
+            keys = $InputText
+            sent = $sent
+            after_screenshot = $afterShot
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
+        }) -ExitCode $(if ($sent) { 0 } else { 1 })
     }
 }

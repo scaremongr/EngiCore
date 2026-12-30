@@ -24,6 +24,9 @@ $Scenario = @($Scenario | ForEach-Object { $_ -split ',' } | ForEach-Object { $_
 foreach ($lv in $Level) {
     if ($validLevels -notcontains $lv) { throw "Invalid -Level '$lv'. Allowed: $($validLevels -join ', ')" }
 }
+foreach ($rlv in $RequireLevels) {
+    if ($validLevels -notcontains $rlv) { throw "Invalid -RequireLevels '$rlv'. Allowed: $($validLevels -join ', ')" }
+}
 $root = Split-Path -Parent $PSScriptRoot
 $runId = 'qa-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
 if (-not $OutDir) {
@@ -34,6 +37,7 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $startedUtc = [DateTime]::UtcNow.ToString('o')
 $allLevels = @('Contracts', 'Db', 'Replay', 'Evidence', 'QTest', 'Gui')
 $selectedLevels = if ($Level -contains 'All') { $allLevels } else { $Level }
+if ($RequireLevels -contains 'All') { $RequireLevels = $allLevels }
 
 $levelResults = [ordered]@{}
 $checks = New-Object 'System.Collections.Generic.List[object]'

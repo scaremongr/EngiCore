@@ -1039,6 +1039,7 @@ struct TelemetryState
                                   qint64 durationMs,
                                   const QJsonObject &dims)
     {
+        if (!ctx.remoteEnabled) return;
         const QString unit = allowOrDefault(rawUnit, allowedUnits(), QString());
         if (unit.isEmpty()) return;
 
@@ -1192,8 +1193,14 @@ void AiRuntimeTelemetry::startGuiWatchdog(int beatIntervalMs, int stallThreshold
 
     mBeatTimer = new QTimer(QCoreApplication::instance());
     mBeatTimer->setInterval(qBound(15, beatIntervalMs, 250));
-    QObject::connect(mBeatTimer, &QTimer::timeout, mBeatTimer, [this]() {
-        mLastBeatMs.store(watchdogClock().elapsed(), std::memory_order_relaxed);
+    auto lastPeriodicFlushMs = std::make_shared<qint64>(0);
+    QObject::connect(mBeatTimer, &QTimer::timeout, mBeatTimer, [this, lastPeriodicFlushMs]() {
+        const qint64 nowMs = watchdogClock().elapsed();
+        mLastBeatMs.store(nowMs, std::memory_order_relaxed);
+        if (nowMs - *lastPeriodicFlushMs >= 15000) {
+            *lastPeriodicFlushMs = nowMs;
+            flushPendingTelemetry(false);
+        }
     });
     mBeatTimer->start();
 
@@ -1676,6 +1683,8 @@ void AiRuntimeTelemetry::setTelemetryContext(const QJsonObject &ctxObj)
     }
     if (ctxObj.contains(QStringLiteral("remote_enabled"))) {
         next.remoteEnabled = ctxObj.value(QStringLiteral("remote_enabled")).toBool(false);
+    } else if (ctxObj.contains(QStringLiteral("enabled"))) {
+        next.remoteEnabled = ctxObj.value(QStringLiteral("enabled")).toBool(false);
     }
 
     if (st.ctx.remoteEnabled && !next.remoteEnabled) {
