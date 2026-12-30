@@ -393,6 +393,7 @@ AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
     : QWidget(parent)
 {
     setObjectName(QStringLiteral("aiArtifactPreviewPane"));
+    setAccessibleName(tr("Панель предпросмотра"));
     setMinimumWidth(320);
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(6, 6, 6, 6);
