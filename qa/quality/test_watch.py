@@ -42,6 +42,16 @@ class WatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 watch.publish(out, date(2026, 12, 29), monitor.analyze([example()]))
 
+    def test_admin_answers_are_grounded_in_current_week(self):
+        day = date(2026, 12, 30)
+        reports = {day: monitor.analyze([example(), example(rating="negative", reason="incorrect")])}
+        answers = watch.questions(reports)
+        self.assertIn("1 из 2", answers["coverage"])
+        self.assertIn("Неверный результат", answers["success"])
+        self.assertIn("Недостаточно", answers["trend"])
+        self.assertIn("Нет данных", watch.questions({})["success"])
+
+
     def test_mixed_rate_and_sensitive_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

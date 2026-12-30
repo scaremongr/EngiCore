@@ -109,11 +109,45 @@ def runtime_page(service, today):
 <tbody>{''.join(rows) or '<tr><td colspan="8">NO_DATA</td></tr>'}</tbody></table></html>"""
 
 
+def questions(reports):
+    last = max(reports, default=date.today())
+    week = [reports.get(last - timedelta(days=i), {}) for i in range(14)]
+    def total(window, field):
+        return sum(g[field] for d in window for g in d.get("groups", []))
+    now, previous = week[:7], week[7:]
+    rated = total(now, "rated")
+    n = total(now, "total")
+    reasons = defaultdict(int)
+    for d in now:
+        for f in d.get("findings", []):
+            if f["after_success"]:
+                reasons[monitor.REASONS[f["reason"]]] += f["count"]
+    coverage = (f"Оценено {rated} из {n} ответов. Без оценки осталось {n - rated}. "
+                f"Технических ошибок — {total(now, 'errors')}.")
+    success = ", ".join(f"{k} — {v}" for k, v in sorted(reasons.items(), key=lambda p: -p[1]))
+    trend = "Недостаточно данных для сравнения. Нужны две полные недели с оценками."
+    if rated and total(previous, "rated") and all(d.get("groups") for d in week):
+        def fraction(window):
+            neg, votes = total(window, "negative"), total(window, "rated")
+            return f"{neg} из {votes} ({monitor.pct(neg, votes)}%)"
+        trend = (f"Доля жалоб среди оценок за последние 7 дней — {fraction(now)}, "
+                 f"за предыдущие — {fraction(previous)}. Состав аудитории мог измениться.")
+    empty = "Нет данных за последние 7 дней."
+    return {"coverage": coverage if n else empty,
+            "success": (success or "Жалоб после успешной выдачи за неделю нет.") if n else empty,
+            "trend": trend}
+
+
 def dashboard(reports, issues, stale=False, runtime=False):
     last = max(reports) if reports else "—"
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     warning = '<p role="alert"><strong>Данные не обновились. Проверьте источник и доступ к нему.</strong></p>' if stale else ""
     rows = []
+    answers = questions(reports)
+    prompts = {"coverage": "Сколько ответов оценили?", "success": "Что не устроило после успешной выдачи?",
+               "trend": "Как изменилась доля жалоб?"}
+    controls = "".join(f'<details><summary>{prompt}</summary><p>{escape(answers[k])}</p></details>'
+                       for k, prompt in prompts.items())
     for day in sorted(reports, reverse=True):
         report = reports[day]
         if not report["groups"]:
@@ -135,6 +169,7 @@ body{{margin:4% auto;padding:0 4%;max-width:1100px;color:#173145;background:#f4f
 a{{color:#006463}}table{{width:100%;border-collapse:collapse;background:white}}div{{overflow-x:auto}}
 th,td{{padding:12px;text-align:left;border-bottom:1px solid #dae2ea}}th{{background:#16344a;color:white}}
 h1,h2{{line-height:1.2}}li{{padding:.35em 0}}small{{color:#48637a}}
+summary{{cursor:pointer;color:#006463;padding:.35em 0}}details p{{margin:.2em 1em}}
 </style><main><small>AiCore · Проверка {stamp} · Последний день в отчёте {last} UTC</small>{warning}
 <h1>Качество ответов инженерам</h1>
 {'<a href="runtime.html">Активность, версии и сбои за неделю</a>' if runtime else ''}
@@ -143,6 +178,7 @@ h1,h2{{line-height:1.2}}li{{padding:.35em 0}}small{{color:#48637a}}
 <div><table><thead><tr><th>Дата</th><th>Сборка</th><th>Ответов</th><th>Статус ошибки</th>
 <th>Оценено</th><th>Отрицательные</th><th>Из них после успеха</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div>
+<h2>Вопросы за неделю</h2>{controls}
 <h2>Что проверить</h2><ul>{notes or '<li>В выборке нет отрицательных оценок.</li>'}</ul>
 <p><a href="tasks.md">Задания для разработки</a> · <a href="findings.json">История сигналов</a> · <a href="review.md">Выбор проверок QA</a></p>
 <small>Количество оценок не равно количеству пользователей. Повтор причины может относиться к разным дефектам.</small></main></html>"""
