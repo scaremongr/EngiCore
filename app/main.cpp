@@ -66,7 +66,8 @@ int main(int argc, char *argv[])
         const QString seedIni = QDir(envSettingsDir).filePath(QStringLiteral("AiCore/AiAssistant.ini"));
         if (QFileInfo::exists(seedIni)) {
             QSettings src(seedIni, QSettings::IniFormat);
-            QSettings dst(QStringLiteral("AiCore"), QStringLiteral("AiAssistant"));
+            QSettings dst(QSettings::defaultFormat(), QSettings::UserScope,
+                          QStringLiteral("AiCore"), QStringLiteral("AiAssistant"));
             for (const QString &k : src.allKeys()) {
                 dst.setValue(k, src.value(k));
             }

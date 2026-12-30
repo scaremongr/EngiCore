@@ -17,6 +17,8 @@
 #include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSecurityAuditWidget.h"
+#include "AiStandaloneQualityMonitor.h"
+#include "AiStandaloneQualityWidget.h"
 #include "security/AiSecurityAuditCenter.h"
 #include "twin/AiProjectTwinSync.h"
 
@@ -72,6 +74,7 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     mService = new AiAgentService(this);
     mScheduler = new AiSchedulerManager(this);
     mService->setSchedulerManager(mScheduler);
+    mQualityMonitor = new AiStandaloneQualityMonitor(this);
 
     mBridge = new AiBridgeServer(mService, this);
     if (!AiPrivacyShield::isLocalPilotProfile()) {
@@ -87,6 +90,10 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     applyTheme();
 
     connect(mScheduler, &AiSchedulerManager::schedulesChanged,
+            this, &AiStandaloneMainWindow::updateStatusBarIndicators);
+    connect(mQualityMonitor, &AiStandaloneQualityMonitor::configChanged,
+            this, &AiStandaloneMainWindow::updateStatusBarIndicators);
+    connect(mQualityMonitor, &AiStandaloneQualityMonitor::dataChanged,
             this, &AiStandaloneMainWindow::updateStatusBarIndicators);
 
     mStatusRefreshTimer = new QTimer(this);
@@ -111,6 +118,7 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
 
 AiStandaloneMainWindow::~AiStandaloneMainWindow()
 {
+    if (mQualityMonitor) mQualityMonitor->shutdown();
     if (mScheduler) mScheduler->stop();
     if (mBridge) mBridge->stop();
     AiDwgEngine::shutdownServer();
@@ -210,7 +218,7 @@ void AiStandaloneMainWindow::setupCentralLayout()
     connect(mExplorer, &AiWorkspaceExplorer::rootFolderChanged,
             this, [this](const QString &folder) {
         const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
-        QSettings st(id.settingsOrg, id.settingsApp);
+        QSettings st(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
         st.setValue(QStringLiteral("standalone/workspace_folder"), folder);
         statusBar()->showMessage(tr("Рабочая папка: %1").arg(QDir::toNativeSeparators(folder)), 4000);
         updateStatusBarIndicators();
@@ -248,7 +256,7 @@ void AiStandaloneMainWindow::setPreviewVisible(bool visible)
     AiArtifactPreviewPane *pane = ensurePreviewPane();
     if (visible && pane->isHidden()) {
         const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
-        const int saved = QSettings(id.settingsOrg, id.settingsApp)
+        const int saved = QSettings(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp)
                               .value(QStringLiteral("standalone/preview_width"), 0).toInt();
         QList<int> sizes = mSplitter->sizes();
         pane->show();
@@ -427,6 +435,26 @@ AiIfc3dViewerWidget *AiStandaloneMainWindow::openIfc3dViewerTool(const QString &
     return mIfc3dViewerWidget;
 }
 
+AiStandaloneQualityWidget *AiStandaloneMainWindow::openQualityMonitorTool()
+{
+    if (!mQualityDialog) {
+        mQualityWidget = new AiStandaloneQualityWidget(mQualityMonitor);
+        mQualityDialog = createToolDialog(
+            QStringLiteral("aiStandaloneQualityDialog"),
+            tr("📊 Мониторинг качества и телеметрия (W7/W8)"),
+            mQualityWidget,
+            QSize(1060, 720));
+        mQualityWidget->applyTheme(AiStandaloneHostBridge::instance().isEffectiveDarkTheme());
+    } else if (mQualityWidget) {
+        mQualityWidget->refreshNow();
+    }
+    if (mQualityDialog->isMinimized()) mQualityDialog->showNormal();
+    mQualityDialog->show();
+    mQualityDialog->raise();
+    mQualityDialog->activateWindow();
+    return mQualityWidget;
+}
+
 void AiStandaloneMainWindow::setupMenus()
 {
     // ── Файл ────────────────────────────────────────────────────────────────
@@ -531,6 +559,12 @@ void AiStandaloneMainWindow::setupMenus()
         if (mChatDock) mChatDock->openSettings(1);
     });
     privacyAct->setObjectName(QStringLiteral("aiActionPrivacySettings"));
+
+    QAction *qualityAct = serviceMenu->addAction(tr("📊 Мониторинг качества и телеметрия (W7/W8)…"), this, [this]() {
+        openQualityMonitorTool();
+    });
+    qualityAct->setObjectName(QStringLiteral("aiActionStandaloneQuality"));
+    qualityAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+Q")));
 
     // ── Вид ─────────────────────────────────────────────────────────────────
     QMenu *viewMenu = menuBar()->addMenu(tr("&Вид"));
@@ -645,7 +679,7 @@ void AiStandaloneMainWindow::setupStatusBar()
         btn->setCursor(Qt::PointingHandCursor);
         btn->setToolTip(tip);
         btn->setStyleSheet(QStringLiteral(
-            "QPushButton { padding: 1px 8px; border-radius: 4px; font-size: 8.5pt; }"
+            "QPushButton { min-height: 20px; padding: 2px 8px; border-radius: 4px; font-size: 8.5pt; }"
             "QPushButton:hover { background-color: rgba(59, 130, 246, 0.16); }"));
         statusBar()->addPermanentWidget(btn);
         return btn;
@@ -673,6 +707,12 @@ void AiStandaloneMainWindow::setupStatusBar()
     mSecurityStatusBtn->setObjectName(QStringLiteral("aiSecurityStatusBtn"));
     connect(mSecurityStatusBtn, &QPushButton::clicked, this, [this]() {
         openSecurityAuditTool();
+    });
+
+    mQualityStatusBtn = makePill(tr("Локальный мониторинг качества и телеметрии (W7/W8) — Ctrl+Shift+Q"));
+    mQualityStatusBtn->setObjectName(QStringLiteral("aiQualityStatusBtn"));
+    connect(mQualityStatusBtn, &QPushButton::clicked, this, [this]() {
+        openQualityMonitorTool();
     });
 
     mDwgStatusBtn = makePill(tr("Нажмите для диагностики CAD/DWG-ядра (AiDwgCore и AutoCAD)"));
@@ -801,6 +841,23 @@ void AiStandaloneMainWindow::updateStatusBarIndicators()
         }
     }
 
+    if (mQualityStatusBtn && mQualityMonitor) {
+        if (!mQualityMonitor->isEnabled()) {
+            mQualityStatusBtn->setText(tr("📊 Качество: выкл."));
+            mQualityStatusBtn->setToolTip(tr("Локальный мониторинг W7/W8 выключен. Нажмите для настройки (Ctrl+Shift+Q)."));
+        } else {
+            const auto st = mQualityMonitor->deliveryStats();
+            mQualityStatusBtn->setText(tr("📊 W7/W8: +%1 / !%2")
+                                           .arg(st.accepted)
+                                           .arg(st.anomaliesSaved));
+            mQualityStatusBtn->setToolTip(
+                tr("Локальный мониторинг активен (%1)\nПринято оценок: %2 · Повторов: %3 · Батчей W7: %4 · Аномалий: %5\nНажмите для открытия сводки (Ctrl+Shift+Q).")
+                    .arg(QDir::toNativeSeparators(mQualityMonitor->directory()))
+                    .arg(st.accepted).arg(st.duplicates)
+                    .arg(st.metricsBatchesSaved).arg(st.anomaliesSaved));
+        }
+    }
+
     if (mDwgStatusBtn) {
         const QString coreExe = AiDwgEngine::findDwgCoreExe();
         if (!coreExe.isEmpty()) {
@@ -854,6 +911,9 @@ void AiStandaloneMainWindow::applyTheme()
     }
     if (mPreviewPane) {
         mPreviewPane->applyTheme(dark);
+    }
+    if (mQualityWidget) {
+        mQualityWidget->applyTheme(dark);
     }
 }
 
@@ -1022,7 +1082,7 @@ void AiStandaloneMainWindow::dropEvent(QDropEvent *event)
 void AiStandaloneMainWindow::restoreWindowState()
 {
     const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
-    QSettings st(id.settingsOrg, id.settingsApp);
+    QSettings st(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
 
     const QByteArray geom = st.value(QStringLiteral("standalone/window_geometry")).toByteArray();
     if (!geom.isEmpty()) restoreGeometry(geom);
@@ -1043,7 +1103,7 @@ void AiStandaloneMainWindow::restoreWindowState()
 void AiStandaloneMainWindow::saveWindowState()
 {
     const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
-    QSettings st(id.settingsOrg, id.settingsApp);
+    QSettings st(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
 
     st.setValue(QStringLiteral("standalone/window_geometry"), saveGeometry());
     if (mPreviewPane && !mPreviewPane->isHidden()) {
@@ -1076,11 +1136,13 @@ void AiStandaloneMainWindow::closeEvent(QCloseEvent *event)
         return;
     }
     saveWindowState();
+    if (mQualityMonitor) mQualityMonitor->shutdown();
     for (QDialog *dlg : {mChangeRegisterDialog.data(),
                          mSecurityAuditDialog.data(),
                          mKnowledgeBrowserDialog.data(),
                          mOfficeStudioDialog.data(),
-                         mIfc3dViewerDialog.data()}) {
+                         mIfc3dViewerDialog.data(),
+                         mQualityDialog.data()}) {
         if (dlg) dlg->close();
     }
     if (mScheduler) mScheduler->stop();

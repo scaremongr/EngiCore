@@ -26,6 +26,8 @@ class AiKnowledgeBrowserWidget;
 class AiOfficeStudioWidget;
 class AiSchedulerManager;
 class AiSecurityAuditWidget;
+class AiStandaloneQualityMonitor;
+class AiStandaloneQualityWidget;
 class AiWorkspaceExplorer;
 
 /// Independent desktop frontend for AiCore & AiCoreUi (zero VProject / DB dependency).
@@ -50,13 +52,17 @@ public:
     AiKnowledgeBrowserWidget *openKnowledgeBrowserTool();
     AiOfficeStudioWidget *openOfficeStudioTool(int initialTab = 0);
     AiIfc3dViewerWidget *openIfc3dViewerTool(const QString &ifcPath = QString());
+    AiStandaloneQualityWidget *openQualityMonitorTool();
+    AiStandaloneQualityMonitor *qualityMonitor() const { return mQualityMonitor; }
 
     QDialog *changeRegisterDialog() const { return mChangeRegisterDialog; }
     QDialog *securityAuditDialog() const { return mSecurityAuditDialog; }
     QDialog *knowledgeBrowserDialog() const { return mKnowledgeBrowserDialog; }
     QDialog *officeStudioDialog() const { return mOfficeStudioDialog; }
     QDialog *ifc3dViewerDialog() const { return mIfc3dViewerDialog; }
+    QDialog *qualityMonitorDialog() const { return mQualityDialog; }
     QPushButton *twinStatusButton() const { return mTwinStatusBtn; }
+    QPushButton *qualityStatusButton() const { return mQualityStatusBtn; }
 
     /// Live preview is the third splitter pane, created on the first artifact or explicit request.
     AiArtifactPreviewPane *previewPane() const { return mPreviewPane; }
@@ -109,12 +115,15 @@ private:
     AiKnowledgeBrowserWidget *mKnowledgeBrowserWidget = nullptr;
     AiOfficeStudioWidget *mOfficeStudioWidget = nullptr;
     AiIfc3dViewerWidget *mIfc3dViewerWidget = nullptr;
+    AiStandaloneQualityMonitor *mQualityMonitor = nullptr;
+    AiStandaloneQualityWidget *mQualityWidget = nullptr;
 
     QPointer<QDialog> mChangeRegisterDialog;
     QPointer<QDialog> mSecurityAuditDialog;
     QPointer<QDialog> mKnowledgeBrowserDialog;
     QPointer<QDialog> mOfficeStudioDialog;
     QPointer<QDialog> mIfc3dViewerDialog;
+    QPointer<QDialog> mQualityDialog;
 
     QAction *mToggleExplorerAct = nullptr;
     QAction *mTogglePreviewAct = nullptr;
@@ -124,6 +133,7 @@ private:
     QPushButton *mTwinStatusBtn = nullptr;
     QPushButton *mToolsStatusBtn = nullptr;
     QPushButton *mSecurityStatusBtn = nullptr;
+    QPushButton *mQualityStatusBtn = nullptr;
     QPushButton *mDwgStatusBtn = nullptr;
     QPushButton *mMcpStatusBtn = nullptr;
     QPushButton *mSchedStatusBtn = nullptr;

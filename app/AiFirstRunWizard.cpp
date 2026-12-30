@@ -49,7 +49,7 @@ constexpr auto kDemoFolder = "house_2f_pilot";
 QSettings hostSettings()
 {
     const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
-    return QSettings(id.settingsOrg, id.settingsApp);
+    return QSettings(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
 }
 
 bool isLocalServer(AiProviderType type)

@@ -1,18 +1,28 @@
 #include "AiArtifactPreviewPane.h"
+#include "AiChatDockWidget.h"
+#include "AiChatSessionPane.h"
 #include "AiDwgEngine.h"
 #include "AiFirstRunWizard.h"
 #include "AiHostBridge.h"
 #include "AiIfc3dViewerWidget.h"
+#include "AiQualityBar.h"
+#include "AiRuntimeTelemetry.h"
 #include "AiSettingsDialog.h"
 #include "AiStandaloneHostBridge.h"
 #include "AiStandaloneMainWindow.h"
+#include "AiStandaloneQualityMonitor.h"
+#include "AiStandaloneQualityWidget.h"
 #include "AiTestFixtures.h"
+#include "AiUiAuditKit.h"
 #include "AiWorkspaceExplorer.h"
 #include "engineering/AiStepExchange.h"
 
 #include <QAction>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDate>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -21,16 +31,20 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QPainter>
 #include <QPdfWriter>
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QSplitter>
+#include <QTabWidget>
+#include <QTableWidget>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTreeWidget>
+#include <QUuid>
 #include <QtTest>
 
 #include <cmath>
@@ -69,7 +83,7 @@ private:
 QSettings testSettings()
 {
     const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
-    return QSettings(id.settingsOrg, id.settingsApp);
+    return QSettings(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
 }
 
 /// Minimal Ollama look-alike: /api/tags and OpenAI-compatible /v1/chat/completions.
@@ -330,6 +344,7 @@ private slots:
     void testS603MeasureThreeD();
     void testS603ClashPipeThroughBeam();
     void testS603PreviewPaneStlLiveReload();
+    void testW8StandaloneQualityMonitoringUserJourneyAndVisualAudit();
 
 private:
     TestHost m_host;
@@ -441,7 +456,8 @@ void tst_AiWorkbenchUi::testS601WizardPersistsProfileStandardAndFolder()
     QVERIFY(wiz.selectCandidate(QStringLiteral("ollama_local")));
     QVERIFY(wiz.applyAndFinish(&err));
     QVERIFY(wiz.applyAndFinish(&err)); // repeated run updates the profile instead of duplicating it
-    QSettings st(m_host.appIdentity().settingsOrg, m_host.appIdentity().settingsApp);
+    QSettings st(QSettings::defaultFormat(), QSettings::UserScope,
+                 m_host.appIdentity().settingsOrg, m_host.appIdentity().settingsApp);
     int active = -1, helper = -1;
     const auto profiles = AiSettingsDialog::loadProfilesFromSettings(st, active, helper);
     QCOMPARE(profiles.size(), 1);
@@ -1033,6 +1049,313 @@ void tst_AiWorkbenchUi::testS603PreviewPaneStlLiveReload()
     emit viewer->sendClashToAgentRequested(QStringLiteral("clash"), QStringLiteral("/tmp/x.png"));
     QCOMPARE(prompt.count(), 1);
     QCOMPARE(prompt.first().at(0).toStringList().size(), 2);
+}
+
+void tst_AiWorkbenchUi::testW8StandaloneQualityMonitoringUserJourneyAndVisualAudit()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QSettings::Format prevFmt = QSettings::defaultFormat();
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.filePath(QStringLiteral("ini")));
+    auto restoreFmt = qScopeGuard([prevFmt]() { QSettings::setDefaultFormat(prevFmt); });
+
+    AiRuntimeTelemetry::instance().resetTelemetryStateForTests();
+    AiRuntimeTelemetry::instance().setLogFilePath(tmp.filePath(QStringLiteral("flight.jsonl")));
+
+    const QString demoWs = tmp.filePath(QStringLiteral("demo_workspace"));
+    QVERIFY(QDir().mkpath(demoWs));
+    QVERIFY(writeFile(QDir(demoWs).filePath(QStringLiteral("01_ПЗ_Раздел_АР.docx")), "stub"));
+    QVERIFY(writeFile(QDir(demoWs).filePath(QStringLiteral("02_План_этажа.dxf")), "stub"));
+    QVERIFY(writeFile(QDir(demoWs).filePath(QStringLiteral("03_Ведомость_объёмов.xlsx")), "stub"));
+
+    const QString qualityDir = tmp.filePath(QStringLiteral("quality_store"));
+    ScopedHost host(&AiStandaloneHostBridge::instance());
+    testSettings().clear();
+    testSettings().setValue(QStringLiteral("standalone/workspace_folder"), demoWs);
+    // Ensure light theme initially
+    AiStandaloneHostBridge::instance().setThemeMode(AiStandaloneHostBridge::LightTheme);
+
+    // 1. Default-off cold start: 0 snapshots written, bar stays hidden
+    {
+        AiStandaloneMainWindow win;
+        win.resize(1340, 860);
+        win.show();
+        QTest::qWait(40);
+
+        QVERIFY(win.qualityMonitor() != nullptr);
+        QVERIFY(!win.qualityMonitor()->isEnabled());
+        QVERIFY(win.qualityStatusButton() != nullptr);
+        QVERIFY(win.qualityStatusButton()->text().contains(QStringLiteral("выкл.")));
+
+        AiChatSessionPane *pane = win.chatDock()->activeSessionPane();
+        QVERIFY(pane != nullptr);
+        auto *bar = static_cast<AiQualityBar *>(pane->findChild<QFrame *>(QStringLiteral("aiQualityBar")));
+        QVERIFY(bar != nullptr);
+        bar->notifyTurnStarted();
+        bar->beginAnswer(QStringLiteral("answer"),
+                         QJsonObject{{QStringLiteral("operation_class"), QStringLiteral("dwg")}});
+        QVERIFY(bar->isHidden());
+        QVERIFY(!QDir(qualityDir).exists());
+
+        // 2. Open monitor dialog once for cold creation, then start watchdog across interactive journey
+        QTest::mouseClick(win.qualityStatusButton(), Qt::LeftButton);
+        QTest::qWait(40);
+        QDialog *dlg = win.qualityMonitorDialog();
+        QVERIFY(dlg && dlg->isVisible());
+
+        AiUiFreezeWatchdog watchdog(25);
+        watchdog.start();
+        auto stopWatchdog = qScopeGuard([&watchdog]() { watchdog.stop(); });
+
+        // Verify dismiss & interactive reopen stays responsive (<350ms)
+        dlg->close();
+        QTest::qWait(20);
+        QVERIFY(!dlg->isVisible());
+        QTest::mouseClick(win.qualityStatusButton(), Qt::LeftButton);
+        QTest::qWait(30);
+        QVERIFY(dlg->isVisible());
+
+        auto *enableCheck = dlg->findChild<QCheckBox *>(QStringLiteral("standaloneQualityEnableCheck"));
+        QVERIFY(enableCheck && !enableCheck->isChecked());
+        win.qualityMonitor()->setDirectory(qualityDir);
+        enableCheck->setChecked(true);
+        QTest::qWait(30);
+        QCOMPARE(AiQualitySink::current(), static_cast<AiQualitySink *>(win.qualityMonitor()));
+        QVERIFY(win.qualityMonitor()->isEnabled());
+
+        auto *goodBtn = bar->findChild<QPushButton *>(QStringLiteral("aiQualityGood"));
+        auto *badBtn = bar->findChild<QPushButton *>(QStringLiteral("aiQualityBad"));
+        auto *reasonCombo = bar->findChild<QComboBox *>(QStringLiteral("aiQualityReason"));
+        QVERIFY(goodBtn && badBtn && reasonCombo);
+
+        auto pickReason = [badBtn, reasonCombo](const QString &code) {
+            QTest::mouseClick(badBtn, Qt::LeftButton);
+            const int idx = reasonCombo->findData(code);
+            QVERIFY(idx > 0);
+            reasonCombo->setCurrentIndex(idx);
+            emit reasonCombo->activated(idx);
+            QTest::qWait(25);
+        };
+
+        // 3. Six-turn stateful workflow + W7 runtime telemetry events
+        // Turn 1: positive (dwg, verified_delivery)
+        bar->notifyTurnStarted();
+        bar->beginAnswer(QStringLiteral("verified_delivery"),
+                         QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+                                     {QStringLiteral("operation_class"), QStringLiteral("dwg")},
+                                     {QStringLiteral("verification_status"), QStringLiteral("verified")}});
+        QTest::qWait(25);
+        QVERIFY(bar->isVisible());
+        QTest::mouseClick(goodBtn, Qt::LeftButton);
+        QTest::qWait(25);
+
+        // Turn 2: negative 'incorrect' after success (pdf)
+        bar->notifyTurnStarted();
+        bar->beginAnswer(QStringLiteral("answer"),
+                         QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+                                     {QStringLiteral("operation_class"), QStringLiteral("pdf")},
+                                     {QStringLiteral("verification_status"), QStringLiteral("unverified")}});
+        QTest::qWait(25);
+        pickReason(QStringLiteral("incorrect"));
+
+        // Turn 3: negative 'missing_files' then revise to positive (word)
+        bar->notifyTurnStarted();
+        bar->beginAnswer(QStringLiteral("answer"),
+                         QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+                                     {QStringLiteral("operation_class"), QStringLiteral("word")},
+                                     {QStringLiteral("verification_status"), QStringLiteral("verified")}});
+        QTest::qWait(25);
+        pickReason(QStringLiteral("missing_files"));
+        QTest::mouseClick(goodBtn, Qt::LeftButton);
+        QTest::qWait(25);
+
+        // Turn 4: negative 'slow' (excel)
+        bar->notifyTurnStarted();
+        bar->beginAnswer(QStringLiteral("answer"),
+                         QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("legacy_chat")},
+                                     {QStringLiteral("operation_class"), QStringLiteral("excel")},
+                                     {QStringLiteral("verification_status"), QStringLiteral("not_applicable")}});
+        QTest::qWait(25);
+        pickReason(QStringLiteral("slow"));
+
+        // Turn 5: unrated (chat_only)
+        bar->notifyTurnStarted();
+        bar->beginAnswer(QStringLiteral("answer"),
+                         QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+                                     {QStringLiteral("operation_class"), QStringLiteral("chat_only")},
+                                     {QStringLiteral("verification_status"), QStringLiteral("not_applicable")}});
+        QTest::qWait(25);
+
+        // Turn 6: W7 tool failure + metrics deltas + GUI stall + forced flush
+        AiRuntimeTelemetry::instance().recordToolExecution(
+            QStringLiteral("build_dwg"), 180, false, false, true,
+            QStringLiteral("dwg_core_failed"), QStringLiteral("synthetic standalone error"));
+        AiRuntimeTelemetry::instance().recordMetricsDelta(
+            QStringLiteral("turn"), QStringLiteral("completed"), 650,
+            QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")}});
+        AiRuntimeTelemetry::instance().recordMetricsDelta(
+            QStringLiteral("tool_attempt"), QStringLiteral("technical_failed"), 180,
+            QJsonObject{{QStringLiteral("tool_name"), QStringLiteral("build_dwg")}});
+        AiRuntimeTelemetry::instance().recordGuiStall(650, QStringLiteral("dwg_render"));
+        AiRuntimeTelemetry::instance().flushPendingTelemetry(true);
+        QTest::qWait(60);
+
+        // Verify dashboard KPIs, guided questions, operation filter, exports & purge
+        auto *widget = dlg->findChild<AiStandaloneQualityWidget *>();
+        QVERIFY(widget != nullptr);
+        widget->refreshNow();
+        QTest::qWait(30);
+
+        const AiStandaloneQualityDashboard d = win.qualityMonitor()->queryDashboard({});
+        QCOMPARE(d.totalAnswers, 5LL);
+        QCOMPARE(d.positiveAnswers, 2LL);
+        QCOMPARE(d.negativeAnswers, 2LL);
+        QCOMPARE(d.unratedAnswers, 1LL);
+        QCOMPARE(d.negativeAfterSuccess, 2LL);
+        QVERIFY(d.smallSample);
+        QVERIFY(d.toolAttempts >= 1);
+        QVERIFY(d.technicalFailed >= 1);
+        QVERIFY(d.guiStalls >= 1);
+        QVERIFY(d.anomalyCount >= 1);
+        QCOMPARE(d.complaintRows.size(), 2);
+
+        // Verify expanding combo policies across entire standalone quality widget
+        for (QComboBox *cb : widget->findChildren<QComboBox *>()) {
+            QVERIFY2(cb->sizePolicy().horizontalPolicy() == QSizePolicy::Expanding,
+                     qPrintable(cb->objectName()));
+            QCOMPARE(cb->sizeAdjustPolicy(), QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        }
+
+        // Cycle all 4 guided questions
+        auto *qCombo = widget->findChild<QComboBox *>(QStringLiteral("standaloneQualityQuestionCombo"));
+        auto *qAns = widget->findChild<QLabel *>(QStringLiteral("standaloneQualityQuestionAnswer"));
+        QVERIFY(qCombo && qAns);
+        QCOMPARE(qCombo->count(), 4);
+        for (int qi = 0; qi < 4; ++qi) {
+            qCombo->setCurrentIndex(qi);
+            QTest::qWait(10);
+            QVERIFY2(!qAns->text().trimmed().isEmpty(), qPrintable(QString::number(qi)));
+        }
+
+        // Test operation filter ("pdf")
+        AiStandaloneQualityFilter pdfFlt;
+        pdfFlt.operationClass = QStringLiteral("pdf");
+        const AiStandaloneQualityDashboard pdfDash = win.qualityMonitor()->queryDashboard(pdfFlt);
+        QCOMPARE(pdfDash.totalAnswers, 1LL);
+        QCOMPARE(pdfDash.negativeAnswers, 1LL);
+
+        // Export CSV, JSON (check zero answer_id UUID leaks!), and HTML bundle
+        const QString csvPath = tmp.filePath(QStringLiteral("export.csv"));
+        const QString jsonPath = tmp.filePath(QStringLiteral("export.json"));
+        const QString htmlDir = tmp.filePath(QStringLiteral("html_bundle"));
+        QString err;
+        QVERIFY2(win.qualityMonitor()->exportReport({}, csvPath, AiStandaloneQualityMonitor::ExportFormat::CsvAggregates, &err), qPrintable(err));
+        QVERIFY2(win.qualityMonitor()->exportReport({}, jsonPath, AiStandaloneQualityMonitor::ExportFormat::JsonAggregates, &err), qPrintable(err));
+        QVERIFY2(win.qualityMonitor()->exportReport({}, htmlDir, AiStandaloneQualityMonitor::ExportFormat::HtmlBundle, &err), qPrintable(err));
+
+        QFile jf(jsonPath);
+        QVERIFY(jf.open(QIODevice::ReadOnly));
+        const QString jsonText = QString::fromUtf8(jf.readAll());
+        static const QRegularExpression kUuidRe(QStringLiteral("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"));
+        QVERIFY2(!kUuidRe.match(jsonText).hasMatch(), "Exported JSON must not leak answer_id UUIDs");
+        QFile cf(csvPath);
+        QVERIFY(cf.open(QIODevice::ReadOnly));
+        QVERIFY2(!kUuidRe.match(QString::fromUtf8(cf.readAll())).hasMatch(), "Exported CSV must not leak answer_id UUIDs");
+        QVERIFY(QFileInfo(QDir(htmlDir).filePath(QStringLiteral("index.html"))).size() > 100);
+        QVERIFY(QFileInfo(QDir(htmlDir).filePath(QStringLiteral("runtime.html"))).size() > 100);
+        QVERIFY(QFileInfo(QDir(htmlDir).filePath(QStringLiteral("tasks.md"))).size() > 20);
+
+        // Seed expired snapshot (120 days old) and verify purgeExpired() deletes only the expired one
+        const QString expiredId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString expiredPath = QDir(qualityDir).filePath(expiredId + QStringLiteral(".json"));
+        const QJsonObject expiredObj{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("answer_id"), expiredId},
+            {QStringLiteral("revision"), 1},
+            {QStringLiteral("day"), QDateTime::currentDateTimeUtc().date().addDays(-120).toString(Qt::ISODate)},
+            {QStringLiteral("build_id"), QStringLiteral("old-build")},
+            {QStringLiteral("delivery"), QStringLiteral("answer")},
+            {QStringLiteral("rating"), QStringLiteral("unrated")},
+            {QStringLiteral("reason"), QStringLiteral("none")}
+        };
+        QVERIFY(writeFile(expiredPath, QJsonDocument(expiredObj).toJson(QJsonDocument::Compact)));
+        QCOMPARE(win.qualityMonitor()->purgeExpired(), 1);
+        QVERIFY(!QFileInfo::exists(expiredPath));
+        QCOMPARE(win.qualityMonitor()->queryDashboard({}).totalAnswers, 5LL);
+
+        // Stop watchdog BEFORE synchronous screenshot capture / pixel uniformity checks
+        const qint64 maxStall = watchdog.stop();
+        QVERIFY2(maxStall < 350,
+                 qPrintable(QStringLiteral("GUI stall detected during interactive W8 journey: %1ms").arg(maxStall)));
+
+        // Capture Light/Dark multi-size screenshots + geometry lint
+        const AiUiLintReport mainLint = AiUiGeometryLinter::auditWidget(&win, QStringLiteral("standalone_w8_main_bar_light"));
+        QVERIFY2(mainLint.ok, qPrintable(mainLint.summary()));
+        AiUiScreenshotRecorder::capture(&win, QStringLiteral("standalone_w8_main_bar_light"), mainLint);
+
+        for (bool dark : {false, true}) {
+            AiStandaloneHostBridge::instance().setThemeMode(
+                dark ? AiStandaloneHostBridge::DarkTheme : AiStandaloneHostBridge::LightTheme);
+            QTest::qWait(30);
+            for (const QSize sz : {QSize(760, 540), QSize(1080, 740)}) {
+                dlg->resize(sz);
+                dlg->show();
+                QTest::qWait(40);
+                const QString name = QStringLiteral("standalone_w8_quality_%1x%2_%3")
+                                         .arg(sz.width()).arg(sz.height())
+                                         .arg(dark ? QStringLiteral("dark") : QStringLiteral("light"));
+                const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(dlg, name);
+                QVERIFY2(lint.ok, qPrintable(lint.summary()));
+                AiUiScreenshotRecorder::capture(dlg, name, lint);
+            }
+        }
+        AiStandaloneHostBridge::instance().setThemeMode(AiStandaloneHostBridge::LightTheme);
+
+        // Dismiss dialog & close window (test restart persistence next)
+        dlg->close();
+        win.close();
+    }
+
+    // 4. Restart persistence: new main window restores enabled state & counts without opening dialog
+    {
+        AiStandaloneMainWindow win2;
+        win2.resize(1160, 720);
+        win2.show();
+        QTest::qWait(40);
+        QVERIFY(win2.qualityMonitor()->isEnabled());
+        QCOMPARE(QDir::cleanPath(win2.qualityMonitor()->directory()), QDir::cleanPath(qualityDir));
+        QCOMPARE(win2.qualityMonitor()->queryDashboard({}).totalAnswers, 5LL);
+
+        // Reopen via menu action aiActionStandaloneQuality
+        auto *act = win2.findChild<QAction *>(QStringLiteral("aiActionStandaloneQuality"));
+        QVERIFY(act != nullptr);
+        act->trigger();
+        QTest::qWait(30);
+        QVERIFY(win2.qualityMonitorDialog() && win2.qualityMonitorDialog()->isVisible());
+
+        // Mid-turn disable drops bar and increments contextDropped
+        AiChatSessionPane *pane2 = win2.chatDock()->activeSessionPane();
+        auto *bar2 = static_cast<AiQualityBar *>(pane2->findChild<QFrame *>(QStringLiteral("aiQualityBar")));
+        QVERIFY(bar2 != nullptr);
+        bar2->notifyTurnStarted();
+        win2.qualityMonitor()->setEnabled(false);
+        QTest::qWait(20);
+        bar2->beginAnswer(QStringLiteral("answer"), {});
+        QVERIFY(bar2->isHidden());
+
+        // Also verify context drop when re-enabled mid-turn (new generation)
+        win2.qualityMonitor()->setEnabled(true);
+        bar2->notifyTurnStarted();
+        win2.qualityMonitor()->setDirectory(tmp.filePath(QStringLiteral("quality_store_2")));
+        bar2->beginAnswer(QStringLiteral("answer"), {});
+        QVERIFY(bar2->isHidden());
+        QVERIFY(win2.qualityMonitor()->deliveryStats().contextDropped >= 1);
+
+        win2.close();
+    }
+
+    AiRuntimeTelemetry::instance().resetTelemetryStateForTests();
 }
 
 QTEST_MAIN(tst_AiWorkbenchUi)

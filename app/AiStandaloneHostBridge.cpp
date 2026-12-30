@@ -55,7 +55,7 @@ AiStandaloneHostBridge::AiStandaloneHostBridge(QObject *parent)
     : QObject(parent)
 {
     const AiHostAppIdentity id = appIdentity();
-    QSettings st(id.settingsOrg, id.settingsApp);
+    QSettings st(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
     mThemeMode = qBound(0, st.value(QStringLiteral("ui/theme_mode"), 0).toInt(), 2);
 }
 
@@ -122,7 +122,7 @@ void AiStandaloneHostBridge::setThemeMode(int mode)
     mThemeMode = clamped;
 
     const AiHostAppIdentity id = appIdentity();
-    QSettings st(id.settingsOrg, id.settingsApp);
+    QSettings st(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
     st.setValue(QStringLiteral("ui/theme_mode"), mThemeMode);
 
     applyApplicationPalette();

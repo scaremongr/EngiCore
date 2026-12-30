@@ -25,6 +25,7 @@ const char *aiCoreUiBuildRevision()
 #include <QJsonDocument>
 #include <QLabel>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QUuid>
 
@@ -162,30 +163,45 @@ void AiQualityBar::beginAnswer(const QString &delivery, const QJsonObject &turnD
     } else {
         setToolTip(tr("Оценка хранится в локальном каталоге пилота."));
     }
+    const QString propBuild = QCoreApplication::instance()->property("aiQualityBuild").toString().trimmed();
+    static const QRegularExpression kDimRe(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"));
+    const QString fallbackBuild = (!propBuild.isEmpty() && kDimRe.match(propBuild.left(64)).hasMatch())
+        ? propBuild.left(64)
+        : QStringLiteral("standalone-%1").arg(QLatin1String(aiCoreUiBuildRevision())).left(64);
     mSnapshot = QJsonObject{
         {"schema_version", 1},
         {"answer_id", QUuid::createUuid().toString(QUuid::WithoutBraces)},
         {"revision", 0},
         {"day", QDateTime::currentDateTimeUtc().date().toString(Qt::ISODate)},
-        {"build_id", QCoreApplication::instance()->property("aiQualityBuild").toString().isEmpty()
-            ? QStringLiteral("unknown") : QCoreApplication::instance()->property("aiQualityBuild").toString()},
+        {"build_id", fallbackBuild},
         {"delivery", delivery}
     };
     if (mHost) {
         mSnapshot["build_id"] = mHost->buildId();
-        static const QStringList kAllowedDims = {
-            QStringLiteral("aicore_build_id"), QStringLiteral("dwg_build_id"),
-            QStringLiteral("app_version"), QStringLiteral("aicore_version"),
-            QStringLiteral("dwg_core_version"), QStringLiteral("runner_type"),
-            QStringLiteral("operation_class"), QStringLiteral("provider_type"),
-            QStringLiteral("verification_status")
-        };
-        const QJsonObject hostMeta = mHost->metadata();
-        for (const QString &k : kAllowedDims) {
-            const QString val = turnDims.contains(k) ? turnDims.value(k).toString().trimmed()
-                                                     : hostMeta.value(k).toString().trimmed();
-            if (!val.isEmpty()) mSnapshot[k] = val;
+    }
+    static const QStringList kAllowedDims = {
+        QStringLiteral("aicore_build_id"), QStringLiteral("dwg_build_id"),
+        QStringLiteral("app_version"), QStringLiteral("aicore_version"),
+        QStringLiteral("dwg_core_version"), QStringLiteral("runner_type"),
+        QStringLiteral("operation_class"), QStringLiteral("provider_type"),
+        QStringLiteral("verification_status")
+    };
+    static const QStringList kValidVerif = {
+        QStringLiteral("verified"), QStringLiteral("unverified"),
+        QStringLiteral("failed"), QStringLiteral("not_applicable"),
+        QStringLiteral("unknown")
+    };
+    const QJsonObject hostMeta = mHost ? mHost->metadata() : QJsonObject{};
+    for (const QString &k : kAllowedDims) {
+        QString val = turnDims.contains(k) ? turnDims.value(k).toString().trimmed()
+                                           : hostMeta.value(k).toString().trimmed();
+        if (val.isEmpty() && k == QLatin1String("aicore_build_id")) {
+            val = QStringLiteral("aicore-%1").arg(QLatin1String(aiCoreUiBuildRevision())).left(64);
         }
+        if (val.isEmpty()) continue;
+        if (!kDimRe.match(val).hasMatch()) continue;
+        if (k == QLatin1String("verification_status") && !kValidVerif.contains(val)) continue;
+        mSnapshot[k] = val;
     }
     record(QStringLiteral("unrated"), QStringLiteral("none"));
     if (!mSnapshot.isEmpty()) show();

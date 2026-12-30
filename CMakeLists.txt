@@ -503,6 +503,10 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
         app/AiWorkspaceExplorer.cpp
         app/AiFirstRunWizard.h
         app/AiFirstRunWizard.cpp
+        app/AiStandaloneQualityMonitor.h
+        app/AiStandaloneQualityMonitor.cpp
+        app/AiStandaloneQualityWidget.h
+        app/AiStandaloneQualityWidget.cpp
         app/AiStandaloneMainWindow.h
         app/AiStandaloneMainWindow.cpp
         app/main.cpp
@@ -792,6 +796,10 @@ if(AICORE_BUILD_TESTS)
             app/AiWorkspaceExplorer.cpp
             app/AiFirstRunWizard.h
             app/AiFirstRunWizard.cpp
+            app/AiStandaloneQualityMonitor.h
+            app/AiStandaloneQualityMonitor.cpp
+            app/AiStandaloneQualityWidget.h
+            app/AiStandaloneQualityWidget.cpp
             app/AiStandaloneMainWindow.h
             app/AiStandaloneMainWindow.cpp
         )
@@ -813,6 +821,10 @@ if(AICORE_BUILD_TESTS)
             app/AiWorkspaceExplorer.cpp
             app/AiFirstRunWizard.h
             app/AiFirstRunWizard.cpp
+            app/AiStandaloneQualityMonitor.h
+            app/AiStandaloneQualityMonitor.cpp
+            app/AiStandaloneQualityWidget.h
+            app/AiStandaloneQualityWidget.cpp
             app/AiStandaloneMainWindow.h
             app/AiStandaloneMainWindow.cpp
         )

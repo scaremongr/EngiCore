@@ -17,12 +17,16 @@ HEADERS += \
     AiStandaloneHostBridge.h \
     AiWorkspaceExplorer.h \
     AiFirstRunWizard.h \
+    AiStandaloneQualityMonitor.h \
+    AiStandaloneQualityWidget.h \
     AiStandaloneMainWindow.h
 
 SOURCES += \
     AiStandaloneHostBridge.cpp \
     AiWorkspaceExplorer.cpp \
     AiFirstRunWizard.cpp \
+    AiStandaloneQualityMonitor.cpp \
+    AiStandaloneQualityWidget.cpp \
     AiStandaloneMainWindow.cpp \
     main.cpp
 
