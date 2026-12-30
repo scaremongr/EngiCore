@@ -1358,12 +1358,10 @@ switch ($Action) {
             try { $selPat.Select() } catch { }
             Start-Sleep -Milliseconds 120
         }
-        # 2) Activate via direct PostMessage(WM_KEYDOWN/UP VK_RETURN) to popup HWND (triggers returnPressed/itemActivated)
+        # 2) Activate via direct PostVkChord(VK_RETURN) to popup HWND (triggers returnPressed/itemActivated)
         $targetClickHwnd = if ($popupHwnd -ne [IntPtr]::Zero) { $popupHwnd } else { $hwnd }
-        [void][W7Win32Native]::PostMessage($targetClickHwnd, 0x0100, [IntPtr]0x0D, [IntPtr]::Zero)
-        Start-Sleep -Milliseconds 40
-        [void][W7Win32Native]::PostMessage($targetClickHwnd, 0x0101, [IntPtr]0x0D, [IntPtr]::Zero)
-        Start-Sleep -Milliseconds 150
+        [void][W7Win32Native]::PostVkChord($targetClickHwnd, [uint16[]]@(), [uint16]0x0D)
+        Start-Sleep -Milliseconds 200
         # 3) Fallback direct PostClientClick (zero cursor movement)
         $clicked = [W7Win32Native]::PostClientClick($targetClickHwnd, $cx, $cy)
         Start-Sleep -Milliseconds 450
