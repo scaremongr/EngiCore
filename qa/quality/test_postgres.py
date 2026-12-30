@@ -2,12 +2,13 @@
 from pathlib import Path
 import json
 import os
+import time
 from unittest.mock import patch
 import unittest
 from datetime import date, datetime, timedelta, timezone
 
 from qa.db.test_pg_telemetry import DisposablePg12
-from qa.quality import monitor
+from qa.quality import monitor, watch
 from qa.quality.test_outcomes import example
 
 MIGRATION = Path(__file__).with_name("outcomes.sql")
@@ -391,6 +392,110 @@ class RoundTrip(unittest.TestCase):
                 pg.run_sql("SELECT to_regclass('public.v_ai_quality_dimensions_daily') IS NULL AND to_regclass('public.v_ai_feedback_changed_days') IS NULL").stdout.strip(),
                 "t",
             )
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_single_snapshot_late_revision_cursor_and_permission_loss(self):
+        pg = self._start_pg()
+        try:
+            pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            pg.run_sql("GRANT SELECT ON public.v_ai_feedback_changed_days TO w8_reader;")
+            service = pg.tmp_dir / "service.conf"
+            service.write_text(
+                f"[w8reader]\nhost=127.0.0.1\nport={pg.port}\nuser=w8_reader\ndbname=w7_telemetry_test\n",
+                encoding="ascii",
+            )
+            out = pg.tmp_dir / "watch_out"
+            today = datetime.now(timezone.utc).date()
+            old_day = today - timedelta(days=7)
+
+            # Insert answer on today - 7 days (positive, rev 1)
+            old_row = example(day=old_day.isoformat(), rating="positive", reason="none")
+            self.assertEqual(self._send(pg, old_row, user="w8_writer"), "accepted")
+
+            with patch.dict(os.environ, PGSERVICEFILE=str(service)):
+                # First run with lookback=2 writes cursor.json with server_now_utc; old_day is outside lookback
+                rc1 = watch.run_once(None, "w8reader", out, lookback=2)
+                self.assertEqual(rc1, 2)
+                self.assertEqual(watch.check_health(out)["status"], "NO_ANSWERS")
+                self.assertTrue((out / "cursor.json").exists())
+                cursor_1 = json.loads((out / "cursor.json").read_text(encoding="utf-8"))["server_now_utc"]
+                self.assertFalse((out / "days" / f"{old_day.isoformat()}.json").exists())
+
+                # Insert an answer on today so status becomes OBSERVED / HEALTHY
+                today_row = example(day=today.isoformat(), rating="positive", reason="none")
+                self.assertEqual(self._send(pg, today_row, user="w8_writer"), "accepted")
+                rc2 = watch.run_once(None, "w8reader", out, lookback=2)
+                self.assertEqual(rc2, 0)
+                self.assertEqual(watch.check_health(out)["status"], "HEALTHY")
+                cursor_before = json.loads((out / "cursor.json").read_text(encoding="utf-8"))["server_now_utc"]
+
+                # Late revision on today - 7 days (rev 2: negative / incorrect)
+                time.sleep(0.05)
+                late_rev = dict(old_row, revision=2, rating="negative", reason="incorrect")
+                self.assertEqual(self._send(pg, late_rev, user="w8_writer"), "accepted")
+
+                # Verify monitor.from_db_snapshot returns server_now_utc, changed_days, and days in one snapshot
+                snap = monitor.from_db_snapshot("w8reader", today - timedelta(days=1), today, cursor_utc=cursor_before)
+                self.assertIn("server_now_utc", snap)
+                self.assertIn(old_day, snap["changed_days"])
+                self.assertIn(old_day, snap["days"])
+                self.assertEqual(snap["days"][old_day]["findings"][0]["reason"], "incorrect")
+
+                # Second run_once with lookback=2 MUST pick up the late revision via server cursor
+                rc3 = watch.run_once(None, "w8reader", out, lookback=2)
+                self.assertEqual(rc3, 0)
+                old_day_path = out / "days" / f"{old_day.isoformat()}.json"
+                self.assertTrue(old_day_path.exists())
+                old_day_report = json.loads(old_day_path.read_text(encoding="utf-8"))
+                self.assertEqual(old_day_report["groups"][0]["negative"], 1)
+                self.assertEqual(old_day_report["findings"][0]["reason"], "incorrect")
+                findings = json.loads((out / "findings.json").read_text(encoding="utf-8"))
+                self.assertTrue(any(f["reason"] == "incorrect" and f["last"] == old_day.isoformat() for f in findings))
+                cursor_after = json.loads((out / "cursor.json").read_text(encoding="utf-8"))["server_now_utc"]
+                self.assertGreaterEqual(cursor_after, cursor_before)
+                self.assertGreaterEqual(cursor_after, cursor_1)
+
+                # Permission loss mid-run -> rc=1, stale alert banner, ERROR status, ACCESS_ERROR health
+                pg.run_sql("REVOKE SELECT ON public.v_ai_task_metrics_daily FROM w8_reader;")
+                rc4 = watch.run_once(None, "w8reader", out, lookback=2)
+                self.assertEqual(rc4, 1)
+                self.assertIn("Данные не обновились", (out / "index.html").read_text(encoding="utf-8"))
+                last_check = json.loads((out / "last_check.json").read_text(encoding="utf-8"))
+                self.assertTrue(last_check["status"].startswith("ERROR "), last_check)
+                self.assertEqual(watch.check_health(out)["status"], "ACCESS_ERROR")
+                # Cursor must not be overwritten/corrupted on failed run
+                self.assertEqual(
+                    json.loads((out / "cursor.json").read_text(encoding="utf-8"))["server_now_utc"],
+                    cursor_after,
+                )
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_from_db_snapshot_legacy_schema_without_changed_days_view(self):
+        pg = self._start_pg()
+        try:
+            pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            pg.run_sql("DROP VIEW public.v_ai_feedback_changed_days;")
+            service = pg.tmp_dir / "service.conf"
+            service.write_text(
+                f"[w8reader]\nhost=127.0.0.1\nport={pg.port}\nuser=w8_reader\ndbname=w7_telemetry_test\n",
+                encoding="ascii",
+            )
+            today = datetime.now(timezone.utc).date()
+            row = example(day=today.isoformat(), rating="positive", reason="none")
+            self.assertEqual(self._send(pg, row, user="w8_writer"), "accepted")
+            with patch.dict(os.environ, PGSERVICEFILE=str(service)):
+                snap = monitor.from_db_snapshot(
+                    "w8reader",
+                    today,
+                    today,
+                    cursor_utc=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                )
+            self.assertEqual(snap["changed_days"], [])
+            self.assertEqual(snap["days"][today]["groups"][0]["total"], 1)
         finally:
             pg.stop_and_cleanup()
 

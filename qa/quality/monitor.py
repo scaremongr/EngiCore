@@ -1,7 +1,7 @@
 """W8. Daily engineering outcome reports from opt-in snapshots or PostgreSQL aggregates."""
 import argparse
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -283,6 +283,83 @@ def from_db(service, start, end):
                          WHERE day BETWEEN %s AND %s""", (start, end))
             return aggregate((dict(day=d.isoformat(), build_id=b, delivery=t, rating=r, reason=s), n)
                              for d, b, t, r, s, n in c)
+    finally:
+        conn.close()
+
+
+def _parse_utc(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        raise ValueError("invalid UTC cursor")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def from_db_snapshot(service, start, end, cursor_utc=None, max_lookback_days=31):
+    """Fetch [start, end] plus late-revised days in one REPEATABLE READ READ ONLY snapshot."""
+    import psycopg2
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", service):
+        raise ValueError("invalid service name")
+    if start > end:
+        raise ValueError("invalid date range")
+    if type(max_lookback_days) is not int or max_lookback_days < 0:
+        raise ValueError("invalid max_lookback_days")
+    cursor_dt = _parse_utc(cursor_utc)
+    conn = psycopg2.connect(service=service, connect_timeout=5)
+    try:
+        conn.set_session(readonly=True)
+        with conn, conn.cursor() as c:
+            c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            c.execute("SET LOCAL statement_timeout = '15s'")
+            c.execute("SELECT pg_catalog.now() AT TIME ZONE 'UTC'")
+            server_now = c.fetchone()[0]
+            if server_now.tzinfo is None:
+                server_now = server_now.replace(tzinfo=timezone.utc)
+            else:
+                server_now = server_now.astimezone(timezone.utc)
+            server_today = server_now.date()
+
+            changed_days = []
+            if cursor_dt is not None:
+                c.execute("SELECT pg_catalog.to_regclass('public.v_ai_feedback_changed_days') IS NOT NULL")
+                if bool(c.fetchone()[0]):
+                    cutoff = cursor_dt - timedelta(seconds=5)
+                    min_day = server_today - timedelta(days=max_lookback_days)
+                    c.execute(
+                        """SELECT day FROM public.v_ai_feedback_changed_days
+                           WHERE max_received_at >= %s
+                             AND day BETWEEN %s AND %s
+                           ORDER BY day""",
+                        (cutoff, min_day, server_today),
+                    )
+                    changed_days = [row[0] for row in c]
+
+            target_days = {start + timedelta(days=i) for i in range((end - start).days + 1)}
+            target_days.update(changed_days)
+            ordered_days = sorted(target_days)
+            by_day = {d: [] for d in ordered_days}
+            if ordered_days:
+                c.execute(
+                    """SELECT day, build_id, delivery, rating, reason, answers
+                       FROM public.v_ai_task_metrics_daily
+                       WHERE day = ANY(%s)""",
+                    (ordered_days,),
+                )
+                for d, b, t, r, s, n in c:
+                    by_day.setdefault(d, []).append(
+                        (dict(day=d.isoformat(), build_id=b, delivery=t, rating=r, reason=s), n)
+                    )
+            return {
+                "server_now_utc": server_now.isoformat(),
+                "days": {d: aggregate(by_day[d]) for d in ordered_days},
+                "changed_days": changed_days,
+            }
     finally:
         conn.close()
 

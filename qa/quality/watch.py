@@ -1,16 +1,198 @@
 """Observe W8 feedback. No background service or external calls are installed on import."""
 import argparse
-import hashlib
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 from html import escape
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 
 from qa.quality import monitor, review
+
+
+class DiskSpaceLow(RuntimeError):
+    """Raised when available disk space is below the configured safety threshold."""
+
+
+ACCESS_ERROR_TYPES = {
+    "InsufficientPrivilege",
+    "InvalidPassword",
+    "InvalidAuthorizationSpecification",
+    "OperationalError",
+    "PermissionError",
+}
+
+
+@contextmanager
+def acquire_writer_lock(out):
+    """Acquire an exclusive non-blocking lock on out/.watch.lock."""
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    lock_path = out / ".watch.lock"
+    fh = lock_path.open("a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BlockingIOError(f"writer lock already held: {lock_path}") from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise BlockingIOError(f"writer lock already held: {lock_path}") from exc
+        locked = True
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps({
+            "pid": os.getpid(),
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+        }).encode("utf-8"))
+        fh.flush()
+        yield lock_path
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def _cleanup_staging(out):
+    for entry in Path(out).glob(".staging_*"):
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        elif entry.exists() or entry.is_symlink():
+            entry.unlink(missing_ok=True)
+
+
+def _stage_and_publish(out, files, *, stale=False):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    staging = out / ".staging_next"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        manifest_files = {}
+        for name, content in files.items():
+            target = staging / name
+            raw = content.encode("utf-8")
+            target.write_bytes(raw)
+            manifest_files[name] = {
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+            }
+        manifest = {
+            "schema_version": 1,
+            "published_utc": datetime.now(timezone.utc).isoformat(),
+            "stale": bool(stale),
+            "files": manifest_files,
+        }
+        (staging / "publish_manifest.json").write_bytes(
+            json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+        )
+        # Validate every staged JSON file before replacing live outputs.
+        for name in list(files) + ["publish_manifest.json"]:
+            if name.endswith(".json"):
+                json.loads((staging / name).read_text(encoding="utf-8"))
+        for name in files:
+            os.replace(staging / name, out / name)
+        os.replace(staging / "publish_manifest.json", out / "publish_manifest.json")
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def prune_history(out, today, max_history_days=90):
+    if max_history_days is None or max_history_days < 0:
+        return []
+    cutoff = today - timedelta(days=max_history_days)
+    removed = []
+    for folder, suffix in ((Path(out) / "days", ".json"), (Path(out) / "budget", ".lock")):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob(f"????-??-??{suffix}")):
+            try:
+                day = date.fromisoformat(path.stem)
+            except ValueError:
+                continue
+            if day < cutoff:
+                path.unlink(missing_ok=True)
+                removed.append(path)
+    return removed
+
+
+def check_health(out, max_age_minutes=35):
+    """Evaluate collector health from out/last_check.json."""
+    out = Path(out)
+    path = out / "last_check.json"
+    now = datetime.now(timezone.utc)
+    if not path.is_file():
+        return {
+            "status": "COLLECTOR_STOPPED",
+            "reason": "missing_last_check",
+            "exit_code": 1,
+            "last_check_utc": None,
+            "age_minutes": None,
+            "collector_status": None,
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw_utc = data["utc"]
+        collector_status = data["status"]
+        if not isinstance(raw_utc, str) or not isinstance(collector_status, str):
+            raise ValueError("invalid last_check types")
+        ts = datetime.fromisoformat(raw_utc.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+    except Exception as exc:
+        return {
+            "status": "COLLECTOR_STOPPED",
+            "reason": "corrupt_last_check",
+            "detail": type(exc).__name__,
+            "exit_code": 1,
+            "last_check_utc": None,
+            "age_minutes": None,
+            "collector_status": None,
+        }
+    age_minutes = max(0.0, (now - ts).total_seconds() / 60.0)
+    base = {
+        "last_check_utc": ts.isoformat(),
+        "age_minutes": round(age_minutes, 2),
+        "collector_status": collector_status,
+    }
+    if age_minutes > max_age_minutes:
+        return dict(base, status="COLLECTOR_STOPPED", reason="stale", exit_code=1)
+    if collector_status.startswith("ERROR "):
+        err_type = collector_status.split(" ", 1)[1].strip()
+        if err_type in ACCESS_ERROR_TYPES:
+            return dict(base, status="ACCESS_ERROR", reason=err_type, exit_code=1)
+        return dict(base, status="COLLECTOR_ERROR", reason=err_type or "unknown_error", exit_code=1)
+    if collector_status == "NO_DATA":
+        return dict(base, status="NO_ANSWERS", reason="no_data", exit_code=2)
+    if collector_status == "OBSERVED":
+        return dict(base, status="HEALTHY", reason="ok", exit_code=0)
+    return dict(base, status="COLLECTOR_ERROR", reason="unexpected_status", exit_code=1)
 
 
 def validate_day(day, report):
@@ -110,33 +292,81 @@ def runtime_page(service, today):
 <tbody>{''.join(rows) or '<tr><td colspan="8">NO_DATA</td></tr>'}</tbody></table></html>"""
 
 
-def questions(reports):
-    last = max(reports, default=date.today())
-    week = [reports.get(last - timedelta(days=i), {}) for i in range(14)]
-    def total(window, field):
-        return sum(g[field] for d in window for g in d.get("groups", []))
-    now, previous = week[:7], week[7:]
-    rated = total(now, "rated")
-    n = total(now, "total")
+def compare_windows(reports, window_days=7, *, today=None):
+    """Compare two equal-length UTC windows without comparing unequal day counts."""
+    if type(window_days) is not int or window_days < 1:
+        raise ValueError("invalid window_days")
+    last = today if today is not None else max(reports, default=datetime.now(timezone.utc).date())
+    now_days = [last - timedelta(days=i) for i in range(window_days)]
+    prev_days = [last - timedelta(days=i) for i in range(window_days, 2 * window_days)]
+
+    def summarize(day_list):
+        observed = [d for d in day_list if reports.get(d, {}).get("groups")]
+        total = sum(g["total"] for d in day_list for g in reports.get(d, {}).get("groups", []))
+        rated = sum(g["rated"] for d in day_list for g in reports.get(d, {}).get("groups", []))
+        negative = sum(g["negative"] for d in day_list for g in reports.get(d, {}).get("groups", []))
+        errors = sum(g["errors"] for d in day_list for g in reports.get(d, {}).get("groups", []))
+        return {
+            "start": min(day_list).isoformat(),
+            "end": max(day_list).isoformat(),
+            "observed_days": len(observed),
+            "expected_days": window_days,
+            "total": total,
+            "rated": rated,
+            "negative": negative,
+            "errors": errors,
+            "negative_pct": monitor.pct(negative, rated),
+            "small_sample": rated < 10,
+        }
+
+    current = summarize(now_days)
+    previous = summarize(prev_days)
+    comparable = (
+        current["observed_days"] == window_days
+        and previous["observed_days"] == window_days
+        and current["rated"] > 0
+        and previous["rated"] > 0
+    )
+    small_sample = current["small_sample"] or (comparable and previous["small_sample"])
+    return {
+        "window_days": window_days,
+        "comparable": comparable,
+        "small_sample": small_sample,
+        "current": current,
+        "previous": previous,
+    }
+
+
+def questions(reports, today=None):
+    last = today if today is not None else max(reports, default=datetime.now(timezone.utc).date())
+    comp = compare_windows(reports, window_days=7, today=last)
+    cur = comp["current"]
+    prev = comp["previous"]
+    now = [reports.get(last - timedelta(days=i), {}) for i in range(7)]
+    rated = cur["rated"]
+    n = cur["total"]
     reasons = defaultdict(int)
     for d in now:
         for f in d.get("findings", []):
             if f["after_success"]:
                 reasons[monitor.REASONS[f["reason"]]] += f["count"]
+    small_note = " (малая выборка)" if cur["small_sample"] else ""
     coverage = (f"Оценено {rated} из {n} ответов. Без оценки осталось {n - rated}. "
-                f"Технических ошибок — {total(now, 'errors')}.")
+                f"Технических ошибок — {cur['errors']}.{small_note}")
     success = ", ".join(f"{k} — {v}" for k, v in sorted(reasons.items(), key=lambda p: -p[1]))
     trend = "Недостаточно данных для сравнения. Нужны две полные недели с оценками."
-    if rated and total(previous, "rated") and all(d.get("groups") for d in week):
-        def fraction(window):
-            neg, votes = total(window, "negative"), total(window, "rated")
-            return f"{neg} из {votes} ({monitor.pct(neg, votes)}%)"
-        trend = (f"Доля жалоб среди оценок за последние 7 дней — {fraction(now)}, "
-                 f"за предыдущие — {fraction(previous)}. Состав аудитории мог измениться.")
+    if comp["comparable"]:
+        trend_note = " (малая выборка)" if comp["small_sample"] else ""
+        trend = (f"Доля жалоб среди оценок за последние 7 дней — {cur['negative']} из {cur['rated']} ({cur['negative_pct']}%), "
+                 f"за предыдущие — {prev['negative']} из {prev['rated']} ({prev['negative_pct']}%)."
+                 f"{trend_note} Состав аудитории мог измениться.")
+    elif n and cur["small_sample"]:
+        trend += f" Оценено {rated} из {n} (малая выборка)."
     empty = "Нет данных за последние 7 дней."
     return {"coverage": coverage if n else empty,
             "success": (success or "Жалоб после успешной выдачи за неделю нет.") if n else empty,
-            "trend": trend}
+            "trend": trend,
+            "small_sample": comp["small_sample"]}
 
 
 def dashboard(reports, issues, stale=False, runtime=False):
@@ -197,7 +427,8 @@ def publish(out, day, report, *, refresh=True):
     return changed
 
 
-def update_index(out, stale=False):
+def update_index(out, stale=False, *, cursor=None):
+    out = Path(out)
     issues = history(out)
     queue = []
     for issue in issues:
@@ -205,71 +436,123 @@ def update_index(out, stale=False):
         ident = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
         queue.append(dict(issue, id="W8-" + ident, state="needs_verification",
                           check=review.DEFAULTS[issue["reason"]], evidence=f"days/{issue['last']}.json"))
-    monitor.save(out / "queue.json", json.dumps(queue, indent=2))
-    monitor.save(out / "findings.json", json.dumps(issues, ensure_ascii=False, indent=2))
-    monitor.save(out / "tasks.md", tasks(issues))
-    monitor.save(out / "index.html", dashboard(days(out), issues, stale, (out / "runtime.html").exists()))
+    files = {
+        "queue.json": json.dumps(queue, indent=2),
+        "findings.json": json.dumps(issues, ensure_ascii=False, indent=2),
+        "tasks.md": tasks(issues),
+        "index.html": dashboard(days(out), issues, stale, (out / "runtime.html").exists()),
+    }
+    if cursor is not None:
+        files["cursor.json"] = json.dumps({"server_now_utc": cursor}, ensure_ascii=False, indent=2)
+    _stage_and_publish(out, files, stale=stale)
 
 
-def collect(source, service, out, today, lookback):
+def _read_cursor(out):
+    cursor_path = Path(out) / "cursor.json"
+    if not cursor_path.is_file():
+        return None
+    try:
+        data = json.loads(cursor_path.read_text(encoding="utf-8"))
+        value = data.get("server_now_utc")
+        return value if isinstance(value, str) and value else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _collect_with_cursor(source, service, out, today, lookback):
     start = today - timedelta(days=lookback - 1)
-    by_day = defaultdict(list)
+    server_now_utc = None
     if source:
         if source.resolve() == out.resolve():
             raise ValueError("use separate folders")
+        by_day = defaultdict(list)
         for row in monitor.snapshots(source):
             d = date.fromisoformat(row["day"])
             if start <= d <= today:
                 by_day[d].append(row)
-    collected = {}
-    for i in range(lookback):
-        day = start + timedelta(days=i)
-        report = monitor.analyze(by_day[day]) if source else monitor.from_db(service, day, day)
-        collected[day] = report
-    for day, report in collected.items():
+        collected = {
+            start + timedelta(days=i): monitor.analyze(by_day[start + timedelta(days=i)])
+            for i in range(lookback)
+        }
+    else:
+        cursor_utc = _read_cursor(out)
+        snap = monitor.from_db_snapshot(service, start, today, cursor_utc=cursor_utc, max_lookback_days=31)
+        collected = snap["days"]
+        server_now_utc = snap["server_now_utc"]
+    for day, report in sorted(collected.items()):
         publish(out, day, report, refresh=False)
-    update_index(out)
-    return report["status"]
+    status = collected[today]["status"] if today in collected else "NO_DATA"
+    return status, server_now_utc
 
 
-def run_once(source, service, out, lookback, ask=None, runtime=False):
+def collect(source, service, out, today, lookback):
+    status, server_now_utc = _collect_with_cursor(source, service, out, today, lookback)
+    update_index(out, cursor=server_now_utc)
+    return status
+
+
+def run_once(source, service, out, lookback, ask=None, runtime=False, min_free_mb=50, max_history_days=90):
     now = datetime.now(timezone.utc)
+    out = Path(out)
     if source and source.resolve() == out.resolve():
         return 1
-    scope = "file:" + str(source.resolve()) if source else "service:" + str(service)
-    fingerprint = hashlib.sha256(scope.encode()).hexdigest()
-    marker = out / "source.id"
-    out.mkdir(parents=True, exist_ok=True)
     try:
-        with marker.open("x", encoding="ascii") as f:
-            f.write(fingerprint)
-    except FileExistsError:
-        if marker.read_text(encoding="ascii") != fingerprint:
-            print("Use a dedicated output directory for each source.", file=sys.stderr)
-            return 1
+        lock_ctx = acquire_writer_lock(out)
+        lock_ctx.__enter__()
+    except BlockingIOError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     try:
-        status = collect(source, service, out, now.date(), lookback)
-        if runtime:
-            try:
-                monitor.save(out / "runtime.html", runtime_page(service, now.date()))
-            except Exception:
-                monitor.save(out / "runtime.html", '<meta charset="utf-8">Телеметрия W7 недоступна')
-                raise
-            update_index(out)
-        review.run(out, ask)
-        rc = 0 if status == "OBSERVED" else 2
-    except Exception as exc:
-        status = "ERROR " + type(exc).__name__
-        rc = 1
-        if source and source.resolve() == out.resolve():
-            return rc
+        _cleanup_staging(out)
+        scope = "file:" + str(source.resolve()) if source else "service:" + str(service)
+        fingerprint = hashlib.sha256(scope.encode()).hexdigest()
+        marker = out / "source.id"
         try:
-            update_index(out, stale=True)
-        except (OSError, ValueError, TypeError, KeyError):
-            monitor.save(out / "index.html", dashboard({}, [], stale=True))
-    print(now.isoformat(), status, flush=True)
-    monitor.save(out / "last_check.json", json.dumps({"utc": now.isoformat(), "status": status}))
-    return rc
+            with marker.open("x", encoding="ascii") as f:
+                f.write(fingerprint)
+        except FileExistsError:
+            if marker.read_text(encoding="ascii") != fingerprint:
+                print("Use a dedicated output directory for each source.", file=sys.stderr)
+                return 1
+        disk_low = False
+        try:
+            free_bytes = shutil.disk_usage(out).free
+            if free_bytes < min_free_mb * 1024 * 1024:
+                raise DiskSpaceLow(f"free space below {min_free_mb} MB")
+            status, server_now_utc = _collect_with_cursor(source, service, out, now.date(), lookback)
+            prune_history(out, now.date(), max_history_days=max_history_days)
+            update_index(out, stale=False, cursor=server_now_utc)
+            if runtime:
+                try:
+                    monitor.save(out / "runtime.html", runtime_page(service, now.date()))
+                except Exception:
+                    monitor.save(out / "runtime.html", '<meta charset="utf-8">Телеметрия W7 недоступна')
+                    raise
+                update_index(out, stale=False, cursor=server_now_utc)
+            review.run(out, ask)
+            rc = 0 if status == "OBSERVED" else 2
+        except DiskSpaceLow as exc:
+            disk_low = True
+            status = "ERROR " + type(exc).__name__
+            rc = 1
+        except Exception as exc:
+            status = "ERROR " + type(exc).__name__
+            rc = 1
+            if source and source.resolve() == out.resolve():
+                return rc
+            try:
+                update_index(out, stale=True)
+            except (OSError, ValueError, TypeError, KeyError):
+                monitor.save(out / "index.html", dashboard({}, [], stale=True))
+        print(now.isoformat(), status, flush=True)
+        try:
+            monitor.save(out / "last_check.json", json.dumps({"utc": now.isoformat(), "status": status}))
+        except OSError:
+            if not disk_low:
+                raise
+        return rc
+    finally:
+        lock_ctx.__exit__(None, None, None)
 
 
 if __name__ == "__main__":
@@ -277,22 +560,47 @@ if __name__ == "__main__":
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--input", type=Path)
     src.add_argument("--service")
+    src.add_argument("--check-health", action="store_true")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--lookback", type=int, choices=range(1, 32), default=2)
     p.add_argument("--interval-minutes", type=int, default=0, help="zero for one pass")
     p.add_argument("--qa-port", type=int)
     p.add_argument("--qa-model")
     p.add_argument("--runtime-test", action="store_true")
+    p.add_argument("--max-age-minutes", type=float, default=35)
+    p.add_argument("--min-free-mb", type=float, default=50)
+    p.add_argument("--max-history-days", type=int, default=90)
     args = p.parse_args()
+    if args.check_health:
+        if args.runtime_test or args.qa_port is not None or args.qa_model is not None or args.interval_minutes != 0:
+            p.error("--check-health cannot be combined with collector flags")
+        if args.max_age_minutes < 0:
+            p.error("--max-age-minutes must be non-negative")
+        health = check_health(args.out, max_age_minutes=args.max_age_minutes)
+        print(json.dumps(health, ensure_ascii=False, indent=2))
+        sys.exit(health["exit_code"])
     if args.runtime_test and not args.service:
         p.error("--runtime-test requires --service")
     if (args.qa_port is None) != (args.qa_model is None):
         p.error("set both --qa-port and --qa-model")
+    if args.min_free_mb < 0:
+        p.error("--min-free-mb must be non-negative")
+    if args.max_history_days < 0:
+        p.error("--max-history-days must be non-negative")
     ask = review.loopback(args.qa_port, args.qa_model) if args.qa_port is not None else None
     if args.interval_minutes != 0 and args.interval_minutes < 5:
         p.error("minimum interval is 5 minutes")
     while True:
-        rc = run_once(args.input, args.service, args.out, args.lookback, ask, args.runtime_test)
+        rc = run_once(
+            args.input,
+            args.service,
+            args.out,
+            args.lookback,
+            ask,
+            args.runtime_test,
+            min_free_mb=args.min_free_mb,
+            max_history_days=args.max_history_days,
+        )
         if args.interval_minutes == 0:
             sys.exit(rc)
         time.sleep(60 * args.interval_minutes)
