@@ -271,6 +271,22 @@ def tasks(issues, annotations=None):
     return "\n".join(lines)
 
 
+def _render_runtime_html(rows, start, today, heading="Телеметрия стенда test",
+                         note="Счётчики W7 могут включать операции вне чата с оценками. По ним нельзя определить число пользователей.",
+                         app_col="VProject"):
+    rendered = [
+        "<tr>" + "".join(f"<td>{escape(str(x)) if x is not None else '—'}</td>" for x in row) + "</tr>"
+        for row in rows
+    ]
+    return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>Активность стенда</title>
+<style>body{{font:16px/1.5 system-ui;margin:4%;color:#16344a}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}</style>
+<a href="index.html">Отзывы</a><h1>{escape(heading)}</h1><p>{start} — {today} UTC. Прочерк означает отсутствие измерения.
+{escape(note)}</p>
+<table><thead><tr><th>Дата</th><th>{escape(app_col)}</th><th>AiCore</th><th>Ходы</th><th>Технические ошибки</th>
+<th>Наблюдение GUI, мс</th><th>Зависания</th><th>Потери</th></tr></thead>
+<tbody>{''.join(rendered) or '<tr><td colspan="8">NO_DATA</td></tr>'}</tbody></table></html>"""
+
+
 def runtime_page(service, today):
     import psycopg2
     start = today - timedelta(days=6)
@@ -288,17 +304,63 @@ def runtime_page(service, today):
                        FROM public.v_ai_runtime_metrics_daily
                        WHERE environment='test' AND bucket_date BETWEEN %s AND %s
                        GROUP BY 1,2,3 ORDER BY 1 DESC,2,3""", (start, today))
-            rows = ["<tr>" + "".join(f"<td>{escape(str(x)) if x is not None else '—'}</td>" for x in row)
-                    + "</tr>" for row in c]
+            rows = list(c)
     finally:
         conn.close()
-    return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>Активность стенда</title>
-<style>body{{font:16px/1.5 system-ui;margin:4%;color:#16344a}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}</style>
-<a href="index.html">Отзывы</a><h1>Телеметрия стенда test</h1><p>{start} — {today} UTC. Прочерк означает отсутствие измерения.
-Счётчики W7 могут включать операции вне чата с оценками. По ним нельзя определить число пользователей.</p>
-<table><thead><tr><th>Дата</th><th>VProject</th><th>AiCore</th><th>Ходы</th><th>Технические ошибки</th>
-<th>Наблюдение GUI, мс</th><th>Зависания</th><th>Потери</th></tr></thead>
-<tbody>{''.join(rows) or '<tr><td colspan="8">NO_DATA</td></tr>'}</tbody></table></html>"""
+    return _render_runtime_html(rows, start, today)
+
+
+def runtime_page_from_local(source, today):
+    start = today - timedelta(days=6)
+    entries = monitor.local_runtime_rows(Path(source), start, today)
+    buckets = {}
+    for e in entries:
+        key = (
+            e.get("bucket_date", ""),
+            e.get("build_id", "unknown"),
+            e.get("aicore_build_id", "unknown"),
+        )
+        acc = buckets.setdefault(key, {
+            "turns": 0,
+            "model_requests": 0,
+            "failed": 0,
+            "observed_ms": 0,
+            "stalls": 0,
+            "dropped": 0,
+        })
+        unit = e.get("unit", "")
+        completed = int(e.get("completed", 0) or 0)
+        failed = int(e.get("technical_failed", 0) or 0)
+        if unit == "turn":
+            acc["turns"] += completed
+        elif unit == "model_request":
+            acc["model_requests"] += completed
+        if unit in ("turn", "tool_attempt", "model_request"):
+            acc["failed"] += failed
+        if unit == "gui_observation":
+            acc["observed_ms"] += int(e.get("observed_ms", 0) or 0)
+            acc["stalls"] += int(e.get("stalls", 0) or 0)
+        if unit == "admission":
+            acc["dropped"] += int(e.get("dropped", 0) or 0)
+    rows = []
+    for (bday, build_id, aicore_build_id), acc in sorted(buckets.items(), reverse=True):
+        turns_val = acc["turns"] if acc["turns"] > 0 else (acc["model_requests"] or None)
+        rows.append((
+            bday,
+            build_id,
+            aicore_build_id,
+            turns_val,
+            acc["failed"],
+            acc["observed_ms"] if acc["observed_ms"] > 0 else None,
+            acc["stalls"],
+            acc["dropped"],
+        ))
+    return _render_runtime_html(
+        rows, start, today,
+        heading="Локальная телеметрия AiEngineer (W7)",
+        note="Локальный файл runtime/daily_metrics.json (без PostgreSQL). Счётчики W7 включают все операции и инструменты, не только оценённые ответы.",
+        app_col="Приложение",
+    )
 
 
 def compare_windows(reports, window_days=7, *, today=None):
@@ -378,8 +440,9 @@ def questions(reports, today=None):
             "small_sample": comp["small_sample"]}
 
 
-def dashboard(reports, issues, stale=False, runtime=False, annotations=None):
+def dashboard(reports, issues, stale=False, runtime=False, annotations=None, dimensions=None):
     annotations = annotations or {}
+    dimensions = dimensions or []
     last = max(reports) if reports else "—"
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     warning = '<p role="alert"><strong>Данные не обновились. Проверьте источник и доступ к нему.</strong></p>' if stale else ""
@@ -389,6 +452,30 @@ def dashboard(reports, issues, stale=False, runtime=False, annotations=None):
                "trend": "Как изменилась доля жалоб?"}
     controls = "".join(f'<details><summary>{prompt}</summary><p>{escape(answers[k])}</p></details>'
                        for k, prompt in prompts.items())
+    dim_section = ""
+    interesting_dims = [
+        d for d in dimensions
+        if d.get("operation_class", "unknown") != "unknown"
+        or d.get("verification_status", "not_applicable") != "not_applicable"
+    ]
+    if interesting_dims:
+        dim_rows_html = []
+        for d in interesting_dims:
+            rate = "Нет оценок" if not d["rated"] else f"{d['negative']} из {d['rated']} ({d['negative_pct']}%)"
+            dim_rows_html.append(
+                f'<tr><td>{escape(d["day"])}</td>'
+                f'<td><code title="{escape(d["build_id"])}">{escape(d["build_id"][:12])}</code></td>'
+                f'<td>{escape(d.get("runner_type", "unknown"))}</td>'
+                f'<td>{escape(d.get("operation_class", "unknown"))}</td>'
+                f'<td>{escape(d.get("verification_status", "not_applicable"))}</td>'
+                f'<td>{d["total"]}</td><td>{rate}</td><td>{d["negative_after_success"]}</td></tr>'
+            )
+        dim_section = (
+            '<details><summary>Разрез по операциям и проверке артефактов</summary>'
+            '<div><table><thead><tr><th>Дата</th><th>Сборка</th><th>Раннер</th><th>Операция</th>'
+            '<th>Проверка</th><th>Ответов</th><th>Отрицательные</th><th>После успеха</th></tr></thead>'
+            f'<tbody>{"".join(dim_rows_html)}</tbody></table></div></details>'
+        )
     for day in sorted(reports, reverse=True):
         report = reports[day]
         if not report["groups"]:
@@ -427,7 +514,7 @@ summary{{cursor:pointer;color:#006463;padding:.35em 0}}details p{{margin:.2em 1e
 <div><table><thead><tr><th>Дата</th><th>Сборка</th><th>Ответов</th><th>Статус ошибки</th>
 <th>Оценено</th><th>Отрицательные</th><th>Из них после успеха</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div>
-<h2>Вопросы за неделю</h2>{controls}
+<h2>Вопросы за неделю</h2>{controls}{dim_section}
 <h2>Что проверить</h2><ul>{notes or '<li>В выборке нет отрицательных оценок.</li>'}</ul>
 <p><a href="tasks.md">Задания для разработки</a> · <a href="findings.json">История сигналов</a> · <a href="review.md">Выбор проверок QA</a></p>
 <small>Количество оценок не равно количеству пользователей. Повтор причины может относиться к разным дефектам.</small></main></html>"""
@@ -445,10 +532,19 @@ def publish(out, day, report, *, refresh=True):
     return changed
 
 
-def update_index(out, stale=False, *, cursor=None):
+def update_index(out, stale=False, *, cursor=None, dimensions=None):
     out = Path(out)
     issues = history(out)
     annotations = decisions.load_signal_annotations(out)
+    if dimensions is None:
+        dim_path = out / "dimensions.json"
+        if dim_path.is_file():
+            try:
+                loaded = json.loads(dim_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    dimensions = loaded
+            except (OSError, ValueError):
+                dimensions = []
     queue = []
     for issue in issues:
         sig_id = _signal_id(issue)
@@ -466,8 +562,13 @@ def update_index(out, stale=False, *, cursor=None):
         "queue.json": json.dumps(queue, indent=2),
         "findings.json": json.dumps(issues, ensure_ascii=False, indent=2),
         "tasks.md": tasks(issues, annotations=annotations),
-        "index.html": dashboard(days(out), issues, stale, (out / "runtime.html").exists(), annotations=annotations),
+        "index.html": dashboard(
+            days(out), issues, stale, (out / "runtime.html").exists(),
+            annotations=annotations, dimensions=dimensions,
+        ),
     }
+    if dimensions is not None:
+        files["dimensions.json"] = json.dumps(dimensions, ensure_ascii=False, indent=2)
     if cursor is not None:
         files["cursor.json"] = json.dumps({"server_now_utc": cursor}, ensure_ascii=False, indent=2)
     _stage_and_publish(out, files, stale=stale)
@@ -546,15 +647,24 @@ def run_once(source, service, out, lookback, ask=None, runtime=False, min_free_m
             if free_bytes < min_free_mb * 1024 * 1024:
                 raise DiskSpaceLow(f"free space below {min_free_mb} MB")
             status, server_now_utc = _collect_with_cursor(source, service, out, now.date(), lookback)
+            dim_rows = None
+            if source:
+                start = now.date() - timedelta(days=lookback - 1)
+                in_window = [
+                    row for row in monitor.snapshots(source)
+                    if start <= date.fromisoformat(row["day"]) <= now.date()
+                ]
+                dim_rows = monitor.analyze_dimensions(in_window)
             prune_history(out, now.date(), max_history_days=max_history_days)
-            update_index(out, stale=False, cursor=server_now_utc)
-            if runtime:
+            has_local_runtime = bool(source and (Path(source) / "runtime" / "daily_metrics.json").is_file())
+            if runtime or has_local_runtime:
                 try:
-                    monitor.save(out / "runtime.html", runtime_page(service, now.date()))
+                    page = runtime_page_from_local(source, now.date()) if source else runtime_page(service, now.date())
+                    monitor.save(out / "runtime.html", page)
                 except Exception:
                     monitor.save(out / "runtime.html", '<meta charset="utf-8">Телеметрия W7 недоступна')
                     raise
-                update_index(out, stale=False, cursor=server_now_utc)
+            update_index(out, stale=False, cursor=server_now_utc, dimensions=dim_rows)
             review.run(out, ask)
             rc = 0 if status == "OBSERVED" else 2
         except DiskSpaceLow as exc:
@@ -605,8 +715,6 @@ if __name__ == "__main__":
         health = check_health(args.out, max_age_minutes=args.max_age_minutes)
         print(json.dumps(health, ensure_ascii=False, indent=2))
         sys.exit(health["exit_code"])
-    if args.runtime_test and not args.service:
-        p.error("--runtime-test requires --service")
     if (args.qa_port is None) != (args.qa_model is None):
         p.error("set both --qa-port and --qa-model")
     if args.min_free_mb < 0:

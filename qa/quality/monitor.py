@@ -22,6 +22,19 @@ REASONS = {
 }
 FIELDS = {"day", "build_id", "delivery", "rating", "reason"}
 KEYS = FIELDS | {"schema_version", "answer_id", "revision"}
+OPTIONAL_DIMS = {
+    "aicore_build_id",
+    "dwg_build_id",
+    "app_version",
+    "aicore_version",
+    "dwg_core_version",
+    "runner_type",
+    "operation_class",
+    "provider_type",
+    "verification_status",
+}
+VERIFICATION_STATUSES = {"verified", "unverified", "failed", "not_applicable", "unknown"}
+DIM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 def validate_group(row):
@@ -41,7 +54,10 @@ def validate_group(row):
 
 
 def validate(row):
-    if not isinstance(row, dict) or set(row) != KEYS:
+    if not isinstance(row, dict):
+        raise ValueError("unexpected or missing snapshot fields")
+    keys = set(row)
+    if not KEYS.issubset(keys) or not keys.issubset(KEYS | OPTIONAL_DIMS):
         raise ValueError("unexpected or missing snapshot fields")
     if type(row["schema_version"]) is not int or row["schema_version"] != 1:
         raise ValueError("unsupported schema")
@@ -51,6 +67,12 @@ def validate(row):
     if not isinstance(key, str) or str(UUID(key)) != key or UUID(key).version != 4:
         raise ValueError("invalid answer ID")
     validate_group(row)
+    for k in OPTIONAL_DIMS & keys:
+        val = row[k]
+        if type(val) is not str or not DIM_RE.fullmatch(val):
+            raise ValueError(f"invalid optional dimension: {k}")
+        if k == "verification_status" and val not in VERIFICATION_STATUSES:
+            raise ValueError("invalid verification_status")
 
 
 def snapshots(folder):
@@ -81,6 +103,84 @@ def analyze(rows):
         if not old or old["revision"] < row["revision"]:
             latest[key] = row
     return aggregate(({k: r[k] for k in FIELDS}, 1) for r in latest.values())
+
+
+def analyze_dimensions(rows):
+    latest = {}
+    seen = {}
+    for row in rows:
+        validate(row)
+        key = row["answer_id"]
+        old = latest.get(key)
+        identity = ("build_id", "day", "delivery")
+        if old and any(row[k] != old[k] for k in identity):
+            raise ValueError("immutable answer fields changed")
+        if seen.setdefault((key, row["revision"]), row) != row:
+            raise ValueError("revision conflict")
+        if not old or old["revision"] < row["revision"]:
+            latest[key] = row
+    counts = {}
+    for row in latest.values():
+        k = (
+            row["day"],
+            row["build_id"],
+            row.get("aicore_build_id", "unknown"),
+            row.get("runner_type", "unknown"),
+            row.get("operation_class", "unknown"),
+            row.get("verification_status", "not_applicable"),
+        )
+        c = counts.setdefault(k, Counter())
+        c["total"] += 1
+        c[row["delivery"]] += 1
+        c[row["rating"]] += 1
+        if row["rating"] == "negative" and row["delivery"] in ("answer", "verified_delivery"):
+            c["negative_after_success"] += 1
+    result = []
+    for (day, build_id, aicore_build_id, runner_type, operation_class, verification_status), c in sorted(counts.items()):
+        rated = c["positive"] + c["negative"]
+        result.append(dict(
+            day=day,
+            build_id=build_id,
+            aicore_build_id=aicore_build_id,
+            runner_type=runner_type,
+            operation_class=operation_class,
+            verification_status=verification_status,
+            total=c["total"],
+            rated=rated,
+            positive=c["positive"],
+            negative=c["negative"],
+            unrated=c["unrated"],
+            errors=c["error"],
+            negative_after_success=c["negative_after_success"],
+            negative_pct=pct(c["negative"], rated),
+        ))
+    return result
+
+
+def local_runtime_rows(source_folder, start_day=None, end_day=None):
+    path = Path(source_folder) / "runtime" / "daily_metrics.json"
+    if not path.is_file() or path.is_symlink():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("entries"), list):
+        raise ValueError("invalid local daily_metrics.json schema")
+    start_str = start_day.isoformat() if isinstance(start_day, date) else start_day
+    end_str = end_day.isoformat() if isinstance(end_day, date) else end_day
+    out = []
+    for entry in data["entries"]:
+        if not isinstance(entry, dict):
+            continue
+        bday = entry.get("bucket_date")
+        if not isinstance(bday, str):
+            continue
+        if date.fromisoformat(bday).isoformat() != bday:
+            raise ValueError("invalid bucket_date in daily_metrics.json")
+        if start_str and bday < start_str:
+            continue
+        if end_str and bday > end_str:
+            continue
+        out.append(entry)
+    return out
 
 
 def pct(numerator, denominator):
