@@ -15,12 +15,13 @@
 #define AICORE_SDK_VERSION_MINOR 0
 #define AICORE_SDK_VERSION_PATCH 0
 #define AICORE_SDK_VERSION_STR "1.0.0"
-#define AICORE_ABI_VERSION 1
+#define AICORE_ABI_VERSION 2
 
 class QString;
 
 AICORE_EXPORT int aiCoreAbiVersion();
 AICORE_EXPORT const char *aiCoreSdkVersion();
+AICORE_EXPORT const char *aiCoreBuildRevision();
 AICORE_EXPORT bool aiCoreVerifyHostAbi(int compiledAbiVersion, QString *errOut = nullptr);
 
 #endif // AICORE_GLOBAL_H

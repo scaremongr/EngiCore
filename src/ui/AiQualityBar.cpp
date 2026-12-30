@@ -1,5 +1,21 @@
 #include "AiQualityBar.h"
 
+#define AICOREUI_REV_STR_IMPL(x) #x
+#define AICOREUI_REV_STR(x) AICOREUI_REV_STR_IMPL(x)
+#ifndef AICORE_BUILD_REVISION
+#  define AICORE_BUILD_REVISION unknown
+#endif
+
+int aiCoreUiAbiVersion()
+{
+    return AICOREUI_ABI_VERSION;
+}
+
+const char *aiCoreUiBuildRevision()
+{
+    return AICOREUI_REV_STR(AICORE_BUILD_REVISION);
+}
+
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>

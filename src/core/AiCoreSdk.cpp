@@ -116,6 +116,12 @@ void restoreEnvOverrideLocked()
 
 } // namespace
 
+#define AICORE_REV_STR_IMPL(x) #x
+#define AICORE_REV_STR(x) AICORE_REV_STR_IMPL(x)
+#ifndef AICORE_BUILD_REVISION
+#  define AICORE_BUILD_REVISION unknown
+#endif
+
 int aiCoreAbiVersion()
 {
     return AICORE_ABI_VERSION;
@@ -124,6 +130,11 @@ int aiCoreAbiVersion()
 const char *aiCoreSdkVersion()
 {
     return AICORE_SDK_VERSION_STR;
+}
+
+const char *aiCoreBuildRevision()
+{
+    return AICORE_REV_STR(AICORE_BUILD_REVISION);
 }
 
 bool aiCoreVerifyHostAbi(int compiledAbiVersion, QString *errOut)
@@ -307,6 +318,7 @@ QJsonObject AiCoreSdk::probeRuntimeCapabilities()
     QJsonObject out{
         {QStringLiteral("abi_version"), aiCoreAbiVersion()},
         {QStringLiteral("sdk_version"), QString::fromLatin1(aiCoreSdkVersion())},
+        {QStringLiteral("build_revision"), QString::fromLatin1(aiCoreBuildRevision())},
         {QStringLiteral("initialized"), isInitialized()},
         {QStringLiteral("dwg_core_exe"), resolvedDwgCoreExecutable()},
         {QStringLiteral("tls_supported"), tlsSupported},

@@ -25,6 +25,7 @@
 
 #ifdef AICORE_HAS_UI
 #include "AiAgentService.h"
+#include "AiQualityBar.h"
 #endif
 
 namespace {
@@ -137,6 +138,18 @@ private slots:
         QVERIFY(!err.isEmpty());
 
         QVERIFY(!aiCoreVerifyHostAbi(-1, nullptr));
+
+        // W8-R1-01: ABI v2 + matching Core/UI build revision contract
+        QCOMPARE(AICORE_ABI_VERSION, 2);
+        const QString coreRev = QString::fromLatin1(aiCoreBuildRevision()).trimmed();
+        QVERIFY(!coreRev.isEmpty());
+        QVERIFY(coreRev != QLatin1String("unknown"));
+#ifdef AICORE_HAS_UI
+        QCOMPARE(aiCoreUiAbiVersion(), aiCoreAbiVersion());
+        const QString uiRev = QString::fromLatin1(aiCoreUiBuildRevision()).trimmed();
+        QVERIFY(!uiRev.isEmpty());
+        QCOMPARE(uiRev, coreRev);
+#endif
     }
 
     void testSdkInitConfigIsolatedPathsAndValidation()

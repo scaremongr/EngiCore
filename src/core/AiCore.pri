@@ -8,6 +8,12 @@ QT -= widgets
 
 DEFINES += AICORE_LIBRARY
 
+isEmpty(AICORE_BUILD_REVISION) {
+    AICORE_BUILD_REVISION = $$system(git -C $$shell_quote($$PWD/../..) rev-parse --short HEAD)
+    isEmpty(AICORE_BUILD_REVISION): AICORE_BUILD_REVISION = unknown
+}
+DEFINES += AICORE_BUILD_REVISION=$$AICORE_BUILD_REVISION
+
 INCLUDEPATH += $$PWD
 
 HEADERS += \

@@ -39,6 +39,21 @@ if(NOT AICORE_BUILD_SHARED)
     set(_AICORE_LIB_TYPE STATIC)
 endif()
 
+set(AICORE_BUILD_REVISION "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
+        OUTPUT_VARIABLE _AICORE_GIT_REV
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_AICORE_GIT_REV MATCHES "^[0-9a-fA-F]+$")
+        set(AICORE_BUILD_REVISION "${_AICORE_GIT_REV}")
+    endif()
+endif()
+message(STATUS "AiCore build revision: ${AICORE_BUILD_REVISION}")
+
 # =============================================================================
 # Target 1: AiCore (Headless Engineering, Office, CAD, BIM, PDF, LLM, DLP Core)
 # =============================================================================
@@ -350,6 +365,7 @@ target_link_libraries(AiCore
         Qt6::Pdf
 )
 
+target_compile_definitions(AiCore PRIVATE AICORE_BUILD_REVISION=${AICORE_BUILD_REVISION})
 if(AICORE_BUILD_SHARED)
     target_compile_definitions(AiCore PRIVATE AICORE_LIBRARY)
 else()
@@ -453,6 +469,7 @@ if(AICORE_BUILD_UI)
             Qt6::Pdf
     )
 
+    target_compile_definitions(AiCoreUi PRIVATE AICORE_BUILD_REVISION=${AICORE_BUILD_REVISION})
     if(AICORE_BUILD_SHARED)
         target_compile_definitions(AiCoreUi PRIVATE AICOREUI_LIBRARY)
     else()
