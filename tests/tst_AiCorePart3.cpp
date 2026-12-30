@@ -7598,4 +7598,83 @@ void tst_AiCore::testW7TelemetryPipelineTel01To08()
         if (sa.value(QStringLiteral("reason")).toString() == QLatin1String("missing")) hasMissing = true;
     }
     QVERIFY(hasDup && hasMissing);
+
+    // 10. Multi-chat tab switch (rotateSession) MUST preserve active run UUID bindings
+    //     for concurrent chats A and B until explicit endRunUuid()!
+    tel.resetTelemetryStateForTests();
+    monoMs = 500000;
+    wallMs = 1798459800000LL;
+    tel.setClockOverride([&]() { return monoMs; }, [&]() { return wallMs; });
+    emittedAnomalies.clear();
+    emittedMetrics.clear();
+    const quint64 multiTok = tel.registerTelemetrySink(
+        [&](const QJsonObject &ev) { emittedAnomalies.append(ev); },
+        [&](const QJsonObject &mb) { emittedMetrics.append(mb); });
+    tel.setTelemetryContext(QJsonObject{
+        {QStringLiteral("env"), QStringLiteral("test")},
+        {QStringLiteral("host_kind"), QStringLiteral("vproject")},
+        {QStringLiteral("build_id"), QStringLiteral("vproject-multi")},
+        {QStringLiteral("aicore_build_id"), QStringLiteral("aicore-multi")},
+        {QStringLiteral("dwg_build_id"), QStringLiteral("dwg-multi")},
+        {QStringLiteral("app_version"), QStringLiteral("2.1.0")},
+        {QStringLiteral("aicore_version"), QStringLiteral("1.0.0")},
+        {QStringLiteral("dwg_core_version"), QStringLiteral("1.0.0")},
+        {QStringLiteral("qt_version"), QStringLiteral("6.10.1")},
+        {QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+        {QStringLiteral("execution_mode"), QStringLiteral("interactive")},
+        {QStringLiteral("remote_enabled"), true}
+    });
+    const QString ra = tel.beginRunUuid(QStringLiteral("A"));
+    const QString rb = tel.beginRunUuid(QStringLiteral("B"));
+    QCOMPARE(tel.currentRunUuid(QStringLiteral("A")), ra);
+    QCOMPARE(tel.currentRunUuid(QStringLiteral("B")), rb);
+    tel.recordGuiStall(860, QStringLiteral("dwg_build"), QStringLiteral("A"));
+    tel.recordGuiStall(740, QStringLiteral("dwg_build"), QStringLiteral("B"));
+    const QString sessBeforeSwitch = tel.currentSessionUuid();
+    const QString sessAfterSwitch = tel.rotateSession(QStringLiteral("switch_pane"));
+    QVERIFY(sessAfterSwitch != sessBeforeSwitch);
+    // Both active runs MUST still keep their UUID bindings after session rotation
+    QCOMPARE(tel.currentRunUuid(QStringLiteral("A")), ra);
+    QCOMPARE(tel.currentRunUuid(QStringLiteral("B")), rb);
+    // Flush pre-switch groups, advance past rate-limit window, then emit late event for A
+    tel.flushPendingTelemetry(true);
+    monoMs += 65000;
+    tel.flushPendingTelemetry(true);
+    emittedAnomalies.clear();
+    monoMs += 65000;
+    tel.recordGuiStall(730, QStringLiteral("dwg_build"), QStringLiteral("A"));
+    tel.flushPendingTelemetry(true);
+    bool foundLateRunA = false;
+    for (const QJsonObject &ev : emittedAnomalies) {
+        if (ev.value(QStringLiteral("kind")).toString() == QLatin1String("gui_stall") &&
+            ev.value(QStringLiteral("run_id")).toString() == ra &&
+            ev.value(QStringLiteral("max_duration_ms")).toInteger() == 730LL) {
+            foundLateRunA = true;
+            break;
+        }
+    }
+    QVERIFY2(foundLateRunA, "Late event for active run A after rotateSession must preserve run_id == ra");
+    tel.endRunUuid(QStringLiteral("A"));
+    QVERIFY(tel.currentRunUuid(QStringLiteral("A")).isEmpty());
+    QCOMPARE(tel.currentRunUuid(QStringLiteral("B")), rb);
+    tel.endRunUuid(QStringLiteral("B"));
+    QVERIFY(tel.currentRunUuid(QStringLiteral("B")).isEmpty());
+
+    // 11. GUI watchdog tracks real observed_ms in gui_observation metrics delta when remote_enabled == true
+    emittedMetrics.clear();
+    tel.startGuiWatchdog(20, 400);
+    QTest::qWait(110);
+    tel.stopGuiWatchdog();
+    tel.flushPendingTelemetry(true);
+    qint64 totalObservedMs = 0;
+    for (const QJsonObject &mb : emittedMetrics) {
+        for (const QJsonValue &entryVal : mb.value(QStringLiteral("entries")).toArray()) {
+            const QJsonObject entry = entryVal.toObject();
+            if (entry.value(QStringLiteral("unit")).toString() == QLatin1String("gui_observation")) {
+                totalObservedMs += entry.value(QStringLiteral("observed_ms")).toInteger();
+            }
+        }
+    }
+    QVERIFY2(totalObservedMs > 0, qPrintable(QStringLiteral("Expected gui_observation.observed_ms > 0, got %1").arg(totalObservedMs)));
+    tel.unregisterTelemetrySink(multiTok);
 }

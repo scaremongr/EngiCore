@@ -148,6 +148,7 @@ private:
     std::atomic<bool> mWatchdogRunning{false};
     std::atomic<qint64> mLastBeatMs{0};
     std::atomic<qint64> mMaxObservedStallMs{0};
+    std::atomic<qint64> mPendingObservedMs{0};
     std::atomic<int> mStallThresholdMs{400};
     QTimer *mBeatTimer = nullptr;
     std::thread mWatchdogThread;

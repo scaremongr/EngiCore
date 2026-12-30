@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,19 @@ PG_BIN_DEFAULT = Path("C:/Program Files/PostgreSQL/12/bin")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 CONTRACTS_DIR = REPO_ROOT / "qa" / "contracts"
+
+
+def make_pg_temp_dir(prefix: str = "w7_pg12_") -> Path:
+    """Create a unique temp dir inheriting parent ACLs (Python 3.14 mkdtemp sets 0o700 ACLs that break PG12 initdb on Windows)."""
+    base = Path(tempfile.gettempdir())
+    for _ in range(32):
+        cand = base / f"{prefix}{os.getpid()}_{uuid.uuid4().hex[:10]}"
+        try:
+            cand.mkdir(parents=True, exist_ok=False)
+            return cand
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"Failed to create unique temp directory under {base}")
 
 
 def find_free_port() -> int:
@@ -63,7 +77,7 @@ class DisposablePg12:
             if not exe.is_file():
                 raise FileNotFoundError(f"PostgreSQL 12 binary not found: {exe}")
         self.port = find_free_port()
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="w7_pg12_"))
+        self.tmp_dir = make_pg_temp_dir(prefix="w7_pg12_")
         self.data_dir = self.tmp_dir / "pgdata"
         self.log_file = self.tmp_dir / "pg.log"
         self.started = False

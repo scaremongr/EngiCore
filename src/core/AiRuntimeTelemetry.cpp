@@ -1194,8 +1194,14 @@ void AiRuntimeTelemetry::startGuiWatchdog(int beatIntervalMs, int stallThreshold
     mBeatTimer = new QTimer(QCoreApplication::instance());
     mBeatTimer->setInterval(qBound(15, beatIntervalMs, 250));
     auto lastPeriodicFlushMs = std::make_shared<qint64>(0);
-    QObject::connect(mBeatTimer, &QTimer::timeout, mBeatTimer, [this, lastPeriodicFlushMs]() {
+    auto lastObservationMs = std::make_shared<qint64>(0);
+    QObject::connect(mBeatTimer, &QTimer::timeout, mBeatTimer, [this, lastPeriodicFlushMs, lastObservationMs]() {
         const qint64 nowMs = watchdogClock().elapsed();
+        const qint64 deltaObsMs = qMax<qint64>(0, nowMs - *lastObservationMs);
+        *lastObservationMs = nowMs;
+        if (deltaObsMs > 0) {
+            mPendingObservedMs.fetch_add(deltaObsMs, std::memory_order_relaxed);
+        }
         mLastBeatMs.store(nowMs, std::memory_order_relaxed);
         if (nowMs - *lastPeriodicFlushMs >= 15000) {
             *lastPeriodicFlushMs = nowMs;
@@ -1689,6 +1695,10 @@ void AiRuntimeTelemetry::setTelemetryContext(const QJsonObject &ctxObj)
 
     if (st.ctx.remoteEnabled && !next.remoteEnabled) {
         st.discardUnsentForContextLocked(QStringLiteral("disabled"));
+        mPendingObservedMs.store(0, std::memory_order_relaxed);
+    } else if (!st.ctx.remoteEnabled && next.remoteEnabled) {
+        // Discard any GUI observation duration accumulated while remote telemetry was disabled.
+        mPendingObservedMs.store(0, std::memory_order_relaxed);
     } else if (st.ctx.contextSignatureDiffersFrom(next)) {
         st.closeExpiredWindowsLocked(st.nowMonoMs(), /*forceAll=*/true);
     }
@@ -1708,6 +1718,15 @@ void AiRuntimeTelemetry::flushPendingTelemetry(bool forceCloseWindows)
         const qint64 nowMono = st.nowMonoMs();
         st.closeExpiredWindowsLocked(nowMono, forceCloseWindows);
         st.expirePendingLocked(nowMono);
+
+        const qint64 pendingObsMs = mPendingObservedMs.exchange(0, std::memory_order_relaxed);
+        if (pendingObsMs > 0 && st.ctx.remoteEnabled) {
+            st.recordMetricsDeltaLocked(
+                QStringLiteral("gui_observation"), QString(), -1,
+                QJsonObject{{QStringLiteral("observed_ms"), pendingObsMs},
+                            {QStringLiteral("runner_type"), st.ctx.runnerType},
+                            {QStringLiteral("execution_mode"), st.ctx.executionMode}});
+        }
 
         if (!st.ctx.remoteEnabled || st.sinkToken == 0) {
             return;
@@ -1860,8 +1879,8 @@ QString AiRuntimeTelemetry::rotateSession(const QString &reason)
     auto &st = state();
     st.closeExpiredWindowsLocked(st.nowMonoMs(), /*forceAll=*/true);
     st.sessionId = generateUuidV4();
-    st.runUuidByLogicalId.clear();
-    st.anonymousActiveRunUuid.clear();
+    // Preserve active run UUID bindings across session/tab switches so
+    // background runs keep their run_id until endRunUuid() or reset.
     st.sessionNormalUsed = 0;
     st.sessionReserveUsed = 0;
     return st.sessionId;
@@ -2015,6 +2034,7 @@ void AiRuntimeTelemetry::resetTelemetryStateForTests()
     st.ackedMetricsBatches = 0;
     st.sinkErrors.store(0, std::memory_order_relaxed);
     st.recursionSuppressed.store(0, std::memory_order_relaxed);
+    mPendingObservedMs.store(0, std::memory_order_relaxed);
 }
 
 QJsonObject AiRuntimeTelemetry::telemetryPipelineStats() const
