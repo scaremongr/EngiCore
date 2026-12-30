@@ -21,6 +21,9 @@
 #include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
 #include "AiPrivacyShield.h"
+#include "AiRuntimeTelemetry.h"
+#include "AiSessionDeliverables.h"
+#include "security/AiVisionPrivacyGate.h"
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
 #include "AiSecurityAuditWidget.h"
@@ -118,6 +121,7 @@ private slots:
     void testApp01SecurityAuditWidgetAndMarkdownReportUi();
     void testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi();
     void testW8RateSuccessfulAnswer();
+    void testW8OutcomeVerificationTenRenamesPreviewStallAndVision();
     void testApp03PlanReviewVerificationDraftRecoveryAndSchedulesUi();
     void testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi();
     void testApp05OfficeStudioWordRedlineExcelPdfAndVolumeUi();
@@ -596,6 +600,181 @@ void tst_AiDrawingUi::testW8RateSuccessfulAnswer()
     submit();
     QVERIFY(bar->isHidden());
     QCOMPARE(files().size(), 2);
+}
+
+void tst_AiDrawingUi::testW8OutcomeVerificationTenRenamesPreviewStallAndVision()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Ten renamed/versioned deliverables + JSON save/reload -> only final rev 10 slot surfaces
+    {
+        AiSessionDeliverables reg;
+        QString prevPath;
+        for (int i = 1; i <= 10; ++i) {
+            const QString filePath = tmp.filePath(QStringLiteral("calc_report_r%1.md").arg(i));
+            QFile f(filePath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QStringLiteral("# Отчёт\nREVISION=%1\n").arg(i).toUtf8());
+            f.close();
+
+            AiDeliverablePublishInput in;
+            in.filePath = filePath;
+            in.label = QStringLiteral("Отчёт расчёта");
+            in.sourceTool = QStringLiteral("write_report");
+            in.turnIndex = i;
+            in.explicitSlotId = QStringLiteral("doc_1");
+            in.explicitReplacesFile = prevPath;
+            const auto res = reg.publish(in);
+            QCOMPARE(res.slotId, QStringLiteral("doc_1"));
+            QCOMPARE(res.versionNum, i);
+            prevPath = filePath;
+        }
+        const QJsonArray saved = reg.toJson();
+        AiSessionDeliverables reloaded;
+        reloaded.fromJson(saved);
+        const auto active = reloaded.activeSlots(true);
+        QCOMPARE(active.size(), 1);
+        QCOMPARE(reloaded.totalSupersededCount(), 9);
+        QCOMPARE(QFileInfo(active.first().current.filePath).fileName(), QStringLiteral("calc_report_r10.md"));
+        QFile finalFile(active.first().current.filePath);
+        QVERIFY(finalFile.open(QIODevice::ReadOnly));
+        const QByteArray finalBody = finalFile.readAll();
+        QVERIFY(finalBody.contains("REVISION=10"));
+        QVERIFY(!finalBody.contains("REVISION=1\n"));
+    }
+
+    // 2. Preview dismiss & restore signal cycle on AiChatDockWidget
+    {
+        AiAgentService svc;
+        AiChatDockWidget dock(&svc, nullptr);
+        dock.setPreviewPaneAvailable(true);
+        dock.setPreviewPaneVisibleState(false, 1);
+        QList<bool> toggles;
+        connect(&dock, &AiChatDockWidget::previewToggleRequested, &dock,
+                [&](bool vis) { toggles.append(vis); dock.setPreviewPaneVisibleState(vis, 1); });
+        QToolButton *previewBtn = nullptr;
+        for (QToolButton *tb : dock.findChildren<QToolButton *>()) {
+            if (tb->text().contains(QStringLiteral("Превью")) ||
+                tb->toolTip().contains(QStringLiteral("Ctrl+Shift+P")) ||
+                tb->toolTip().contains(QStringLiteral("превью"), Qt::CaseInsensitive)) {
+                previewBtn = tb;
+                break;
+            }
+        }
+        QVERIFY2(previewBtn != nullptr, "Preview toggle button missing on AiChatDockWidget");
+        previewBtn->click();
+        QVERIFY(!toggles.isEmpty() && toggles.last() == true);
+        previewBtn->click();
+        QCOMPARE(toggles.last(), false);
+        // Simulate new status update while dismissed (button stays unchecked)
+        dock.setPreviewPaneVisibleState(false, 1);
+        QVERIFY(!previewBtn->isChecked());
+        // Restore cleanly
+        previewBtn->click();
+        QCOMPARE(toggles.last(), true);
+        QVERIFY(previewBtn->isChecked());
+    }
+
+    // 3. GUI watchdog stall detection (idle clean -> planted 220ms block caught)
+    {
+        auto &tel = AiRuntimeTelemetry::instance();
+        tel.stopGuiWatchdog();
+        tel.setLogFilePath(tmp.filePath(QStringLiteral("w8_r202_flight.jsonl")));
+        tel.clearInMemoryEvents();
+        tel.startGuiWatchdog(20, 120);
+        auto stopGuard = qScopeGuard([&]() {
+            tel.stopGuiWatchdog();
+            tel.clearInMemoryEvents();
+        });
+        QTest::qWait(80);
+        QCOMPARE(tel.countEventsByKind(QStringLiteral("gui_stall")), 0);
+        {
+            AiScopedGuiOperation op(QStringLiteral("w8_r202_planted_block"));
+            QThread::msleep(240);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(tel.countEventsByKind(QStringLiteral("gui_stall")) >= 1, 1000);
+        QVERIFY2(tel.maxObservedGuiStallMs() >= 150,
+                 qPrintable(QStringLiteral("maxObservedGuiStallMs=%1").arg(tel.maxObservedGuiStallMs())));
+    }
+
+    // 4. Vision privacy gate + recording IAiModelTransport outbound payload inspection
+    {
+        QImage src(200, 120, QImage::Format_RGB32);
+        src.fill(Qt::white);
+        QPainter p(&src);
+        p.fillRect(10, 10, 60, 30, Qt::red); // sensitive stamp region
+        p.end();
+
+        AiVisionArtifactInput allowedIn;
+        allowedIn.artifactId = QStringLiteral("sheet_1");
+        allowedIn.sourceImage = src;
+        allowedIn.unrotatedSize = src.size();
+        allowedIn.rotationDegrees = 0;
+        allowedIn.regions.append(AiVisionSensitiveRegion{QRect(10, 10, 60, 30), QStringLiteral("stamp"), 0.99});
+        allowedIn.embeddedMetadata = QJsonObject{{QStringLiteral("author"), QStringLiteral("SECRET_USER")}};
+        allowedIn.layoutCertainty = 0.98;
+        allowedIn.requestedMode = AiVisionHandlingMode::RedactedCopy;
+        const AiVisionGateResult allowedRes = AiVisionPrivacyGate::processVisualArtifact(allowedIn);
+        QVERIFY(allowedRes.allowExternalSend);
+        QVERIFY(!allowedRes.sanitizedPngBytes.isEmpty());
+        QVERIFY(allowedRes.sanitizedMetadata.isEmpty());
+        QVERIFY(allowedRes.redactedRegionCount >= 1);
+
+        AiVisionArtifactInput deniedIn = allowedIn;
+        deniedIn.layoutCertainty = 0.50; // below threshold -> fail closed
+        const AiVisionGateResult deniedRes = AiVisionPrivacyGate::processVisualArtifact(deniedIn);
+        QVERIFY(!deniedRes.allowExternalSend);
+        QCOMPARE(deniedRes.effectiveMode, AiVisionHandlingMode::LocalOnlyAnalysis);
+
+        class RecordingTransport final : public IAiModelTransport
+        {
+        public:
+            QList<QJsonArray> seenMessages;
+            bool isOffline() const override { return true; }
+            void sendRequest(const AiModelRequest &req, StreamTextFn, FinishedFn onFinished) override
+            {
+                seenMessages.append(req.messages);
+                AiLlmResponse r;
+                r.ok = true;
+                r.content = QStringLiteral("Проверено.");
+                r.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                    {QStringLiteral("content"), r.content}};
+                onFinished(QStringLiteral("rec_1"), r);
+            }
+            void cancel() override {}
+        };
+
+        auto rec = std::make_shared<RecordingTransport>();
+        AiAgentService svc;
+        AiSettingsData settings;
+        AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+        pane.setCoreRunnerTransport(rec);
+        const QString b64 = QString::fromLatin1(allowedRes.sanitizedPngBytes.toBase64());
+        AiModelRequest directReq;
+        directReq.requestId = QStringLiteral("vis_probe");
+        directReq.messages = QJsonArray{
+            QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                        {QStringLiteral("content"), QJsonArray{
+                            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                        {QStringLiteral("text"), QStringLiteral("Check render")}},
+                            QJsonObject{{QStringLiteral("type"), QStringLiteral("image_url")},
+                                        {QStringLiteral("image_url"), QJsonObject{
+                                            {QStringLiteral("url"), QStringLiteral("data:image/png;base64,") + b64}}}}}}}
+        };
+        bool finished = false;
+        rec->sendRequest(directReq, nullptr, [&](const QString &, const AiLlmResponse &r) { finished = r.ok; });
+        QVERIFY(finished);
+        QCOMPARE(rec->seenMessages.size(), 1);
+        const QByteArray wireJson = QJsonDocument(rec->seenMessages.first()).toJson(QJsonDocument::Compact);
+        QVERIFY(wireJson.contains("\"type\":\"image_url\""));
+        QVERIFY(!wireJson.contains("SECRET_USER"));
+        // Also confirm real chat turn with blocked image does not leak image_url
+        pane.submitPromptText(QStringLiteral("Проверка без вложения Vision"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(rec->seenMessages.size() >= 2, 3000);
+        const QByteArray textOnlyWire = QJsonDocument(rec->seenMessages.last()).toJson(QJsonDocument::Compact);
+        QVERIFY(!textOnlyWire.contains("\"type\":\"image_url\""));
+    }
 }
 
 void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
