@@ -79,7 +79,37 @@ def tasks(issues):
     return "\n".join(lines)
 
 
-def dashboard(reports, issues, stale=False):
+def runtime_page(service, today):
+    import psycopg2
+    start = today - timedelta(days=6)
+    conn = psycopg2.connect(service=service, connect_timeout=5)
+    try:
+        conn.set_session(readonly=True)
+        with conn, conn.cursor() as c:
+            c.execute("SET LOCAL statement_timeout = '10s'")
+            c.execute("""SELECT bucket_date, build_id, aicore_build_id,
+                       sum(completed) FILTER (WHERE unit='turn'),
+                       sum(technical_failed) FILTER (WHERE unit='turn'),
+                       sum(observed_ms) FILTER (WHERE unit='gui_observation'),
+                       sum(stalls) FILTER (WHERE unit='gui_observation'),
+                       sum(dropped) FILTER (WHERE unit='admission')
+                       FROM public.v_ai_runtime_metrics_daily
+                       WHERE environment='test' AND bucket_date BETWEEN %s AND %s
+                       GROUP BY 1,2,3 ORDER BY 1 DESC,2,3""", (start, today))
+            rows = ["<tr>" + "".join(f"<td>{escape(str(x)) if x is not None else '—'}</td>" for x in row)
+                    + "</tr>" for row in c]
+    finally:
+        conn.close()
+    return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>Активность стенда</title>
+<style>body{{font:16px/1.5 system-ui;margin:4%;color:#16344a}}td,th{{padding:.6em;border-bottom:1px solid #ddd}}</style>
+<a href="index.html">Отзывы</a><h1>Телеметрия стенда test</h1><p>{start} — {today} UTC. Прочерк означает отсутствие измерения.
+Счётчики W7 могут включать операции вне чата с оценками. По ним нельзя определить число пользователей.</p>
+<table><thead><tr><th>Дата</th><th>VProject</th><th>AiCore</th><th>Ходы</th><th>Технические ошибки</th>
+<th>Наблюдение GUI, мс</th><th>Зависания</th><th>Потери</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan="8">NO_DATA</td></tr>'}</tbody></table></html>"""
+
+
+def dashboard(reports, issues, stale=False, runtime=False):
     last = max(reports) if reports else "—"
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     warning = '<p role="alert"><strong>Данные не обновились. Проверьте источник и доступ к нему.</strong></p>' if stale else ""
@@ -106,7 +136,9 @@ a{{color:#006463}}table{{width:100%;border-collapse:collapse;background:white}}d
 th,td{{padding:12px;text-align:left;border-bottom:1px solid #dae2ea}}th{{background:#16344a;color:white}}
 h1,h2{{line-height:1.2}}li{{padding:.35em 0}}small{{color:#48637a}}
 </style><main><small>AiCore · Проверка {stamp} · Последний день в отчёте {last} UTC</small>{warning}
-<h1>Качество ответов инженерам</h1><p>Оценки добровольные. Процент жалоб рассчитан только среди оценённых ответов.
+<h1>Качество ответов инженерам</h1>
+{'<a href="runtime.html">Активность, версии и сбои за неделю</a>' if runtime else ''}
+<p>Оценки добровольные. Процент жалоб рассчитан только среди оценённых ответов.
 Успешная выдача включает обычный ответ и подтверждённый результат.</p>
 <div><table><thead><tr><th>Дата</th><th>Сборка</th><th>Ответов</th><th>Статус ошибки</th>
 <th>Оценено</th><th>Отрицательные</th><th>Из них после успеха</th></tr></thead>
@@ -132,7 +164,7 @@ def update_index(out, stale=False):
     issues = history(out)
     monitor.save(out / "findings.json", json.dumps(issues, ensure_ascii=False, indent=2))
     monitor.save(out / "tasks.md", tasks(issues))
-    monitor.save(out / "index.html", dashboard(days(out), issues, stale))
+    monitor.save(out / "index.html", dashboard(days(out), issues, stale, (out / "runtime.html").exists()))
 
 
 def collect(source, service, out, today, lookback):
@@ -156,10 +188,17 @@ def collect(source, service, out, today, lookback):
     return report["status"]
 
 
-def run_once(source, service, out, lookback, ask=None):
+def run_once(source, service, out, lookback, ask=None, runtime=False):
     now = datetime.now(timezone.utc)
     try:
         status = collect(source, service, out, now.date(), lookback)
+        if runtime:
+            try:
+                monitor.save(out / "runtime.html", runtime_page(service, now.date()))
+            except Exception:
+                monitor.save(out / "runtime.html", '<meta charset="utf-8">Телеметрия W7 недоступна')
+                raise
+            update_index(out)
         review.run(out, ask)
         rc = 0 if status == "OBSERVED" else 2
     except Exception as exc:
@@ -186,14 +225,17 @@ if __name__ == "__main__":
     p.add_argument("--interval-minutes", type=int, default=0, help="zero for one pass")
     p.add_argument("--qa-port", type=int)
     p.add_argument("--qa-model")
+    p.add_argument("--runtime-test", action="store_true")
     args = p.parse_args()
+    if args.runtime_test and not args.service:
+        p.error("--runtime-test requires --service")
     if (args.qa_port is None) != (args.qa_model is None):
         p.error("set both --qa-port and --qa-model")
     ask = review.loopback(args.qa_port, args.qa_model) if args.qa_port is not None else None
     if args.interval_minutes != 0 and args.interval_minutes < 5:
         p.error("minimum interval is 5 minutes")
     while True:
-        rc = run_once(args.input, args.service, args.out, args.lookback, ask)
+        rc = run_once(args.input, args.service, args.out, args.lookback, ask, args.runtime_test)
         if args.interval_minutes == 0:
             sys.exit(rc)
         time.sleep(60 * args.interval_minutes)
