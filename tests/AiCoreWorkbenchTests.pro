@@ -37,5 +37,6 @@ SOURCES += \
     LIBS += -L$$AICORE_LIB_DIR
 }
 LIBS += -lAiCore -lAiCoreUi
+win32: LIBS += -luser32
 
 include(AiTestIsolation.pri)
