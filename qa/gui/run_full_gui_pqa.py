@@ -59,7 +59,148 @@ from qa.gui.run_interactive_pqa import (  # noqa: E402
     launch_and_wait_window,
     snapshot_hkcu_digest,
 )
-from qa.replay.loopback_server import LoopbackReplayServer, ScriptedResponse  # noqa: E402
+from qa.replay.loopback_server import (  # noqa: E402
+    LoopbackReplayServer,
+    ScriptedResponse,
+    _ReplayHTTPServer,
+    _ReplayRequestHandler,
+)
+import io
+
+
+class _AuditingRequestHandler(_ReplayRequestHandler):
+    """Subclass of _ReplayRequestHandler that parses JSON request bodies to record
+    role=='tool' messages (tool_call_id, name) for exact operation-log verification."""
+
+    def _handle_any(self) -> None:
+        content_len = int(self.headers.get("Content-Length", "0") or "0")
+        raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+        tool_msgs: list[dict[str, Any]] = []
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+                msgs = parsed.get("messages") if isinstance(parsed, dict) else None
+                if isinstance(msgs, list):
+                    for m in msgs:
+                        if isinstance(m, dict) and m.get("role") == "tool":
+                            tool_msgs.append({
+                                "tool_call_id": str(m.get("tool_call_id") or ""),
+                                "name": str(m.get("name") or ""),
+                                "content_len": len(str(m.get("content") or "")),
+                            })
+            except Exception:
+                pass
+        # Expose parsed tool messages to controller before delegating to parent handler
+        ctrl = self.server.controller  # type: ignore[attr-defined]
+        if hasattr(ctrl, "_set_thread_tool_msgs"):
+            ctrl._set_thread_tool_msgs(tool_msgs)
+        self.rfile = io.BytesIO(raw_body)
+        super()._handle_any()
+
+
+class AuditingLoopbackServer(LoopbackReplayServer):
+    """LoopbackReplayServer that attaches parsed tool_messages to every recorded request."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._tls = threading.local()
+
+    def _set_thread_tool_msgs(self, msgs: list[dict[str, Any]]) -> None:
+        self._tls.tool_msgs = msgs
+
+    def record_request(self, rec: dict[str, Any]) -> None:
+        rec["tool_messages"] = list(getattr(self._tls, "tool_msgs", []))
+        self._tls.tool_msgs = []
+        super().record_request(rec)
+
+    def start(self) -> "AuditingLoopbackServer":
+        if self._httpd is not None:
+            return self
+        self._httpd = _ReplayHTTPServer(("127.0.0.1", 0), _AuditingRequestHandler, self)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+
+def check_ui_visibility(
+    pid: int,
+    suffix: str,
+    env: dict[str, str],
+    ui_dir: Path | None = None,
+    json_out: Path | None = None,
+    prefix: str = "vis",
+    min_width: int = 50,
+    min_height: int = 50,
+) -> tuple[int, dict[str, Any], str]:
+    return run_uia_driver(
+        "check-visibility",
+        target_pid=pid,
+        out_dir=ui_dir,
+        json_out=json_out,
+        timeout_ms=10000,
+        extra_args=[
+            "-AutomationIdSuffix", suffix,
+            "-MinWidth", str(min_width),
+            "-MinHeight", str(min_height),
+            "-ScreenshotPrefix", prefix,
+        ],
+        env=env,
+    )
+
+
+def list_ui_items(
+    pid: int,
+    suffix: str,
+    env: dict[str, str],
+    json_out: Path | None = None,
+) -> tuple[int, dict[str, Any], str]:
+    return run_uia_driver(
+        "list-items",
+        target_pid=pid,
+        json_out=json_out,
+        timeout_ms=10000,
+        extra_args=["-AutomationIdSuffix", suffix],
+        env=env,
+    )
+
+
+def check_three_deliverables_in_items(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Strictly verify all 3 active deliverables in wsSessionFilesList UI items:
+      1. plan_a_final.dwg (dir_a)
+      2. plan_a_v1.dwg (dir_b)
+      3. plan_a_final.pdf (dir_a)
+    """
+    texts = [
+        f"{it.get('Name', '')} | {it.get('HelpText', '')}"
+        for it in items
+    ]
+    has_a_final_dwg = any("plan_a_final.dwg" in t.lower() for t in texts)
+    has_b_v1_dwg = any(
+        ("plan_a_v1.dwg" in t.lower()) and (("dir_b" in t.lower()) or ("dir_a" not in t.lower()))
+        for t in texts
+    )
+    has_a_final_pdf = any("plan_a_final.pdf" in t.lower() for t in texts)
+    # Also ensure no stale superseded revisions (v2..v4, tmp_6..tmp_9) leaked into active list
+    stale_leaked = [
+        t for t in texts
+        if any(tok in t.lower() for tok in ("plan_a_v2.dwg", "plan_a_v3.dwg", "plan_a_v4.dwg", "plan_a_tmp_"))
+    ]
+    all_3_ok = (
+        has_a_final_dwg
+        and has_b_v1_dwg
+        and has_a_final_pdf
+        and len(items) == 3
+        and not stale_leaked
+    )
+    return {
+        "count": len(items),
+        "items": texts,
+        "has_plan_a_final_dwg": has_a_final_dwg,
+        "has_dir_b_plan_a_v1_dwg": has_b_v1_dwg,
+        "has_plan_a_final_pdf": has_a_final_pdf,
+        "stale_leaked": stale_leaked,
+        "all_3_active_ok": all_3_ok,
+    }
 
 
 def seed_autonomous_settings(settings_dir: Path, ws_dir: Path, api_base_url: str) -> Path:
@@ -248,7 +389,7 @@ def main() -> int:
     source_guard.write_bytes(b"AC1032_SOURCE_GUARD_IMMUTABLE_W7" * 8)
     source_guard_sha_before = sha256_file(source_guard)
 
-    server = LoopbackReplayServer(transport_dir=tr_dir)
+    server = AuditingLoopbackServer(transport_dir=tr_dir)
     server.start()
     ini_path = seed_autonomous_settings(settings_dir, ws_dir, f"{server.base_url}/v1")
     env = build_isolated_env(args.qt_bin, args.dwg_core, prof_dir, settings_dir, ws_dir, telemetry_path)
@@ -382,6 +523,12 @@ def main() -> int:
         pdf_candidates = list(dir_a.glob("plan_a_final*.pdf"))
         pdf_ok = any(p.is_file() and p.stat().st_size > 500 and p.read_bytes().startswith(b"%PDF-") for p in pdf_candidates)
 
+        # Inspect UI deliverables list (wsSessionFilesList) right after Turn 10
+        rc_deliv10, deliv10_res, _ = list_ui_items(
+            pid1, "wsSessionFilesList", env, json_out=ui_dir / "pqa01_deliverables_turn10.json"
+        )
+        ui_deliv_turn10 = check_three_deliverables_in_items(deliv10_res.get("items") or [])
+
         (doc_dir / "pqa01_oracle.json").write_text(
             json.dumps(
                 {
@@ -391,6 +538,7 @@ def main() -> int:
                     "sensitivity_catches_stale": sensitivity_catches_stale,
                     "pdf_ok": pdf_ok,
                     "pdf_files": [str(p) for p in pdf_candidates],
+                    "ui_deliverables_turn10": ui_deliv_turn10,
                     "turns": pqa01_turn_details,
                 },
                 indent=2,
@@ -400,8 +548,16 @@ def main() -> int:
         )
 
         # =====================================================================
-        # PQA-03: Real artifact preview -> hide -> mouse restore -> Ctrl+Shift+P
+        # PQA-03: Real artifact preview -> EXACT visibility transitions:
+        #   initial(True) -> mouse hide(False) -> mouse restore(True)
+        #   -> Ctrl+Shift+P hide(False, sha!=visible) -> Ctrl+Shift+P restore(True, sha!=hidden)
         # =====================================================================
+        rc3_v0, vis3_init, _ = check_ui_visibility(
+            pid1, "aiArtifactPreviewPane", env,
+            ui_dir=ui_dir, json_out=ui_dir / "pqa03_vis_initial.json", prefix="pqa03_initial",
+        )
+        vis_initial = bool(vis3_init.get("visible"))
+
         rc3_hide, clk3_hide, _ = run_uia_driver(
             "click-and-verify",
             target_pid=pid1,
@@ -411,6 +567,12 @@ def main() -> int:
             extra_args=["-AutomationIdSuffix", "aiPreviewStatusBtn", "-ScreenshotPrefix", "pqa03_toggle1"],
             env=env,
         )
+        rc3_v1, vis3_mhide, _ = check_ui_visibility(
+            pid1, "aiArtifactPreviewPane", env,
+            json_out=ui_dir / "pqa03_vis_mouse_hide.json", prefix="pqa03_mhide",
+        )
+        vis_mouse_hide = bool(vis3_mhide.get("visible"))
+
         rc3_mouse, clk3_mouse, _ = run_uia_driver(
             "click-and-verify",
             target_pid=pid1,
@@ -420,31 +582,74 @@ def main() -> int:
             extra_args=["-AutomationIdSuffix", "aiPreviewStatusBtn", "-ScreenshotPrefix", "pqa03_mouse_restore"],
             env=env,
         )
+        rc3_v2, vis3_mshow, _ = check_ui_visibility(
+            pid1, "aiArtifactPreviewPane", env,
+            json_out=ui_dir / "pqa03_vis_mouse_restore.json", prefix="pqa03_mshow",
+        )
+        vis_mouse_restore = bool(vis3_mshow.get("visible"))
+
         rc3_kbd1, kbd3_1, _ = run_uia_driver(
             "send-hotkey",
             target_pid=pid1,
             out_dir=ui_dir,
             json_out=ui_dir / "pqa03_kbd_hide.json",
             timeout_ms=12000,
-            extra_args=["-InputText", "^+p", "-ScreenshotPrefix", "pqa03_kbd_hide"],
+            extra_args=["-InputText", "Ctrl+Shift+P", "-ScreenshotPrefix", "pqa03_kbd_hide"],
             env=env,
         )
+        rc3_v3, vis3_khide, _ = check_ui_visibility(
+            pid1, "aiArtifactPreviewPane", env,
+            json_out=ui_dir / "pqa03_vis_kbd_hide.json", prefix="pqa03_khide",
+        )
+        vis_kbd_hide = bool(vis3_khide.get("visible"))
+
         rc3_kbd2, kbd3_2, _ = run_uia_driver(
             "send-hotkey",
             target_pid=pid1,
             out_dir=ui_dir,
             json_out=ui_dir / "pqa03_kbd_restore.json",
             timeout_ms=12000,
-            extra_args=["-InputText", "^+p", "-ScreenshotPrefix", "pqa03_kbd_restore"],
+            extra_args=["-InputText", "Ctrl+Shift+P", "-ScreenshotPrefix", "pqa03_kbd_restore"],
             env=env,
         )
-        # Verify visual difference between hidden and visible screenshots (proves real canvas change)
-        shot_a = (clk3_hide.get("after_screenshot") or {}).get("sha256") or (clk3_hide.get("after_screenshot") or {}).get("bytes")
-        shot_b = (clk3_mouse.get("after_screenshot") or {}).get("sha256") or (clk3_mouse.get("after_screenshot") or {}).get("bytes")
-        visual_delta_ok = (shot_a is not None and shot_b is not None and shot_a != shot_b)
-        pqa03_pre_restart_ok = (
-            rc3_hide == 0 and rc3_mouse == 0 and rc3_kbd1 == 0 and rc3_kbd2 == 0 and visual_delta_ok
+        rc3_v4, vis3_kshow, _ = check_ui_visibility(
+            pid1, "aiArtifactPreviewPane", env,
+            json_out=ui_dir / "pqa03_vis_kbd_restore.json", prefix="pqa03_kshow",
         )
+        vis_kbd_restore = bool(vis3_kshow.get("visible"))
+
+        sha_mouse_hide = (clk3_hide.get("after_screenshot") or {}).get("sha256") or ""
+        sha_mouse_restore = (clk3_mouse.get("after_screenshot") or {}).get("sha256") or ""
+        sha_kbd_hide = (kbd3_1.get("after_screenshot") or {}).get("sha256") or ""
+        sha_kbd_restore = (kbd3_2.get("after_screenshot") or {}).get("sha256") or ""
+
+        vis_sequence = [vis_initial, vis_mouse_hide, vis_mouse_restore, vis_kbd_hide, vis_kbd_restore]
+        vis_sequence_ok = (vis_sequence == [True, False, True, False, True])
+        mouse_sha_delta_ok = bool(sha_mouse_hide and sha_mouse_restore and sha_mouse_hide != sha_mouse_restore)
+        kbd_hide_sha_delta_ok = bool(sha_kbd_hide and sha_mouse_restore and sha_kbd_hide != sha_mouse_restore)
+        kbd_restore_sha_delta_ok = bool(sha_kbd_restore and sha_kbd_hide and sha_kbd_restore != sha_kbd_hide)
+        pqa03_pre_restart_ok = (
+            rc3_hide == 0
+            and rc3_mouse == 0
+            and rc3_kbd1 == 0
+            and rc3_kbd2 == 0
+            and vis_sequence_ok
+            and mouse_sha_delta_ok
+            and kbd_hide_sha_delta_ok
+            and kbd_restore_sha_delta_ok
+        )
+
+        # Switch to a fresh chat session before PQA-02 so PQA-01's saved session stays pure
+        # (only PQA-01's 10 turns and its 3 active deliverables for exact restart-restore check).
+        run_uia_driver(
+            "click-and-verify",
+            target_pid=pid1,
+            json_out=ui_dir / "pqa03_new_session.json",
+            timeout_ms=8000,
+            extra_args=["-AutomationIdSuffix", "aiHeaderNewBtn", "-ScreenshotPrefix", "pqa03_new_sess"],
+            env=env,
+        )
+        time.sleep(0.3)
 
         # =====================================================================
         # PQA-02: Heavy 400-line DWG + concurrent UIA latency + cancel + corrupt DWG
@@ -515,15 +720,33 @@ def main() -> int:
             and pqa02_max_lat < 350.0
         )
 
-        # PQA-02 Pass 2: Cancel mid-flight during delayed loopback response
+        # PQA-02 Pass 2: Cancel a REAL executing CAD operation (7,000 filleted rects + 7,000 texts
+        # = 14,000 entities taking ~10s inside warm real AiDwgCore.exe, NOT a loopback HTTP sleep!)
+        cancel_dwg = ws_dir / "pqa02_cancelled_heavy.dwg"
+        if cancel_dwg.exists():
+            cancel_dwg.unlink()
+        heavy_cancel_script = (
+            "cad.layer('ARCH_WALL',1,0.5);\n"
+            "for(var i=0;i<7000;i++){cad.rect(i*10,0,8,500,{layer:'ARCH_WALL',fillet:1});cad.text(i*10,250,'T'+i,5);}\n"
+        )
         server.set_script([
             ScriptedResponse(
-                mode="timeout",
-                delay_s=5.0,
-                close_after_delay=True,
+                mode="sse",
+                status=200,
+                sse_events=make_tool_call_sse(
+                    "call_pqa02_cancel_cad",
+                    "build_dwg_drawing",
+                    {"output_path": str(cancel_dwg), "cad_script": heavy_cancel_script},
+                    "cmpl-pqa02-cancel-a",
+                ),
+            ),
+            ScriptedResponse(
+                mode="sse",
+                status=200,
+                sse_events=make_text_sse("Не должно завершиться: PQA02_CANCEL_UNEXPECTED", "cmpl-pqa02-cancel-b"),
             ),
         ])
-        t_cancel_start = time.monotonic()
+        reqs_before_cancel = len(server.get_records())
         run_uia_driver(
             "send-chat",
             target_pid=pid1,
@@ -531,15 +754,24 @@ def main() -> int:
             timeout_ms=10000,
             extra_args=[
                 "-AutomationIdSuffix", "aiComposerInput",
-                "-InputText", "PQA-02: долгий запрос для отмены",
-                "-WaitReplyMs", "400",
+                "-InputText", "PQA-02: отмена реальной тяжёлой сборки DWG",
+                "-WaitReplyMs", "100",
             ],
             env=env,
         )
-        time.sleep(0.45)
+        # Wait until loopback actually received Request 1 and dispatched the build_dwg_drawing tool_call SSE
+        cad_tool_dispatched = False
+        dispatch_deadline = time.monotonic() + 10.0
+        while time.monotonic() < dispatch_deadline:
+            if len(server.get_records()) > reqs_before_cancel:
+                cad_tool_dispatched = True
+                break
+            time.sleep(0.05)
+
+        # Immediately click aiStopBtn in a single UIA call while AiDwgCore.exe is actively executing;
+        # click-and-verify records before.target_enabled & before.target_offscreen to prove it was active.
         t_esc = time.monotonic()
-        # Click the real Stop button (aiStopBtn) during active generation
-        rc_esc, _, _ = run_uia_driver(
+        rc_esc, stop_clk_res, _ = run_uia_driver(
             "click-and-verify",
             target_pid=pid1,
             out_dir=ui_dir,
@@ -548,8 +780,33 @@ def main() -> int:
             extra_args=["-AutomationIdSuffix", "aiStopBtn", "-ScreenshotPrefix", "pqa02_cancel"],
             env=env,
         )
+        stop_before = stop_clk_res.get("before") or {}
+        stop_btn_was_visible = (
+            rc_esc == 0
+            and bool(stop_before.get("target_enabled"))
+            and (stop_before.get("target_offscreen") is False)
+        )
+        # Wait for cancel to complete cleanly: aiStopBtn disappears and aiSendBtn re-enables
+        cancel_completed_cleanly = False
+        cancel_deadline = time.monotonic() + 12.0
+        while time.monotonic() < cancel_deadline:
+            _, st_after, _ = check_ui_visibility(pid1, "aiStopBtn", env, min_width=10, min_height=10)
+            _, snd_after, _ = check_ui_visibility(pid1, "aiSendBtn", env, min_width=10, min_height=10)
+            if (not st_after.get("visible")) and snd_after.get("visible") and snd_after.get("is_enabled"):
+                cancel_completed_cleanly = True
+                break
+            time.sleep(0.15)
         cancel_ms = int((time.monotonic() - t_esc) * 1000)
-        time.sleep(0.8)
+        time.sleep(0.5)
+
+        # Check that cancelled CAD output is NOT left as a valid/registered deliverable
+        _, deliv_after_cancel, _ = list_ui_items(pid1, "wsSessionFilesList", env)
+        cancel_in_ui = any(
+            "pqa02_cancelled_heavy.dwg" in f"{it.get('Name', '')} {it.get('HelpText', '')}".lower()
+            for it in (deliv_after_cancel.get("items") or [])
+        )
+        cancel_file_exists = cancel_dwg.exists()
+        cancel_no_partial_deliverable = (not cancel_in_ui) and (not cancel_file_exists)
         source_guard_unchanged = (sha256_file(source_guard) == source_guard_sha_before)
         dangling_dwg_cores = count_running_dwg_cores()
 
@@ -590,7 +847,11 @@ def main() -> int:
         corrupt_unchanged = (sha256_file(corrupted_dwg) == corrupted_sha_before)
         pqa02_ok = (
             pqa02_heavy_ok
+            and cad_tool_dispatched
+            and stop_btn_was_visible
             and rc_esc == 0
+            and cancel_completed_cleanly
+            and cancel_no_partial_deliverable
             and source_guard_unchanged
             and rc2_corrupt == 0
             and res2_corrupt.get("verified") is True
@@ -602,7 +863,13 @@ def main() -> int:
             "heavy_dwg_created": heavy_dwg.is_file(),
             "concurrent_max_latency_ms": pqa02_max_lat,
             "concurrent_p95_latency_ms": pqa02_p95_lat,
+            "cad_tool_dispatched": cad_tool_dispatched,
+            "stop_btn_was_visible": stop_btn_was_visible,
+            "cancel_completed_cleanly": cancel_completed_cleanly,
             "cancel_duration_ms": cancel_ms,
+            "cancel_file_exists": cancel_file_exists,
+            "cancel_in_ui_deliverables": cancel_in_ui,
+            "cancel_no_partial_deliverable": cancel_no_partial_deliverable,
             "source_guard_unchanged": source_guard_unchanged,
             "dangling_dwg_cores": dangling_dwg_cores,
             "corrupted_dwg_handled": res2_corrupt.get("verified") is True,
@@ -644,6 +911,7 @@ def main() -> int:
         no_false_write_on_abort = (not pqa05_out.exists()) and (proc1.poll() is None)
 
         # Step 5b: HTTP 503 -> automatic retry -> late_duplicate tool_call -> single consistent DWG
+        reqs_before_5b = len(server.get_records())
         server.set_script([
             ScriptedResponse(mode="http_503", status=503, body={"error": {"message": "transient 503"}}),
             ScriptedResponse(
@@ -680,7 +948,25 @@ def main() -> int:
             ],
             env=env,
         )
-        reqs_after_5 = len(server.get_records())
+        all_recs_after_5 = server.get_records()
+        reqs_after_5 = len(all_recs_after_5)
+        recs_5b = all_recs_after_5[reqs_before_5b:]
+        # Operation-log verification: count role=="tool" messages for call_pqa05_unique sent back to LLM
+        # In the follow-up request after tool execution, there MUST be EXACTLY 1 tool result for call_pqa05_unique!
+        tool_result_counts_per_req = [
+            sum(1 for tm in (r.get("tool_messages") or []) if tm.get("tool_call_id") == "call_pqa05_unique")
+            for r in recs_5b
+        ]
+        max_tool_results_for_unique = max(tool_result_counts_per_req) if tool_result_counts_per_req else 0
+        # Also verify file mtime/size stability over 0.5s (no delayed duplicate write)
+        mtime_1 = pqa05_out.stat().st_mtime_ns if pqa05_out.is_file() else 0
+        size_1 = pqa05_out.stat().st_size if pqa05_out.is_file() else 0
+        time.sleep(0.5)
+        mtime_2 = pqa05_out.stat().st_mtime_ns if pqa05_out.is_file() else 0
+        size_2 = pqa05_out.stat().st_size if pqa05_out.is_file() else 0
+        file_stable_single_write = (mtime_1 > 0 and mtime_1 == mtime_2 and size_1 == size_2)
+        pqa05_single_exec_verified = (max_tool_results_for_unique == 1) and file_stable_single_write
+
         pqa05_oracle = dwg_inspect_oracle(args.dwg_core, pqa05_out) if pqa05_out.is_file() else {"ok": False}
         pqa05_single_ok = (
             no_false_write_on_abort
@@ -688,6 +974,7 @@ def main() -> int:
             and pqa05_oracle.get("ok") is True
             and ("PQA05_SINGLE_WRITE" in extract_all_strings(pqa05_oracle))
             and (sha256_file(source_guard) == source_guard_sha_before)
+            and pqa05_single_exec_verified
         )
         pqa05_pre_restart_ok = (
             rc5 == 0
@@ -697,7 +984,7 @@ def main() -> int:
         )
 
         # =====================================================================
-        # Full Process Restart & Persistence Verification (for PQA-01, PQA-03, PQA-05)
+        # Full Process Restart & Real Session Restore Verification (PQA-01/03/05)
         # =====================================================================
         term1 = terminate_process_cleanly(proc1)
         proc1 = None
@@ -705,7 +992,53 @@ def main() -> int:
         pid2 = proc2.pid
         ws2_text = str(((find_el(ins2, id_suffix="wsPathLabel")) or {}).get("Name") or "")
         restart_base_ok = (pid2 != pid1) and ("isolated_workspace" in ws2_text)
-        restart_pqa01_ok = restart_base_ok and plan_a_final.is_file() and plan_b_v1.is_file()
+
+        # Reopen the saved PQA-01 session from the Sessions popup and verify UI deliverables restore!
+        rc_open_sess, _, _ = run_uia_driver(
+            "click-and-verify",
+            target_pid=pid2,
+            out_dir=ui_dir,
+            json_out=ui_dir / "pqa01_restart_open_sessions.json",
+            timeout_ms=10000,
+            extra_args=["-AutomationIdSuffix", "aiSessionSelectorBtn", "-ScreenshotPrefix", "pqa01_restart_sess_popup"],
+            env=env,
+        )
+        time.sleep(0.35)
+        rc_pick_sess, pick_res, _ = run_uia_driver(
+            "click-popup-item",
+            target_pid=pid2,
+            out_dir=ui_dir,
+            json_out=ui_dir / "pqa01_restart_pick_session.json",
+            timeout_ms=10000,
+            extra_args=[
+                "-AutomationIdSuffix", "aiSessionsList",
+                "-SearchBoxSuffix", "aiSidebarSearchEdit",
+                "-SearchText", "PQA-01",
+                "-ItemIndex", "0",
+                "-ScreenshotPrefix", "pqa01_restart_restored",
+            ],
+            env=env,
+        )
+        # Poll briefly for restored session deliverables list in UI
+        deliv_restart_res: dict[str, Any] = {}
+        restore_deadline = time.monotonic() + 6.0
+        while time.monotonic() < restore_deadline:
+            _, deliv_restart_res, _ = list_ui_items(
+                pid2, "wsSessionFilesList", env, json_out=ui_dir / "pqa01_deliverables_restart.json"
+            )
+            if int(deliv_restart_res.get("count") or 0) > 0:
+                break
+            time.sleep(0.25)
+        ui_deliv_restart = check_three_deliverables_in_items(deliv_restart_res.get("items") or [])
+        session_restored_after_restart = (rc_open_sess == 0 and rc_pick_sess == 0 and ui_deliv_restart["count"] > 0)
+
+        restart_pqa01_ok = (
+            restart_base_ok
+            and plan_a_final.is_file()
+            and plan_b_v1.is_file()
+            and session_restored_after_restart
+            and ui_deliv_restart["all_3_active_ok"]
+        )
         restart_pqa05_ok = restart_base_ok and pqa05_out.is_file()
         terminate_process_cleanly(proc2)
         proc2 = None
@@ -716,6 +1049,7 @@ def main() -> int:
             and b_preserved
             and sensitivity_catches_stale
             and pdf_ok
+            and ui_deliv_turn10["all_3_active_ok"]
             and restart_pqa01_ok
         )
         checks["PQA-01"] = {
@@ -725,6 +1059,9 @@ def main() -> int:
             "branch_b_preserved": b_preserved,
             "sensitivity_catches_stale": sensitivity_catches_stale,
             "pdf_ok": pdf_ok,
+            "ui_deliverables_turn10": ui_deliv_turn10,
+            "session_restored_after_restart": session_restored_after_restart,
+            "ui_deliverables_restart": ui_deliv_restart,
             "restart_ok": restart_pqa01_ok,
             "first_pid": pid1,
             "second_pid": pid2,
@@ -737,7 +1074,18 @@ def main() -> int:
             "status": "PASS" if pqa03_ok else "FAIL",
             "mouse_toggle_rc": [rc3_hide, rc3_mouse],
             "keyboard_hotkey_rc": [rc3_kbd1, rc3_kbd2],
-            "visual_delta_verified": visual_delta_ok,
+            "visibility_sequence": vis_sequence,
+            "visibility_sequence_expected": [True, False, True, False, True],
+            "visibility_sequence_ok": vis_sequence_ok,
+            "screenshots_sha256": {
+                "mouse_hide": sha_mouse_hide,
+                "mouse_restore": sha_mouse_restore,
+                "kbd_hide": sha_kbd_hide,
+                "kbd_restore": sha_kbd_restore,
+            },
+            "mouse_sha_delta_ok": mouse_sha_delta_ok,
+            "kbd_hide_sha_delta_ok": kbd_hide_sha_delta_ok,
+            "kbd_restore_sha_delta_ok": kbd_restore_sha_delta_ok,
             "restart_ok": restart_base_ok,
         }
         if not pqa03_ok:
@@ -748,6 +1096,9 @@ def main() -> int:
             "status": "PASS" if pqa05_ok else "FAIL",
             "no_false_write_on_abort": no_false_write_on_abort,
             "fault_requests_seen": reqs_after_5 - reqs_before_5,
+            "call_pqa05_unique_tool_result_count": max_tool_results_for_unique,
+            "file_stable_single_write": file_stable_single_write,
+            "single_exec_verified": pqa05_single_exec_verified,
             "single_dwg_oracle_ok": pqa05_single_ok,
             "recovery_verified": res5.get("verified"),
             "restart_ok": restart_pqa05_ok,

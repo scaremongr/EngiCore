@@ -252,10 +252,18 @@ foreach ($lvl in $allLevels) {
             }
         }
         'Gui' {
-            $script = Join-Path $root 'qa\gui\run_gui_pqa.py'
+            $script = if ($GuiSmoke) {
+                Join-Path $root 'qa\gui\run_gui_pqa.py'
+            } else {
+                Join-Path $root 'qa\gui\run_full_gui_pqa.py'
+            }
+            $scriptRel = if ($GuiSmoke) { 'qa/gui/run_gui_pqa.py' } else { 'qa/gui/run_full_gui_pqa.py' }
             if (-not (Test-Path -LiteralPath $script)) {
-                $levelResults[$lvl] = [ordered]@{ status = 'NOT RUN'; mandatory = $isMandatory; reason = 'qa/gui/run_gui_pqa.py not yet integrated'; duration_ms = 0 }
-                $missingSources.Add([ordered]@{ source = 'qa/gui/run_gui_pqa.py'; reason = 'Not present in checkout' })
+                $levelResults[$lvl] = [ordered]@{ status = 'NOT RUN'; mandatory = $isMandatory; reason = "$scriptRel not yet integrated"; duration_ms = 0 }
+                $missingSources.Add([ordered]@{ source = $scriptRel; reason = 'Not present in checkout' })
+            } elseif (-not $GuiSmoke -and (-not $ResolvedDwgCore -or -not (Test-Path -LiteralPath $ResolvedDwgCore))) {
+                $levelResults[$lvl] = [ordered]@{ status = 'BLOCKED'; mandatory = $isMandatory; reason = "AiDwgCore.exe required for full GUI PQA (-DwgCore)"; duration_ms = 0 }
+                $missingSources.Add([ordered]@{ source = 'AiDwgCore.exe'; reason = 'Not found (pass -DwgCore or build dwg_core)' })
             } else {
                 $guiOutDir = Join-Path $OutDir 'gui_run'
                 New-Item -ItemType Directory -Path $guiOutDir -Force | Out-Null
@@ -268,13 +276,17 @@ foreach ($lvl in $allLevels) {
                 $st = if ($r.ExitCode -eq 0) { 'PASS' } elseif ($r.ExitCode -eq 2) { 'BLOCKED' } else { 'FAIL' }
                 $levelResults[$lvl] = [ordered]@{ status = $st; mandatory = $isMandatory; reason = $r.Output; duration_ms = $r.DurationMs }
                 $checks.Add([ordered]@{
-                    check_id = 'W7-2-gui-uia'
+                    check_id = if ($GuiSmoke) { 'W7-2-gui-smoke' } else { 'W7-2-gui-full-pqa' }
                     level = 'Gui'
-                    expected = 'Live AiEngineer.exe UIA startup, screenshot, restart & telemetry checks pass'
-                    observed = "exit=$($r.ExitCode); smoke=$GuiSmoke"
+                    expected = if ($GuiSmoke) {
+                        'Live AiEngineer.exe --smoke-test UIA startup, screenshot & telemetry checks pass'
+                    } else {
+                        'Full live GUI contract PQA-01/02/03/05 passes (visibility transitions, real CAD cancel, single tool exec, 3 active deliverables after Turn 10 & restart restore)'
+                    }
+                    observed = "exit=$($r.ExitCode); script=$scriptRel; smoke=$GuiSmoke"
                     status = $st
                     duration_ms = $r.DurationMs
-                    evidence_refs = @('gui_pqa.log')
+                    evidence_refs = @('gui_pqa.log', 'gui_run/ui/full_gui_pqa_report.json')
                     uncovered_levels = if ($GuiSmoke) { @('Interactive-PQA-01-02-03-05') } else { @() }
                 })
             }
@@ -324,16 +336,51 @@ if ($vpCandidate -and (Test-Path -LiteralPath $vpCandidate)) {
     $vpOut = (& git -C $vpCandidate rev-parse --short HEAD 2>$null | Out-String).Trim()
     if ($vpOut) { $vprojectSha = $vpOut }
 }
+$binBase = if ($BuildDir) {
+    $candRel = Join-Path $BuildDir 'bin\Release'
+    if (Test-Path -LiteralPath $candRel) { $candRel } else { $BuildDir }
+} else {
+    Join-Path $root 'build_cmake\bin\Release'
+}
+$qtBinDir = Join-Path $QtRoot 'bin'
+
+function Get-BinaryManifestEntry {
+    param([string]$Name, [string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+    $fi = Get-Item -LiteralPath $Path
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    return [ordered]@{
+        name = $Name
+        path = $fi.FullName
+        sha256 = $hash
+        bytes = [int64]$fi.Length
+        file_version = [string]$fvi.FileVersion
+        product_version = [string]$fvi.ProductVersion
+        last_write_utc = $fi.LastWriteTimeUtc.ToString('o')
+    }
+}
+
 $artHashes = [ordered]@{}
+$loadedDlls = New-Object 'System.Collections.Generic.List[object]'
 foreach ($pair in @(
-    @{ k = 'AiCore.dll'; p = (Join-Path $root 'build_cmake\bin\Release\AiCore.dll') },
-    @{ k = 'AiCoreUi.dll'; p = (Join-Path $root 'build_cmake\bin\Release\AiCoreUi.dll') },
-    @{ k = 'AiCoreTests.exe'; p = (Join-Path $root 'build_cmake\bin\Release\AiCoreTests.exe') },
-    @{ k = 'AiEngineer.exe'; p = (Join-Path $root 'build_cmake\bin\Release\AiEngineer.exe') },
-    @{ k = 'AiDwgCore.exe'; p = $ResolvedDwgCore }
+    @{ k = 'AiCore.dll'; p = (Join-Path $binBase 'AiCore.dll') },
+    @{ k = 'AiCoreUi.dll'; p = (Join-Path $binBase 'AiCoreUi.dll') },
+    @{ k = 'AiCoreTests.exe'; p = (Join-Path $binBase 'AiCoreTests.exe') },
+    @{ k = 'AiEngineer.exe'; p = (Join-Path $binBase 'AiEngineer.exe') },
+    @{ k = 'AiDwgCore.exe'; p = $ResolvedDwgCore },
+    @{ k = 'Qt6Core.dll'; p = (Join-Path $qtBinDir 'Qt6Core.dll') },
+    @{ k = 'Qt6Gui.dll'; p = (Join-Path $qtBinDir 'Qt6Gui.dll') },
+    @{ k = 'Qt6Widgets.dll'; p = (Join-Path $qtBinDir 'Qt6Widgets.dll') },
+    @{ k = 'Qt6Network.dll'; p = (Join-Path $qtBinDir 'Qt6Network.dll') },
+    @{ k = 'Qt6Pdf.dll'; p = (Join-Path $qtBinDir 'Qt6Pdf.dll') }
 )) {
-    if ($pair.p -and (Test-Path -LiteralPath $pair.p)) {
-        $artHashes[$pair.k] = (Get-FileHash -LiteralPath $pair.p -Algorithm SHA256).Hash.ToLowerInvariant()
+    $entry = Get-BinaryManifestEntry -Name $pair.k -Path $pair.p
+    if ($entry) {
+        if ($pair.k -like 'Ai*') {
+            $artHashes[$pair.k] = $entry.sha256
+        }
+        $loadedDlls.Add($entry)
     }
 }
 
@@ -349,6 +396,7 @@ $manifestObj = [ordered]@{
         vproject_sha = $vprojectSha
     }
     artifacts_hashes = $artHashes
+    loaded_dlls = $loadedDlls
     data_profile = 'synthetic'
     environment = [ordered]@{
         os = [Environment]::OSVersion.VersionString

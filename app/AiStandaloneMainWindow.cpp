@@ -20,6 +20,7 @@
 #include "security/AiSecurityAuditCenter.h"
 #include "twin/AiProjectTwinSync.h"
 
+#include <QAbstractNativeEventFilter>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -35,6 +36,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
@@ -50,6 +52,12 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -538,11 +546,64 @@ void AiStandaloneMainWindow::setupMenus()
     mTogglePreviewAct = viewMenu->addAction(tr("Панель предпросмотра"));
     mTogglePreviewAct->setObjectName(QStringLiteral("aiActionTogglePreview"));
     mTogglePreviewAct->setCheckable(true);
-    mTogglePreviewAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+P")));
+    mTogglePreviewAct->setShortcuts({
+        QKeySequence(QStringLiteral("Ctrl+Shift+P")),
+        QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key(0x0417)), // Russian Cyrillic 'З' (same physical VK_P)
+        QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key(0x0437)), // Russian Cyrillic 'з'
+    });
+    mTogglePreviewAct->setShortcutContext(Qt::ApplicationShortcut);
+    addAction(mTogglePreviewAct);
     connect(mTogglePreviewAct, &QAction::toggled, this, [this](bool visible) {
         mPreviewDismissed = !visible;
         setPreviewVisible(visible);
     });
+    // Handle physical Ctrl+Shift+VK_P (0x50) at the native Win32 WM_KEYDOWN level so it works
+    // identically under English, Russian, or any other keyboard layout, and works via direct
+    // PostMessage without requiring global SendInput or foreground focus stealing.
+#ifdef Q_OS_WIN
+    struct PreviewVkPNativeFilter final : QObject, QAbstractNativeEventFilter {
+        QPointer<QWidget> win;
+        QPointer<QAction> act;
+        bool postedCtrl = false;
+        bool postedShift = false;
+        PreviewVkPNativeFilter(QWidget *w, QAction *a) : QObject(w), win(w), act(a) {
+            if (qApp) qApp->installNativeEventFilter(this);
+        }
+        ~PreviewVkPNativeFilter() override {
+            if (qApp) qApp->removeNativeEventFilter(this);
+        }
+        bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result) override {
+            if (eventType != "windows_generic_MSG" || !win || !act || !message) return false;
+            const MSG *msg = static_cast<const MSG *>(message);
+            if (msg->message != WM_KEYDOWN && msg->message != WM_SYSKEYDOWN
+                && msg->message != WM_KEYUP && msg->message != WM_SYSKEYUP) {
+                return false;
+            }
+            if (!win->testAttribute(Qt::WA_WState_Created)) return false;
+            const HWND topHwnd = reinterpret_cast<HWND>(win->effectiveWinId());
+            if (!topHwnd || (msg->hwnd != topHwnd && !IsChild(topHwnd, msg->hwnd))) return false;
+            if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) {
+                if (msg->wParam == VK_CONTROL) { postedCtrl = true; return false; }
+                if (msg->wParam == VK_SHIFT) { postedShift = true; return false; }
+                if (msg->wParam == 0x50 /* VK_P */ && (msg->lParam & 0x40000000) == 0) {
+                    const bool ctrl = postedCtrl || ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+                    const bool shift = postedShift || ((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                    if (ctrl && shift && !alt) {
+                        QMetaObject::invokeMethod(act, &QAction::toggle, Qt::QueuedConnection);
+                        if (result) *result = 0;
+                        return true;
+                    }
+                }
+            } else if (msg->message == WM_KEYUP || msg->message == WM_SYSKEYUP) {
+                if (msg->wParam == VK_CONTROL) { postedCtrl = false; return false; }
+                if (msg->wParam == VK_SHIFT) { postedShift = false; return false; }
+            }
+            return false;
+        }
+    };
+    new PreviewVkPNativeFilter(this, mTogglePreviewAct);
+#endif
 
     viewMenu->addSeparator();
 
