@@ -123,7 +123,7 @@ void AiQualityBar::notifyTurnStarted()
     mHasTurnStartSnapshot = true;
 }
 
-void AiQualityBar::beginAnswer(const QString &delivery)
+void AiQualityBar::beginAnswer(const QString &delivery, const QJsonObject &turnDims)
 {
     clearAnswer();
     const bool hadTurnSnapshot = mHasTurnStartSnapshot;
@@ -171,7 +171,22 @@ void AiQualityBar::beginAnswer(const QString &delivery)
             ? QStringLiteral("unknown") : QCoreApplication::instance()->property("aiQualityBuild").toString()},
         {"delivery", delivery}
     };
-    if (mHost) mSnapshot["build_id"] = mHost->buildId();
+    if (mHost) {
+        mSnapshot["build_id"] = mHost->buildId();
+        static const QStringList kAllowedDims = {
+            QStringLiteral("aicore_build_id"), QStringLiteral("dwg_build_id"),
+            QStringLiteral("app_version"), QStringLiteral("aicore_version"),
+            QStringLiteral("dwg_core_version"), QStringLiteral("runner_type"),
+            QStringLiteral("operation_class"), QStringLiteral("provider_type"),
+            QStringLiteral("verification_status")
+        };
+        const QJsonObject hostMeta = mHost->metadata();
+        for (const QString &k : kAllowedDims) {
+            const QString val = turnDims.contains(k) ? turnDims.value(k).toString().trimmed()
+                                                     : hostMeta.value(k).toString().trimmed();
+            if (!val.isEmpty()) mSnapshot[k] = val;
+        }
+    }
     record(QStringLiteral("unrated"), QStringLiteral("none"));
     if (!mSnapshot.isEmpty()) show();
 }

@@ -18,6 +18,7 @@ public:
     virtual bool available() const = 0;
     virtual QString buildId() const = 0;
     virtual quint64 contextGeneration() const { return 1; }
+    virtual QJsonObject metadata() const { return {}; }
     virtual void recordContextDrop() {}
     virtual void submit(const QJsonObject &item) = 0;
     static AiQualitySink *current();
@@ -34,7 +35,7 @@ public:
     explicit AiQualityBar(QWidget *parent);
     void setPilotDirectory(const QString &path);
     void notifyTurnStarted();
-    void beginAnswer(const QString &delivery);
+    void beginAnswer(const QString &delivery, const QJsonObject &turnDims = {});
     void clearAnswer();
 
 private:

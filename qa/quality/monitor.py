@@ -121,6 +121,131 @@ def aggregate(entries):
                 groups=groups, findings=findings)
 
 
+def summarize_runtime_and_quality(
+    feedback_report,
+    *,
+    runtime_rows=None,
+    verification_counts=None,
+    allow_installation_id=False,
+    distinct_installations=None,
+    deployment_registry_total=None,
+    last_event_utc=None,
+    now_utc=None,
+):
+    """Separate runtime requests, tool attempts, deliveries, verifications, feedback, and errors.
+
+    Never estimates machine count without allow_installation_id=True and never computes
+    adoption percentage without an explicit deployment_registry_total.
+    """
+    runtime_rows = list(runtime_rows or [])
+    by_unit = {}
+    for row in runtime_rows:
+        unit = row.get("unit")
+        acc = by_unit.setdefault(unit, Counter())
+        for key in ("completed", "succeeded", "technical_failed", "cancelled", "denied", "dropped"):
+            val = row.get(key, 0)
+            if type(val) is int and val > 0:
+                acc[key] += val
+
+    groups = feedback_report.get("groups", []) if isinstance(feedback_report, dict) else []
+    fb_total = sum(g["total"] for g in groups)
+    fb_rated = sum(g["rated"] for g in groups)
+    fb_pos = sum(g["positive"] for g in groups)
+    fb_neg = sum(g["negative"] for g in groups)
+    fb_unrated = sum(g["unrated"] for g in groups)
+    fb_errors = sum(g["errors"] for g in groups)
+    fb_after_success = sum(g["negative_after_success"] for g in groups)
+
+    ver_src = dict(verification_counts or {})
+    ver_summary = {
+        k: int(ver_src.get(k, 0) or 0)
+        for k in ("verified", "unverified", "failed", "not_applicable", "unknown")
+    }
+    ver_summary["total"] = sum(ver_summary.values())
+
+    runtime_failed = sum(c["technical_failed"] for c in by_unit.values())
+    total_denied = sum(c["denied"] for c in by_unit.values())
+    total_dropped = sum(c["dropped"] for c in by_unit.values())
+
+    if allow_installation_id and type(distinct_installations) is int and distinct_installations >= 0:
+        machine_count = distinct_installations
+        machine_reason = "ok"
+    else:
+        machine_count = None
+        machine_reason = "installation_id_disabled_version_activity_only"
+
+    if (machine_count is not None and type(deployment_registry_total) is int
+            and deployment_registry_total > 0):
+        adoption_pct = round(100.0 * machine_count / deployment_registry_total, 1)
+        adoption_reason = "ok"
+    else:
+        adoption_pct = None
+        adoption_reason = (
+            "missing_deployment_registry"
+            if not (type(deployment_registry_total) is int and deployment_registry_total > 0)
+            else "installation_id_disabled_version_activity_only"
+        )
+
+    lag_seconds = None
+    if last_event_utc:
+        last_dt = datetime.fromisoformat(last_event_utc.replace("Z", "+00:00"))
+        ref_dt = (datetime.fromisoformat(now_utc.replace("Z", "+00:00"))
+                  if now_utc else datetime.now(timezone.utc))
+        lag_seconds = max(0, int((ref_dt - last_dt).total_seconds()))
+
+    def _unit_block(name):
+        c = by_unit.get(name, Counter())
+        return {
+            "total": c["completed"],
+            "succeeded": c["succeeded"],
+            "technical_failed": c["technical_failed"],
+            "cancelled": c["cancelled"],
+        }
+
+    return {
+        "schema_version": 1,
+        "series": {
+            "requests": _unit_block("model_request"),
+            "tool_attempts": _unit_block("tool_attempt"),
+            "deliveries": _unit_block("delivery"),
+            "verifications": ver_summary,
+            "feedback": {
+                "total": fb_total,
+                "rated": fb_rated,
+                "positive": fb_pos,
+                "negative": fb_neg,
+                "unrated": fb_unrated,
+                "response_pct": pct(fb_rated, fb_total),
+                "negative_pct": pct(fb_neg, fb_rated),
+                "negative_after_success": fb_after_success,
+                "small_sample": fb_rated < 10,
+            },
+            "technical_errors": {
+                "runtime_failed": runtime_failed,
+                "feedback_delivery_errors": fb_errors,
+            },
+        },
+        "drops_and_skips": {
+            "denied": total_denied,
+            "dropped": total_dropped,
+            "unrated_feedback": fb_unrated,
+        },
+        "freshness": {
+            "last_event_utc": last_event_utc,
+            "lag_seconds": lag_seconds,
+        },
+        "coverage": {
+            "distinct_builds": sorted({g["build_id"] for g in groups}),
+            "allow_installation_id": bool(allow_installation_id),
+            "machine_count": machine_count,
+            "machine_count_reason": machine_reason,
+            "deployment_registry_total": deployment_registry_total,
+            "adoption_pct": adoption_pct,
+            "adoption_pct_reason": adoption_reason,
+        },
+    }
+
+
 def render(report):
     lines = ["# Качество ответов инженерам", ""]
     if not report["groups"]:

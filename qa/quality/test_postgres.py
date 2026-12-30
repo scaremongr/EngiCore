@@ -332,6 +332,68 @@ class RoundTrip(unittest.TestCase):
         finally:
             pg.stop_and_cleanup()
 
+    def test_dimensions_view_and_changed_days_v1_compat(self):
+        pg = self._start_pg()
+        try:
+            pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            pg.run_sql("""
+                GRANT SELECT ON public.v_ai_quality_dimensions_daily TO w8_reader;
+                GRANT SELECT ON public.v_ai_feedback_changed_days TO w8_reader;
+            """)
+            today = datetime.now(timezone.utc).date().isoformat()
+            # Legacy 8-field payload stays valid with defaults
+            v1_row = example(day=today, rating="positive")
+            self.assertEqual(self._send(pg, v1_row, user="w8_writer"), "accepted")
+            # Extended payload with component versions and verification status
+            ext_row = example(
+                day=today,
+                delivery="verified_delivery",
+                rating="negative",
+                reason="incorrect",
+                aicore_build_id="aicore-b4e2045",
+                dwg_build_id="dwg-1.1.0",
+                app_version="2.1.6285",
+                aicore_version="1.0.0",
+                dwg_core_version="1.1.0",
+                runner_type="agent_runner",
+                operation_class="dwg",
+                provider_type="openai_compat",
+                verification_status="failed",
+            )
+            self.assertEqual(self._send(pg, ext_row, user="w8_writer"), "accepted")
+            # Invalid verification_status rejected
+            self._send(pg, dict(ext_row, answer_id=example()["answer_id"], verification_status="bogus"),
+                       user="w8_writer", error=True)
+
+            dims = pg.run_sql("""
+                SELECT aicore_build_id, operation_class, verification_status, answers
+                FROM public.v_ai_quality_dimensions_daily
+                WHERE rating = 'negative'
+            """, user="w8_reader").stdout.strip()
+            self.assertEqual(dims, "aicore-b4e2045|dwg|failed|1")
+
+            v1_dims = pg.run_sql("""
+                SELECT aicore_build_id, runner_type, verification_status, answers
+                FROM public.v_ai_quality_dimensions_daily
+                WHERE rating = 'positive'
+            """, user="w8_reader").stdout.strip()
+            self.assertEqual(v1_dims, "unknown|unknown|not_applicable|1")
+
+            changed = pg.run_sql(
+                "SELECT day, max_received_at IS NOT NULL FROM public.v_ai_feedback_changed_days",
+                user="w8_reader",
+            ).stdout.strip()
+            self.assertEqual(changed, f"{today}|t")
+            # Rollback drops new views too while keeping data
+            pg.run_file(ROLLBACK, user="postgres")
+            self.assertEqual(
+                pg.run_sql("SELECT to_regclass('public.v_ai_quality_dimensions_daily') IS NULL AND to_regclass('public.v_ai_feedback_changed_days') IS NULL").stdout.strip(),
+                "t",
+            )
+        finally:
+            pg.stop_and_cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

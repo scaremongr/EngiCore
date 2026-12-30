@@ -9,6 +9,16 @@ BEGIN
         DROP FUNCTION public.fn_ai_quality_feedback_v1(jsonb);
     END IF;
 
+    IF pg_catalog.to_regclass('public.v_ai_quality_dimensions_daily') IS NOT NULL THEN
+        REVOKE ALL ON public.v_ai_quality_dimensions_daily FROM PUBLIC;
+        DROP VIEW public.v_ai_quality_dimensions_daily;
+    END IF;
+
+    IF pg_catalog.to_regclass('public.v_ai_feedback_changed_days') IS NOT NULL THEN
+        REVOKE ALL ON public.v_ai_feedback_changed_days FROM PUBLIC;
+        DROP VIEW public.v_ai_feedback_changed_days;
+    END IF;
+
     IF pg_catalog.to_regclass('public.v_ai_task_metrics_daily') IS NOT NULL THEN
         REVOKE ALL ON public.v_ai_task_metrics_daily FROM PUBLIC;
         DROP VIEW public.v_ai_task_metrics_daily;

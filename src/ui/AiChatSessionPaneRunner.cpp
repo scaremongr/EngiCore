@@ -1461,8 +1461,49 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
 
 void AiChatSessionPane::finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive)
 {
-    if (mActiveScheduleRunId.isEmpty())
-        mQualityBar->beginAnswer(aiRunDeliveryStatusToString(mLastDeliveryStatus));
+    if (mActiveScheduleRunId.isEmpty()) {
+        QString providerTag = QStringLiteral("unknown");
+        switch (currentProfile().provider) {
+        case AiProviderType::Ollama:
+        case AiProviderType::LmStudioOrVllm: providerTag = QStringLiteral("ollama"); break;
+        case AiProviderType::AnthropicClaude: providerTag = QStringLiteral("anthropic"); break;
+        case AiProviderType::GoogleGemini: providerTag = QStringLiteral("gemini"); break;
+        case AiProviderType::ClaudeCli:
+        case AiProviderType::CodexCli:
+        case AiProviderType::GeminiCli: providerTag = QStringLiteral("cli_subscription"); break;
+        default: providerTag = QStringLiteral("openai_compat"); break;
+        }
+        QString opClass = QStringLiteral("chat_only");
+        QString verStatus = QStringLiteral("not_applicable");
+        const auto allRecs = mTurnVerificationLedger.allRecords();
+        if (!allRecs.isEmpty()) {
+            const bool anyFailed = !mTurnVerificationLedger.failedRecords().isEmpty();
+            const bool anyStale = !mTurnVerificationLedger.staleRecords().isEmpty();
+            if (anyFailed || anyStale) verStatus = QStringLiteral("failed");
+            else if (mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()) verStatus = QStringLiteral("unverified");
+            else verStatus = QStringLiteral("verified");
+            const QString target = allRecs.last().targetKey.toLower();
+            if (target.endsWith(QLatin1String(".dwg")) || target.endsWith(QLatin1String(".dxf"))) opClass = QStringLiteral("dwg");
+            else if (target.endsWith(QLatin1String(".pdf"))) opClass = QStringLiteral("pdf");
+            else if (target.endsWith(QLatin1String(".docx")) || target.endsWith(QLatin1String(".doc"))) opClass = QStringLiteral("word");
+            else if (target.endsWith(QLatin1String(".xlsx")) || target.endsWith(QLatin1String(".xls"))) opClass = QStringLiteral("excel");
+            else opClass = QStringLiteral("file");
+        } else if (!mToolLogs.isEmpty()) {
+            const QString tn = mToolLogs.last().toolName.toLower();
+            if (tn.contains(QLatin1String("dwg")) || tn.contains(QLatin1String("dxf"))) opClass = QStringLiteral("dwg");
+            else if (tn.contains(QLatin1String("pdf"))) opClass = QStringLiteral("pdf");
+            else if (tn.contains(QLatin1String("word")) || tn.contains(QLatin1String("docx"))) opClass = QStringLiteral("word");
+            else if (tn.contains(QLatin1String("excel")) || tn.contains(QLatin1String("xlsx"))) opClass = QStringLiteral("excel");
+            else opClass = QStringLiteral("host_db");
+        }
+        const QJsonObject dims{
+            {QStringLiteral("runner_type"), runnerActive ? QStringLiteral("agent_runner") : QStringLiteral("legacy_chat")},
+            {QStringLiteral("provider_type"), providerTag},
+            {QStringLiteral("operation_class"), opClass},
+            {QStringLiteral("verification_status"), verStatus}
+        };
+        mQualityBar->beginAnswer(aiRunDeliveryStatusToString(mLastDeliveryStatus), dims);
+    }
     if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
         QStringList details;
         for (const auto &fr : mTurnVerificationLedger.failedRecords()) {

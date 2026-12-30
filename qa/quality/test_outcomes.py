@@ -58,6 +58,55 @@ class OutcomeTests(unittest.TestCase):
                                   example(day=str(date(2026, 12, 29)))])
         self.assertEqual(len(report["groups"]), 3)
 
+    def test_separated_series_and_coverage_guardrails(self):
+        feedback_report = monitor.analyze([
+            example(delivery="answer", rating="positive"),
+            example(delivery="verified_delivery", rating="negative", reason="incorrect"),
+            example(delivery="error", rating="unrated"),
+        ])
+        runtime_rows = [
+            dict(unit="model_request", completed=20, succeeded=18, technical_failed=2, cancelled=0, denied=0, dropped=0),
+            dict(unit="tool_attempt", completed=15, succeeded=14, technical_failed=1, cancelled=0, denied=0, dropped=0),
+            dict(unit="delivery", completed=5, succeeded=4, technical_failed=1, cancelled=0, denied=0, dropped=0),
+            dict(unit="admission", completed=2, succeeded=0, technical_failed=0, cancelled=0, denied=2, dropped=3),
+        ]
+        summary = monitor.summarize_runtime_and_quality(
+            feedback_report,
+            runtime_rows=runtime_rows,
+            verification_counts={"verified": 2, "failed": 1, "unverified": 1, "not_applicable": 0, "unknown": 0},
+            allow_installation_id=False,
+            distinct_installations=7,
+            deployment_registry_total=None,
+            last_event_utc="2026-12-30T14:00:00+00:00",
+            now_utc="2026-12-30T14:05:00+00:00",
+        )
+        self.assertEqual(summary["series"]["requests"]["total"], 20)
+        self.assertEqual(summary["series"]["tool_attempts"]["total"], 15)
+        self.assertEqual(summary["series"]["deliveries"]["total"], 5)
+        self.assertEqual(summary["series"]["verifications"]["verified"], 2)
+        self.assertEqual(summary["series"]["feedback"]["total"], 3)
+        self.assertEqual(summary["series"]["technical_errors"]["runtime_failed"], 4)
+        self.assertEqual(summary["drops_and_skips"]["denied"], 2)
+        self.assertEqual(summary["drops_and_skips"]["dropped"], 3)
+        self.assertEqual(summary["freshness"]["lag_seconds"], 300)
+        # Guardrails: no machine count without installation ID permission; no adoption % without registry
+        self.assertIsNone(summary["coverage"]["machine_count"])
+        self.assertEqual(summary["coverage"]["machine_count_reason"],
+                         "installation_id_disabled_version_activity_only")
+        self.assertIsNone(summary["coverage"]["adoption_pct"])
+        self.assertEqual(summary["coverage"]["adoption_pct_reason"],
+                         "missing_deployment_registry")
+
+        allowed = monitor.summarize_runtime_and_quality(
+            feedback_report,
+            runtime_rows=runtime_rows,
+            allow_installation_id=True,
+            distinct_installations=4,
+            deployment_registry_total=10,
+        )
+        self.assertEqual(allowed["coverage"]["machine_count"], 4)
+        self.assertEqual(allowed["coverage"]["adoption_pct"], 40.0)
+
 
 if __name__ == "__main__":
     unittest.main()
