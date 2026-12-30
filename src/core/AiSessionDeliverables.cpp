@@ -17,6 +17,23 @@ QString normCleanPath(const QString &p)
     return QDir::cleanPath(t).toLower();
 }
 
+QString normParentDir(const QString &p)
+{
+    const QString clean = normCleanPath(p);
+    if (clean.isEmpty()) return QString();
+    const QString dir = QDir::cleanPath(QFileInfo(clean).path()).toLower();
+    if (dir.isEmpty() || dir == QLatin1String(".")) return QString();
+    return dir;
+}
+
+QString localKeyParentDir(const QString &normTargetKey)
+{
+    if (!normTargetKey.startsWith(QLatin1String("local:"), Qt::CaseInsensitive)) {
+        return QString();
+    }
+    return normParentDir(normTargetKey.mid(6));
+}
+
 QString normKeyStr(const QString &k)
 {
     const QString t = k.trimmed();
@@ -63,7 +80,7 @@ bool extractTrailingSeries(const QString &filePath, QString &prefixOut, int &num
     const QString pref = m.captured(1).trimmed();
     if (pref.isEmpty()) return false;
     static const QRegularExpression reVerWord(
-        QStringLiteral(R"((?:^|[_\-\s])(?:v|ver|version|rev|revision|iter|step|edit|fix|draft|copy|ред|испр|вер|вар)$)"));
+        QStringLiteral(R"((?:^|[_\-\s])(?:v|ver|version|rev|revision|iter|iteration|step|edit|edited|fix|fixed|draft|temp|tmp|copy|upd|updated|corr|corrected|ред|испр|вер|версия|вар|вариант|черновик|копия)$)"));
     if (reVerWord.match(pref).hasMatch()) return false;
     prefixOut = pref;
     numOut = m.captured(2).toInt();
@@ -87,7 +104,7 @@ QString AiSessionDeliverables::normalizeDeliverableStem(const QString &filePath)
     static const QRegularExpression reTimestamp(QStringLiteral(R"([_\-\s]+20\d{6}(?:[_\-]?\d{4,6})?$)"));
     static const QRegularExpression reHexTail(QStringLiteral(R"([_\-][0-9a-f]{6,16}$)"));
     static const QRegularExpression reVerSuffix(
-        QStringLiteral(R"((?:[_\-\.\s]+(?:v|ver|version|rev|revision|iter|iteration|step|edit|edited|fix|fixed|final|draft|temp|tmp|new|copy|upd|updated|corr|corrected|out|output|ред|испр|исправленный|вер|версия|вар|вариант|финал|финальный|итог|итоговый|черновик|копия)\d*)+$)"));
+        QStringLiteral(R"((?:[_\-\.\s]+(?:v|ver|version|rev|revision|iter|iteration|step|edit|edited|fix|fixed|final|draft|temp|tmp|new|copy|upd|updated|corr|corrected|out|output|ред|испр|исправленный|вер|версия|вар|вариант|финал|финальный|итог|итоговый|черновик|копия)(?:[_\-\s]?\d+)?)+$)"));
     static const QRegularExpression reTrailingSep(QStringLiteral(R"([_\-\.\s]+$)"));
 
     for (int pass = 0; pass < 4; ++pass) {
@@ -109,6 +126,28 @@ bool AiSessionDeliverables::areDistinctNumberedSiblings(const QString &pathA, co
     if (!extractTrailingSeries(pathA, prefA, numA)) return false;
     if (!extractTrailingSeries(pathB, prefB, numB)) return false;
     return prefA == prefB && numA != numB;
+}
+
+bool AiSessionDeliverables::areIndependentLocalRoots(const QString &pathA,
+                                                     const QString &targetKeyA,
+                                                     const QString &pathB,
+                                                     const QString &targetKeyB)
+{
+    const QString tkA = normKeyStr(targetKeyA);
+    const QString tkB = normKeyStr(targetKeyB);
+
+    const QString localDirA = localKeyParentDir(tkA);
+    const QString localDirB = localKeyParentDir(tkB);
+    if (!localDirA.isEmpty() && !localDirB.isEmpty()) {
+        return localDirA != localDirB;
+    }
+
+    const QString dirA = !localDirA.isEmpty() ? localDirA : normParentDir(pathA);
+    const QString dirB = !localDirB.isEmpty() ? localDirB : normParentDir(pathB);
+    if (!dirA.isEmpty() && !dirB.isEmpty()) {
+        return dirA != dirB;
+    }
+    return false;
 }
 
 QString AiSessionDeliverables::allocateNextSlotId()
@@ -267,6 +306,13 @@ int AiSessionDeliverables::findMatchingSlotIndex(const AiDeliverablePublishInput
             if (!kindCompatible(s)) continue;
             const QString sTk = normKeyStr(s.targetKey);
             if (!sTk.isEmpty() && candidateKeys.contains(sTk)) {
+                // Generic tool-level gen: keys must not merge independent local directories
+                // or distinct numbered sibling sheets (e.g. floor_1 vs floor_2).
+                if (sTk.startsWith(QLatin1String("gen:")) &&
+                    (areIndependentLocalRoots(s.current.filePath, sTk, in.filePath, effectiveTargetKey) ||
+                     areDistinctNumberedSiblings(s.current.filePath, in.filePath))) {
+                    continue;
+                }
                 return i;
             }
             if (!s.current.filePath.isEmpty() && candidateKeys.contains(normCleanPath(s.current.filePath))) {
@@ -281,24 +327,30 @@ int AiSessionDeliverables::findMatchingSlotIndex(const AiDeliverablePublishInput
         }
     }
 
-    // 6. Exact filename match (e.g. regenerated in a new temp directory)
+    // 6. Exact filename match (restricted to same local directory root; cross-directory
+    //    revisions must be linked via explicit slot_id, replaces_file, sourceInputPath, or targetKey)
     const QString newName = QFileInfo(in.filePath).fileName().toLower();
     if (!newName.isEmpty()) {
         for (int i = mSlots.size() - 1; i >= 0; --i) {
-            if (!kindCompatible(mSlots.at(i))) continue;
+            const auto &s = mSlots.at(i);
+            if (!kindCompatible(s)) continue;
             // Never merge distinct plot_ids even if they happen to share a generic name
-            const QString sTk = normKeyStr(mSlots.at(i).targetKey);
+            const QString sTk = normKeyStr(s.targetKey);
             if (sTk.startsWith(QLatin1String("plot:")) && effectiveTargetKey.startsWith(QLatin1String("plot:")) &&
                 sTk != effectiveTargetKey) {
                 continue;
             }
-            if (slotContainsFileName(mSlots.at(i), newName)) {
+            if (areIndependentLocalRoots(s.current.filePath, sTk, in.filePath, effectiveTargetKey)) {
+                continue;
+            }
+            if (slotContainsFileName(s, newName)) {
                 return i;
             }
         }
     }
 
-    // 7. Normalized stem match (versioned / hex-suffixed / timestamped / copy-suffixed iterations)
+    // 7. Normalized stem match (versioned / hex-suffixed / timestamped / copy-suffixed iterations
+    //    within the same local directory root)
     const QString newStem = normalizeDeliverableStem(in.filePath);
     const QString newBase = QFileInfo(in.filePath).completeBaseName().trimmed().toLower();
     if (!newStem.isEmpty()) {
@@ -309,6 +361,9 @@ int AiSessionDeliverables::findMatchingSlotIndex(const AiDeliverablePublishInput
             const QString sTk = normKeyStr(s.targetKey);
             if (sTk.startsWith(QLatin1String("plot:")) && effectiveTargetKey.startsWith(QLatin1String("plot:")) &&
                 sTk != effectiveTargetKey) {
+                continue;
+            }
+            if (areIndependentLocalRoots(s.current.filePath, sTk, in.filePath, effectiveTargetKey)) {
                 continue;
             }
             const QString oldStem = normalizeDeliverableStem(s.current.filePath);
