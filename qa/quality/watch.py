@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 
-from qa.quality import monitor, review
+from qa.quality import decisions, monitor, review
 
 
 class DiskSpaceLow(RuntimeError):
@@ -245,11 +245,20 @@ def history(out):
     return sorted(index.values(), key=lambda x: (x["last"], x["count"]), reverse=True)
 
 
-def tasks(issues):
+def _signal_id(issue):
+    key = [issue[k] for k in ("build_id", "reason", "after_success")]
+    return "W8-" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
+
+
+def tasks(issues, annotations=None):
+    annotations = annotations or {}
     lines = ["# Проверки по отзывам", "", "Сигналы требуют воспроизведения. Жалобы сами по себе не доказывают дефект.", ""]
     for issue in issues:
         reason = monitor.REASONS[issue["reason"]]
+        ann = annotations.get(_signal_id(issue))
+        status_lines = [f"Дефект: `{ann['defect_id']}` · статус: `{ann['state']}`."] if ann else []
         lines.extend([f"## {reason} · {issue['build_id']}", "",
+                      *status_lines,
                       f"С {issue['first']} по {issue['last']} получено {issue['count']} отрицательных оценок "
                       f"за {issue['days']} дн. " + ("Выдача была успешной." if issue["after_success"]
                                                      else "Проверьте также статус выдачи."),
@@ -369,7 +378,8 @@ def questions(reports, today=None):
             "small_sample": comp["small_sample"]}
 
 
-def dashboard(reports, issues, stale=False, runtime=False):
+def dashboard(reports, issues, stale=False, runtime=False, annotations=None):
+    annotations = annotations or {}
     last = max(reports) if reports else "—"
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     warning = '<p role="alert"><strong>Данные не обновились. Проверьте источник и доступ к нему.</strong></p>' if stale else ""
@@ -389,9 +399,17 @@ def dashboard(reports, issues, stale=False, runtime=False):
                         f'<td><code title="{g["build_id"]}">{g["build_id"][:12]}</code></td>'
                         f'<td>{g["total"]}</td><td>{g["errors"]}</td><td>{g["response_pct"]}%</td>'
                         f'<td>{rate}</td><td>{g["negative_after_success"]}</td></tr>')
-    notes = "".join(f'<li>{escape(monitor.REASONS[i["reason"]])} · {i["build_id"][:12]} · '
-                    f'{i["count"]} оценок за {i["days"]} дн. · последнее упоминание {i["last"]}'
-                    + (" · после успешной выдачи" if i["after_success"] else "") + "</li>" for i in issues)
+    note_items = []
+    for i in issues:
+        ann = annotations.get(_signal_id(i))
+        ann_suffix = (f' · <code>{escape(ann["defect_id"])}</code> ({escape(ann["state"])})'
+                      if ann else "")
+        note_items.append(
+            f'<li>{escape(monitor.REASONS[i["reason"]])} · {i["build_id"][:12]} · '
+            f'{i["count"]} оценок за {i["days"]} дн. · последнее упоминание {i["last"]}'
+            + (" · после успешной выдачи" if i["after_success"] else "") + ann_suffix + "</li>"
+        )
+    notes = "".join(note_items)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Качество ответов</title>
@@ -430,17 +448,25 @@ def publish(out, day, report, *, refresh=True):
 def update_index(out, stale=False, *, cursor=None):
     out = Path(out)
     issues = history(out)
+    annotations = decisions.load_signal_annotations(out)
     queue = []
     for issue in issues:
-        key = [issue[k] for k in ("build_id", "reason", "after_success")]
-        ident = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
-        queue.append(dict(issue, id="W8-" + ident, state="needs_verification",
-                          check=review.DEFAULTS[issue["reason"]], evidence=f"days/{issue['last']}.json"))
+        sig_id = _signal_id(issue)
+        ann = annotations.get(sig_id)
+        item = dict(issue, id=sig_id,
+                    state=ann["state"] if ann else "needs_verification",
+                    check=review.DEFAULTS[issue["reason"]],
+                    evidence=f"days/{issue['last']}.json")
+        if ann:
+            item["defect_id"] = ann["defect_id"]
+            if ann.get("scenario_signature"):
+                item["scenario_signature"] = ann["scenario_signature"]
+        queue.append(item)
     files = {
         "queue.json": json.dumps(queue, indent=2),
         "findings.json": json.dumps(issues, ensure_ascii=False, indent=2),
-        "tasks.md": tasks(issues),
-        "index.html": dashboard(days(out), issues, stale, (out / "runtime.html").exists()),
+        "tasks.md": tasks(issues, annotations=annotations),
+        "index.html": dashboard(days(out), issues, stale, (out / "runtime.html").exists(), annotations=annotations),
     }
     if cursor is not None:
         files["cursor.json"] = json.dumps({"server_now_utc": cursor}, ensure_ascii=False, indent=2)
