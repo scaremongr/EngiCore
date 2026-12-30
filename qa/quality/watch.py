@@ -9,7 +9,7 @@ import re
 import sys
 import time
 
-from qa.quality import monitor
+from qa.quality import monitor, review
 
 
 def validate_day(day, report):
@@ -71,6 +71,7 @@ def tasks(issues):
                       f"за {issue['days']} дн. " + ("Выдача была успешной." if issue["after_success"]
                                                      else "Проверьте также статус выдачи."),
                       f"Свидетельство — [последний день](days/{issue['last']}.json), причина {issue['reason']}.",
+                      "", review.CHECKS[review.DEFAULTS[issue["reason"]]],
                       "", "1. Воспроизвести на копии с синтетическими данными и зафиксировать результат до правки.",
                       "2. Сверить фактический результат с ожидаемым независимо от статуса раннера.",
                       "3. Проверить успешный сценарий, ошибку и отмену. Приложить доказательства.",
@@ -111,7 +112,7 @@ h1,h2{{line-height:1.2}}li{{padding:.35em 0}}small{{color:#48637a}}
 <th>Оценено</th><th>Отрицательные</th><th>Из них после успеха</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div>
 <h2>Что проверить</h2><ul>{notes or '<li>В выборке нет отрицательных оценок.</li>'}</ul>
-<p><a href="tasks.md">Задания для разработки</a> · <a href="findings.json">История сигналов</a></p>
+<p><a href="tasks.md">Задания для разработки</a> · <a href="findings.json">История сигналов</a> · <a href="review.md">Выбор проверок QA</a></p>
 <small>Количество оценок не равно количеству пользователей. Повтор причины может относиться к разным дефектам.</small></main></html>"""
 
 
@@ -155,10 +156,11 @@ def collect(source, service, out, today, lookback):
     return report["status"]
 
 
-def run_once(source, service, out, lookback):
+def run_once(source, service, out, lookback, ask=None):
     now = datetime.now(timezone.utc)
     try:
         status = collect(source, service, out, now.date(), lookback)
+        review.run(out, ask)
         rc = 0 if status == "OBSERVED" else 2
     except Exception as exc:
         status = "ERROR " + type(exc).__name__
@@ -182,11 +184,16 @@ if __name__ == "__main__":
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--lookback", type=int, choices=range(1, 32), default=2)
     p.add_argument("--interval-minutes", type=int, default=0, help="zero for one pass")
+    p.add_argument("--qa-port", type=int)
+    p.add_argument("--qa-model")
     args = p.parse_args()
+    if (args.qa_port is None) != (args.qa_model is None):
+        p.error("set both --qa-port and --qa-model")
+    ask = review.loopback(args.qa_port, args.qa_model) if args.qa_port is not None else None
     if args.interval_minutes != 0 and args.interval_minutes < 5:
         p.error("minimum interval is 5 minutes")
     while True:
-        rc = run_once(args.input, args.service, args.out, args.lookback)
+        rc = run_once(args.input, args.service, args.out, args.lookback, ask)
         if args.interval_minutes == 0:
             sys.exit(rc)
         time.sleep(60 * args.interval_minutes)
