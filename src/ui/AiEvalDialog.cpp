@@ -944,7 +944,7 @@ AiEvalDialog::~AiEvalDialog()
 
 bool AiEvalDialog::isDarkTheme() const
 {
-    return palette().color(QPalette::Window).lightness() < 128;
+    return AiDialogTheme::isDark(this);
 }
 
 QString AiEvalDialog::metricsHelpHtml(bool dark)

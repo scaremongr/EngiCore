@@ -812,7 +812,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     // ── Left Column: Profiles List (resizable, stretches vertically) ──
     auto *leftCol = new QWidget(splitter);
-    leftCol->setMinimumWidth(184);
+    leftCol->setMinimumWidth(174);
     leftCol->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *listGroupLay = new QVBoxLayout(leftCol);
     listGroupLay->setContentsMargins(0, 0, 4, 0);
@@ -875,29 +875,29 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     setActiveBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Star, darkTheme, false, 13));
     setActiveBtn->setFixedHeight(28);
     setActiveBtn->setObjectName(QStringLiteral("aiSettingsSetActiveBtn"));
-    setActiveBtn->setStyleSheet(QStringLiteral("padding: 4px 6px;"));
+    setActiveBtn->setStyleSheet(QStringLiteral("padding: 4px 5px;"));
     setActiveBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setActiveBtn->setToolTip(tr("Назначить выбранный профиль активным по умолчанию (Пробел)"));
 
     auto *moveUpBtn = new QPushButton(leftCol);
-    moveUpBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowUp, darkTheme, false, 13));
+    moveUpBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowUp, darkTheme, false, 12));
     moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
-    moveUpBtn->setFixedSize(28, 28);
+    moveUpBtn->setFixedSize(26, 28);
     moveUpBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
 
     auto *moveDownBtn = new QPushButton(leftCol);
-    moveDownBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowDown, darkTheme, false, 13));
+    moveDownBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowDown, darkTheme, false, 12));
     moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
-    moveDownBtn->setFixedSize(28, 28);
+    moveDownBtn->setFixedSize(26, 28);
     moveDownBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
 
     auto *delProfileBtn = new QPushButton(leftCol);
-    delProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, darkTheme, false, 13));
+    delProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, darkTheme, false, 12));
     delProfileBtn->setProperty("aiRole", QStringLiteral("danger"));
     delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
-    delProfileBtn->setFixedSize(28, 28);
+    delProfileBtn->setFixedSize(26, 28);
     delProfileBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
 

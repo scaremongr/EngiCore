@@ -21,6 +21,7 @@
 #include <QPushButton>
 #include <QPolygonF>
 #include <QRectF>
+#include <QStyle>
 #include <QTabBar>
 #include <QTableWidget>
 #include <QTabWidget>
@@ -877,11 +878,6 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
         "QDialog, QWidget#aiIfc3dViewerWidget, QWidget#aiArtifactPreviewPane { background-color: %1; color: %2; }"
         "QWidget { color: %2; }"
         "QLabel { color: %2; background: transparent; border: none; }"
-        "QTabWidget::pane { border: none; background: transparent; margin: 0px; padding: 0px; }"
-        "QTabBar { background: transparent; border: none; qproperty-drawBase: 0; }"
-        "QTabBar::tab { background-color: transparent; color: %9; border: none; border-bottom: 2px solid transparent; padding: 5px 12px; margin-right: 2px; font-weight: 600; font-size: 8.7pt; border-top-left-radius: 6px; border-top-right-radius: 6px; }"
-        "QTabBar::tab:hover:!selected { background-color: %11; color: %2; }"
-        "QTabBar::tab:selected { background-color: %16; color: %17; border-bottom: 2px solid %7; font-weight: 600; }"
         "QScrollArea { border: none; background: transparent; }"
         "QScrollArea > QWidget > QWidget { background: transparent; }"
         "QAbstractScrollArea::corner { background: transparent; border: none; }"
@@ -969,7 +965,35 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
           btnBg, btnPressed, btnDisBg, btnDisFg, dangerHoverBg, dangerHoverFg, hdrBg, sbHandle,
           assets.checkWhite, chevronUrl, chevronUpUrl) + placeholderStyle(dark);
 
-    dialog->setStyleSheet(qss);
+    const QString tabRailBorder = pal.inputBorder.name();
+    const QString tabIdleBg = dark ? QStringLiteral("#18243a") : QStringLiteral("#e9eef5");
+    const QString tabIdleFg = pal.textSecondary.name();
+    const QString tabIdleBorder = dark ? QStringLiteral("#334560") : QStringLiteral("#cbd5e1");
+    const QString tabHoverBg = dark ? QStringLiteral("#223250") : QStringLiteral("#dce5f2");
+    const QString tabHoverFg = dark ? QStringLiteral("#f8fafc") : QStringLiteral("#0f172a");
+    const QString tabHoverBorder = dark ? QStringLiteral("#4b648a") : QStringLiteral("#94a3b8");
+    const QString tabSelBg = dark ? QStringLiteral("#1e3a8a") : QStringLiteral("#dbeafe");
+    const QString tabSelFg = dark ? QStringLiteral("#ffffff") : QStringLiteral("#1e40af");
+    const QString tabSelBorder = QStringLiteral("#3b82f6");
+    const QString tabSelBottom = dark ? QStringLiteral("#60a5fa") : QStringLiteral("#2563eb");
+
+    const QString tabQss = QStringLiteral(
+        "QTabWidget::pane { border: none; border-top: 1px solid %1; background: transparent; top: -1px; margin: 0px; padding: 0px; }"
+        "QTabWidget[aiSidebarTabs=\"true\"]::pane { border-top: none; top: 0px; }"
+        "QTabBar { background: transparent; border: none; qproperty-drawBase: 0; }"
+        "QTabBar::tab { background-color: %2; color: %3; border: 1px solid %4; border-bottom: 1px solid %1; "
+        "padding: 5px 12px; margin-right: 4px; font-weight: 600; font-size: 8.7pt; "
+        "border-top-left-radius: 7px; border-top-right-radius: 7px; }"
+        "QTabBar::tab:hover:!selected { background-color: %5; color: %6; border-color: %7; border-bottom-color: %1; }"
+        "QTabBar::tab:selected { background-color: %8; color: %9; border: 1px solid %10; border-bottom: 2px solid %11; font-weight: 600; }"
+        "QTabBar#aiPreviewLayoutTabs::tab { border-top-left-radius: 0px; border-top-right-radius: 0px; "
+        "border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; border-top: 1px solid %1; border-bottom: 1px solid %4; }"
+        "QTabBar#aiPreviewLayoutTabs::tab:selected { border: 1px solid %10; border-top: 2px solid %11; }"
+    ).arg(tabRailBorder, tabIdleBg, tabIdleFg, tabIdleBorder,
+          tabHoverBg, tabHoverFg, tabHoverBorder,
+          tabSelBg, tabSelFg, tabSelBorder, tabSelBottom);
+
+    dialog->setStyleSheet(qss + tabQss);
 }
 
 QListWidget *AiDialogTheme::createBoundSidebar(QTabWidget *tabs,
@@ -994,9 +1018,14 @@ QListWidget *AiDialogTheme::createBoundSidebar(QTabWidget *tabs,
     }
 
     if (tabs) {
+        tabs->setProperty("aiSidebarTabs", true);
         tabs->setDocumentMode(true);
         if (QTabBar *tb = tabs->tabBar()) {
             tb->hide();
+        }
+        if (QStyle *st = tabs->style()) {
+            st->unpolish(tabs);
+            st->polish(tabs);
         }
         const int initIdx = (tabs->currentIndex() >= 0 && tabs->currentIndex() < nav->count())
             ? tabs->currentIndex() : 0;

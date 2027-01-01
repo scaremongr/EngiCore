@@ -4247,6 +4247,31 @@ void tst_AiCore::testUserPerspectiveIteration3E2eExcelAndDarkTheme()
             dlg.close();
         }
 
+        // 2b. Dark eval dialog (captures QTabBar / tab shapes on tab 1 'История и сравнение')
+        {
+            AiProviderProfile ep;
+            ep.id = QStringLiteral("dark_eval_prof");
+            ep.displayName = QStringLiteral("OpenRouter Sonnet");
+            ep.provider = AiProviderType::OpenRouter;
+            ep.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+            ep.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+            ep.supportsVision = true;
+            AiEvalRunConfig ecfg;
+            ecfg.profile = ep;
+            AiEvalDialog edlg(nullptr, ecfg, nullptr, { ep }, 0);
+            edlg.resize(860, 600);
+            edlg.show();
+            QTest::qWait(50);
+            if (auto *etabs = edlg.findChild<QTabWidget *>()) {
+                if (etabs->count() > 1) etabs->setCurrentIndex(1);
+                QTest::qWait(30);
+            }
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&edlg, QStringLiteral("eval_dialog_dark_860x600_tab1"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&edlg, QStringLiteral("eval_dialog_dark_860x600_tab1"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            edlg.close();
+        }
+
         // 3. Dark drawing markup dialog
         {
             QTemporaryDir mkTmp;
