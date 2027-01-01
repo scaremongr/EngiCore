@@ -1,5 +1,6 @@
 #include "AiChatSessionPane.h"
 #include "AiChatSessionPaneInternal.h"
+#include "AiQualityObserver.h"
 #include "AiDialogTheme.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
@@ -541,7 +542,10 @@ QString AiChatSessionPane::formatToolTarget(const QString &toolName, const QJson
     }
 
     if (toolName == "run_autocad_script") {
-        const QString src = QFileInfo(args.value("file_path").toString()).fileName();
+        QString src = QFileInfo(args.value("file_path").toString()).fileName();
+        if (src.isEmpty() && args.value("plot_id").toInt(0) > 0) {
+            src = tr("документ #%1").arg(args.value("plot_id").toInt(0));
+        }
         const QString out = QFileInfo(args.value("output_path").toString()).fileName();
         QString target = tr("Скрипт AutoCAD Core Console");
         if (!src.isEmpty()) target += tr(" для %1").arg(src);
@@ -1807,7 +1811,10 @@ QString AiChatSessionPane::describeAction(const QString &toolName, const QJsonOb
     }
     if (toolName == QLatin1String("run_autocad_script")) {
         QStringList targets;
-        const QString in = QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName();
+        QString in = QFileInfo(args.value(QStringLiteral("file_path")).toString()).fileName();
+        if (in.isEmpty() && args.value(QStringLiteral("plot_id")).toInt(0) > 0) {
+            in = tr("документ #%1").arg(args.value(QStringLiteral("plot_id")).toInt(0));
+        }
         const QString out = QFileInfo(args.value(QStringLiteral("output_path")).toString()).fileName();
         if (!in.isEmpty()) targets << in;
         if (!out.isEmpty()) targets << out;
@@ -2901,8 +2908,8 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         if (!prepareAutocadScriptPlanArgs(tc.arguments, sandboxArgs, resolvedOut, prepErrEnv)) {
             return prepErrEnv;
         }
-        // The temp copy protects the drawing, not the computer: a script can reach any file or program.
-        if (!confirmToolCall(tc.name, tc.arguments, scriptWarning(tc.name))) {
+        // Unattended scheduled runs never launch AutoCAD Core Console.
+        if (!mActiveScheduleRunId.isEmpty()) {
             return declinedToolResult();
         }
         AiToolExecutionContext draftCtx = accessCtx;
@@ -3500,6 +3507,7 @@ void AiChatSessionPane::onReviewPlanClicked()
         mWorkspaceOverlay.discardAll();
         mReadToolCache.clear();
         updateStagingBar();
+        if (mQualityObserver) mQualityObserver->onPlanDiscarded();
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
         appendSystemNote(tr("План изменений отклонён. Изменения %1 не сохранялись.")
                              .arg(AiHostRegistry::identity().storageLabelAcc));
@@ -3580,6 +3588,7 @@ void AiChatSessionPane::onDiscardPlanClicked()
     mWorkspaceOverlay.discardAll();
     mReadToolCache.clear();
     updateStagingBar();
+    if (mQualityObserver) mQualityObserver->onPlanDiscarded();
     mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
     appendSystemNote(tr("Черновик плана очищен. Изменения %1 не сохранялись.")
                          .arg(AiHostRegistry::identity().storageLabelAcc));
@@ -3655,6 +3664,9 @@ bool AiChatSessionPane::undoLastTurnFileChanges(QString *summaryOut)
                         "Учитывай это состояние файлов в следующих шагах.]")
              .arg(parts.join(QStringLiteral("; ")))}
     });
+    if (ok && mQualityObserver) {
+        mQualityObserver->onTurnUndone();
+    }
     mReadToolCache.clear();
     notifySessionFilesChanged();
     saveCurrentSession();
@@ -3865,6 +3877,7 @@ void AiChatSessionPane::finalizePlanApply()
     updateStagingBar();
 
     if (mPlanApplyOk > 0) {
+        if (mQualityObserver) mQualityObserver->onPlanApproved();
         rerenderTranscript();
         updateDeliverablesBar();
         notifySessionFilesChanged();

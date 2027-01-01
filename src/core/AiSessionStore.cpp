@@ -289,18 +289,40 @@ bool persistSessionImpl(const QString &sessionId,
     s.messageCount = payload.value("user_message_count").toInt(0);
 
     const QString cIdxPath = classifiedDir + QStringLiteral("/_classified_index.json");
-    QJsonObject idxRoot;
-    {
+    static QString sCachedClassifiedPath;
+    static qint64 sCachedClassifiedSize = -1;
+    static qint64 sCachedClassifiedMtimeMs = -1;
+    static QJsonObject sCachedClassifiedEntries;
+
+    const QFileInfo cIdxFiBefore(cIdxPath);
+    const qint64 curIdxSize = cIdxFiBefore.exists() ? cIdxFiBefore.size() : -1;
+    const qint64 curIdxMtime = cIdxFiBefore.exists() ? cIdxFiBefore.lastModified().toMSecsSinceEpoch() : -1;
+    if (sCachedClassifiedPath != cIdxPath ||
+        sCachedClassifiedSize != curIdxSize ||
+        sCachedClassifiedMtimeMs != curIdxMtime) {
+        sCachedClassifiedEntries = QJsonObject{};
         QFile cf(cIdxPath);
         if (cf.open(QIODevice::ReadOnly)) {
-            idxRoot = QJsonDocument::fromJson(cf.readAll()).object();
+            sCachedClassifiedEntries = QJsonDocument::fromJson(cf.readAll()).object().value(QStringLiteral("entries")).toObject();
         }
+        sCachedClassifiedPath = cIdxPath;
+        sCachedClassifiedSize = curIdxSize;
+        sCachedClassifiedMtimeMs = curIdxMtime;
     }
-    QJsonObject entries = idxRoot.value(QStringLiteral("entries")).toObject();
-    entries.insert(sessionId, summaryToIndexObj(s, s.updatedAt.toSecsSinceEpoch(), compactJson.size()));
+    sCachedClassifiedEntries.insert(sessionId, summaryToIndexObj(s, s.updatedAt.toSecsSinceEpoch(), compactJson.size()));
+    QJsonObject idxRoot;
     idxRoot.insert(QStringLiteral("version"), 1);
-    idxRoot.insert(QStringLiteral("entries"), entries);
-    AiFileBoundaryPolicy::writeFileAtomic(cIdxPath, QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
+    idxRoot.insert(QStringLiteral("entries"), sCachedClassifiedEntries);
+    if (AiFileBoundaryPolicy::writeFileAtomic(cIdxPath, QJsonDocument(idxRoot).toJson(QJsonDocument::Compact))) {
+        const QFileInfo cIdxFiAfter(cIdxPath);
+        sCachedClassifiedPath = cIdxPath;
+        sCachedClassifiedSize = cIdxFiAfter.exists() ? cIdxFiAfter.size() : -1;
+        sCachedClassifiedMtimeMs = cIdxFiAfter.exists() ? cIdxFiAfter.lastModified().toMSecsSinceEpoch() : -1;
+    } else {
+        sCachedClassifiedPath.clear();
+        sCachedClassifiedSize = -1;
+        sCachedClassifiedMtimeMs = -1;
+    }
 
     const QString legacyFile = safeSessionFilePathInDir(localDir, sessionId);
     if (QFileInfo::exists(legacyFile)) {
@@ -575,14 +597,33 @@ bool AiSessionStore::saveSession(const QString &sessionId, const QJsonObject &pa
     if (sessionId.trimmed().isEmpty()) return false;
 
     bool hadPendingAsync = false;
+    bool pendingMatches = false;
     {
         QMutexLocker lk(&gSessionCacheMutex);
-        hadPendingAsync = gPendingAsyncPayloads.contains(sessionId);
-        ++gLatestSaveGen[sessionId];
-        gPendingAsyncPayloads.remove(sessionId);
+        const auto it = gPendingAsyncPayloads.constFind(sessionId);
+        if (it != gPendingAsyncPayloads.constEnd()) {
+            hadPendingAsync = true;
+            QJsonObject prevNorm = it.value();
+            QJsonObject curNorm = payload;
+            prevNorm.remove(QStringLiteral("updated_at"));
+            curNorm.remove(QStringLiteral("updated_at"));
+            pendingMatches = (prevNorm == curNorm);
+        }
+        if (!pendingMatches) {
+            ++gLatestSaveGen[sessionId];
+            gPendingAsyncPayloads.remove(sessionId);
+        }
     }
     if (hadPendingAsync) {
         AiHostRegistry::host()->waitBackgroundIoIdle(2000);
+        if (pendingMatches) {
+            QMutexLocker lk(&gSessionCacheMutex);
+            if (!gPendingAsyncPayloads.contains(sessionId)) {
+                return true;
+            }
+            ++gLatestSaveGen[sessionId];
+            gPendingAsyncPayloads.remove(sessionId);
+        }
     }
     return persistSessionImpl(sessionId, payload, projectId,
                               isDbSessionStorageAvailable(), sessionsDir(),

@@ -139,8 +139,8 @@ private slots:
 
         QVERIFY(!aiCoreVerifyHostAbi(-1, nullptr));
 
-        // W8-R1-01: ABI v2 + matching Core/UI build revision contract
-        QCOMPARE(AICORE_ABI_VERSION, 2);
+        // W8-R1-01/R7: ABI v4 + matching Core/UI build revision contract
+        QCOMPARE(AICORE_ABI_VERSION, 4);
         const QString coreRev = QString::fromLatin1(aiCoreBuildRevision()).trimmed();
         QVERIFY(!coreRev.isEmpty());
         QVERIFY(coreRev != QLatin1String("unknown"));

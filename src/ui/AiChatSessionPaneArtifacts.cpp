@@ -1,5 +1,6 @@
 #include "AiChatSessionPane.h"
 #include "AiChatSessionPaneInternal.h"
+#include "AiQualityObserver.h"
 #include "AiDialogTheme.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
@@ -51,6 +52,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGuiApplication>
@@ -87,10 +89,12 @@
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QStyleHints>
 #include <QStyleOptionComboBox>
+#include <QTabWidget>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <QTextCursor>
@@ -976,16 +980,22 @@ AiIfc3dViewerWidget *AiChatSessionPane::embeddedIfc3dViewer() const
     return mEmbeddedIfcViewer;
 }
 
-void AiChatSessionPane::showToolLogDialog(int index)
+QDialog *AiChatSessionPane::createToolLogDialog(
+    const AiToolLogEntry &entry,
+    bool darkTheme,
+    QWidget *parent,
+    std::function<void(const QString &, const QString &)> onOpenArtifact,
+    std::function<void(const QString &)> onRevealArtifact)
 {
-    if (index < 0 || index >= mToolLogs.size()) return;
-    const auto &entry = mToolLogs[index];
+    auto *dlg = new QDialog(parent);
+    dlg->setObjectName(QStringLiteral("aiToolLogDialog"));
+    dlg->setWindowTitle(tr("Детали операции: %1").arg(entry.friendlyName));
+    AiDialogTheme::apply(dlg, darkTheme);
 
-    QDialog dlg(this);
-    dlg.setWindowTitle(tr("Детали операции: %1").arg(entry.friendlyName));
-    dlg.resize(680, 480);
+    auto *layout = new QVBoxLayout(dlg);
+    layout->setContentsMargins(12, 12, 12, 12);
+    layout->setSpacing(8);
 
-    auto *layout = new QVBoxLayout(&dlg);
     const QString statusTxt = entry.staged ? tr("В плане (черновик)")
                                            : (entry.ok ? tr("Успешно") : tr("Ошибка"));
     QString headerHtml = tr("<b>Операция:</b> %1 (<code>%2</code>) · <b>Статус:</b> %3")
@@ -998,12 +1008,13 @@ void AiChatSessionPane::showToolLogDialog(int index)
     if (!entry.outcomeSummary.isEmpty()) {
         headerHtml += tr("<br><b>Краткий итог:</b> %1").arg(entry.outcomeSummary.toHtmlEscaped());
     }
-    auto *hdrLbl = new QLabel(headerHtml, &dlg);
+    auto *hdrLbl = new QLabel(headerHtml, dlg);
     hdrLbl->setWordWrap(true);
+    hdrLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(hdrLbl);
 
     if (!entry.files.isEmpty()) {
-        auto *artFrame = new QFrame(&dlg);
+        auto *artFrame = new QFrame(dlg);
         artFrame->setFrameShape(QFrame::StyledPanel);
         auto *artLay = new QVBoxLayout(artFrame);
         artLay->setContentsMargins(6, 5, 6, 5);
@@ -1028,14 +1039,14 @@ void AiChatSessionPane::showToolLogDialog(int index)
             auto *openArtBtn = new QPushButton(QStringLiteral("%1 %2").arg(icon, fName), artFrame);
             openArtBtn->setCursor(Qt::PointingHandCursor);
             openArtBtn->setToolTip(QDir::toNativeSeparators(fc.filePath));
-            connect(openArtBtn, &QPushButton::clicked, &dlg, [this, &dlg, fc]() {
-                dlg.accept();
-                openArtifactContextually(fc.filePath, fc.label);
+            connect(openArtBtn, &QPushButton::clicked, dlg, [dlg, onOpenArtifact, fc]() {
+                dlg->accept();
+                if (onOpenArtifact) onOpenArtifact(fc.filePath, fc.label);
             });
             auto *revealBtn = new QPushButton(tr("📁 Показать в папке"), artFrame);
             revealBtn->setCursor(Qt::PointingHandCursor);
-            connect(revealBtn, &QPushButton::clicked, &dlg, [this, fc]() {
-                revealFileInExplorer(fc.filePath);
+            connect(revealBtn, &QPushButton::clicked, dlg, [onRevealArtifact, fc]() {
+                if (onRevealArtifact) onRevealArtifact(fc.filePath);
             });
             row->addWidget(openArtBtn, 1);
             row->addWidget(revealBtn, 0);
@@ -1044,31 +1055,274 @@ void AiChatSessionPane::showToolLogDialog(int index)
         layout->addWidget(artFrame);
     }
 
-    layout->addWidget(new QLabel(tr("Входные параметры:"), &dlg));
-    auto *argsEdit = new QPlainTextEdit(entry.argsPretty, &dlg);
-    argsEdit->setReadOnly(true);
-    argsEdit->setMaximumHeight(150);
-    layout->addWidget(argsEdit);
+    const QJsonObject resRoot = QJsonDocument::fromJson(entry.resultPretty.toUtf8()).object();
+    QJsonObject argsObj = QJsonDocument::fromJson(entry.argsPretty.toUtf8()).object();
+    if (argsObj.isEmpty()) {
+        if (resRoot.value(QStringLiteral("args")).isObject()) {
+            argsObj = resRoot.value(QStringLiteral("args")).toObject();
+        } else if (resRoot.value(QStringLiteral("raw_args")).isObject()) {
+            argsObj = resRoot.value(QStringLiteral("raw_args")).toObject();
+        }
+    }
+    const QJsonObject resObj = resRoot.value(QStringLiteral("result")).isObject()
+        ? resRoot.value(QStringLiteral("result")).toObject()
+        : resRoot;
+    auto pickResStr = [&](const QString &key) -> QString {
+        const QJsonValue v = resObj.value(key);
+        if (v.isString() && !v.toString().isEmpty()) {
+            return v.toString();
+        }
+        return resRoot.value(key).toString();
+    };
 
-    layout->addWidget(new QLabel(tr("Результат / ответ:"), &dlg));
-    auto *resEdit = new QPlainTextEdit(entry.resultPretty, &dlg);
-    resEdit->setReadOnly(true);
-    layout->addWidget(resEdit, 1);
+    QString readableScript;
+    const QString scriptContent = argsObj.value(QStringLiteral("script_content")).toString();
+    const QString lispContent = argsObj.value(QStringLiteral("lisp_content")).toString();
+    if (!scriptContent.trimmed().isEmpty() && !lispContent.trimmed().isEmpty()) {
+        readableScript = QStringLiteral("=== AutoCAD Script (script_content) ===\n%1\n\n=== AutoLISP (lisp_content) ===\n%2")
+                             .arg(scriptContent, lispContent);
+    } else if (!scriptContent.trimmed().isEmpty()) {
+        readableScript = scriptContent;
+    } else if (!lispContent.trimmed().isEmpty()) {
+        readableScript = lispContent;
+    } else {
+        const QString lowerTool = entry.toolName.toLower();
+        const bool isExecTool = lowerTool.contains(QStringLiteral("script"))
+                                || lowerTool.contains(QStringLiteral("console"))
+                                || lowerTool.contains(QStringLiteral("exec"))
+                                || lowerTool.contains(QStringLiteral("python"))
+                                || lowerTool.contains(QStringLiteral("shell"));
+        for (const QString &key : {QStringLiteral("script"),
+                                   QStringLiteral("python_code"),
+                                   QStringLiteral("code"),
+                                   QStringLiteral("command")}) {
+            const QString val = argsObj.value(key).toString();
+            if (!val.trimmed().isEmpty() && (val.contains(QLatin1Char('\n')) || isExecTool)) {
+                readableScript = val;
+                break;
+            }
+        }
+    }
 
-    auto *btns = new QHBoxLayout();
-    auto *copyBtn = new QPushButton(tr("Копировать всё"), &dlg);
-    auto *closeBtn = new QPushButton(tr("Закрыть"), &dlg);
-    connect(copyBtn, &QPushButton::clicked, &dlg, [&]() {
-        QApplication::clipboard()->setText(
-            QString("Tool: %1\nArgs:\n%2\n\nResult:\n%3").arg(entry.toolName, entry.argsPretty, entry.resultPretty));
-    });
-    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-    btns->addWidget(copyBtn);
-    btns->addStretch(1);
-    btns->addWidget(closeBtn);
-    layout->addLayout(btns);
+    QString stdoutText = pickResStr(QStringLiteral("console_output"));
+    if (stdoutText.trimmed().isEmpty()) stdoutText = pickResStr(QStringLiteral("console_tail"));
+    if (stdoutText.trimmed().isEmpty()) stdoutText = pickResStr(QStringLiteral("stdout"));
 
-    dlg.exec();
+    QString stderrText = pickResStr(QStringLiteral("stderr_output"));
+    if (stderrText.trimmed().isEmpty()) stderrText = pickResStr(QStringLiteral("stderr"));
+
+    QString readableConsole;
+    if (!stdoutText.trimmed().isEmpty() && !stderrText.trimmed().isEmpty()) {
+        readableConsole = stdoutText + QStringLiteral("\n\n--- STDERR ---\n") + stderrText;
+    } else if (!stderrText.trimmed().isEmpty()) {
+        readableConsole = QStringLiteral("--- STDERR ---\n") + stderrText;
+    } else {
+        readableConsole = stdoutText;
+    }
+
+    QString errText = resRoot.value(QStringLiteral("error")).toString().trimmed();
+    if (errText.isEmpty()) errText = resObj.value(QStringLiteral("error")).toString().trimmed();
+    if (errText.size() > 320) errText = errText.left(317) + QStringLiteral("...");
+    QString promptLine = pickResStr(QStringLiteral("last_prompt_line")).trimmed();
+    if (promptLine.isEmpty()) promptLine = pickResStr(QStringLiteral("last_console_line")).trimmed();
+    const QString hintText = pickResStr(QStringLiteral("remediation_hint")).trimmed();
+
+    QStringList diagLines;
+    if (!errText.isEmpty()) {
+        diagLines << tr("<b>Ошибка:</b> %1").arg(errText.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+    }
+    if (!promptLine.isEmpty()) {
+        diagLines << tr("<b>Последняя строка / запрос консоли:</b> <code>%1</code>").arg(promptLine.toHtmlEscaped());
+    }
+    if (!hintText.isEmpty()) {
+        diagLines << tr("<b>Рекомендация:</b> %1").arg(hintText.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+    }
+    const QString diagHtml = diagLines.join(QStringLiteral("<br>"));
+
+    const bool hasReadableConsoleView = (entry.toolName == QLatin1String("run_autocad_script"))
+                                          || !readableScript.isEmpty()
+                                          || !readableConsole.isEmpty();
+
+    QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (monoFont.pointSize() <= 0 || monoFont.pointSize() > 10) {
+        monoFont.setPointSize(9);
+    }
+
+    const QString copyJsonText = QStringLiteral("Tool: %1\nArgs:\n%2\n\nResult:\n%3")
+                                     .arg(entry.toolName, entry.argsPretty, entry.resultPretty);
+
+    if (hasReadableConsoleView) {
+        dlg->setMinimumSize(460, 400);
+        dlg->resize(800, 620);
+
+        auto *tabs = new QTabWidget(dlg);
+        tabs->setObjectName(QStringLiteral("toolLogTabs"));
+
+        auto *textPage = new QWidget(tabs);
+        auto *textLay = new QVBoxLayout(textPage);
+        textLay->setContentsMargins(8, 8, 8, 8);
+        textLay->setSpacing(6);
+
+        if (!diagHtml.isEmpty()) {
+            auto *diagLbl = new QLabel(diagHtml, textPage);
+            diagLbl->setObjectName(QStringLiteral("toolLogDiagBanner"));
+            diagLbl->setWordWrap(true);
+            diagLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            diagLbl->setStyleSheet(AiDialogTheme::calloutStyle(
+                entry.ok ? AiCalloutKind::Info : AiCalloutKind::Danger, darkTheme, 7, 10));
+            textLay->addWidget(diagLbl);
+        }
+
+        auto *splitter = new QSplitter(Qt::Vertical, textPage);
+        splitter->setObjectName(QStringLiteral("toolLogConsoleSplitter"));
+        splitter->setChildrenCollapsible(false);
+
+        if (!readableScript.isEmpty()) {
+            auto *scriptPane = new QWidget(splitter);
+            auto *scriptLay = new QVBoxLayout(scriptPane);
+            scriptLay->setContentsMargins(0, 0, 0, 0);
+            scriptLay->setSpacing(3);
+            scriptLay->addWidget(new QLabel(tr("Переданный скрипт / код:"), scriptPane));
+            auto *scriptView = new QPlainTextEdit(readableScript, scriptPane);
+            scriptView->setObjectName(QStringLiteral("toolLogScriptView"));
+            scriptView->setReadOnly(true);
+            scriptView->setFont(monoFont);
+            scriptView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+            scriptView->setMinimumHeight(68);
+            scriptLay->addWidget(scriptView, 1);
+            splitter->addWidget(scriptPane);
+        }
+
+        auto *consolePane = new QWidget(splitter);
+        auto *consoleLay = new QVBoxLayout(consolePane);
+        consoleLay->setContentsMargins(0, 0, 0, 0);
+        consoleLay->setSpacing(3);
+        consoleLay->addWidget(new QLabel(tr("Вывод консоли:"), consolePane));
+        auto *consoleView = new QPlainTextEdit(
+            readableConsole.isEmpty() ? tr("(вывод консоли пуст)") : readableConsole,
+            consolePane);
+        consoleView->setObjectName(QStringLiteral("toolLogConsoleView"));
+        consoleView->setReadOnly(true);
+        consoleView->setFont(monoFont);
+        consoleView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        consoleView->setMinimumHeight(96);
+        consoleLay->addWidget(consoleView, 1);
+        splitter->addWidget(consolePane);
+
+        if (splitter->count() == 2) {
+            splitter->setStretchFactor(0, 1);
+            splitter->setStretchFactor(1, 2);
+            splitter->setSizes(QList<int>{160, 280});
+        }
+        textLay->addWidget(splitter, 1);
+
+        tabs->addTab(textPage,
+                     readableScript.isEmpty() ? tr("Вывод консоли (текст)")
+                                              : tr("Скрипт и вывод консоли"));
+
+        auto *jsonPage = new QWidget(tabs);
+        auto *jsonLay = new QVBoxLayout(jsonPage);
+        jsonLay->setContentsMargins(8, 8, 8, 8);
+        jsonLay->setSpacing(6);
+        jsonLay->addWidget(new QLabel(tr("Входные параметры:"), jsonPage));
+        auto *argsEdit = new QPlainTextEdit(entry.argsPretty, jsonPage);
+        argsEdit->setObjectName(QStringLiteral("toolLogArgsJson"));
+        argsEdit->setReadOnly(true);
+        argsEdit->setFont(monoFont);
+        argsEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        argsEdit->setMaximumHeight(160);
+        jsonLay->addWidget(argsEdit);
+
+        jsonLay->addWidget(new QLabel(tr("Результат / ответ:"), jsonPage));
+        auto *resEdit = new QPlainTextEdit(entry.resultPretty, jsonPage);
+        resEdit->setObjectName(QStringLiteral("toolLogResultJson"));
+        resEdit->setReadOnly(true);
+        resEdit->setFont(monoFont);
+        resEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        jsonLay->addWidget(resEdit, 1);
+
+        tabs->addTab(jsonPage, tr("JSON (параметры и ответ)"));
+        tabs->setCurrentIndex(0);
+        layout->addWidget(tabs, 1);
+
+        QStringList copyParts;
+        copyParts << QStringLiteral("Tool: %1").arg(entry.toolName);
+        if (!errText.isEmpty()) copyParts << QStringLiteral("Error: %1").arg(errText);
+        if (!promptLine.isEmpty()) copyParts << QStringLiteral("Last prompt: %1").arg(promptLine);
+        if (!hintText.isEmpty()) copyParts << QStringLiteral("Hint: %1").arg(hintText);
+        if (!readableScript.isEmpty()) {
+            copyParts << QStringLiteral("\n=== Script ===\n%1").arg(readableScript);
+        }
+        copyParts << QStringLiteral("\n=== Console Output ===\n%1")
+                         .arg(readableConsole.isEmpty() ? tr("(вывод консоли пуст)") : readableConsole);
+        const QString copyReadableText = copyParts.join(QLatin1Char('\n'));
+
+        auto *btns = new QHBoxLayout();
+        auto *copyTextBtn = new QPushButton(tr("Копировать текст"), dlg);
+        copyTextBtn->setObjectName(QStringLiteral("toolLogCopyTextBtn"));
+        auto *copyJsonBtn = new QPushButton(tr("Копировать JSON"), dlg);
+        copyJsonBtn->setObjectName(QStringLiteral("toolLogCopyJsonBtn"));
+        auto *closeBtn = new QPushButton(tr("Закрыть"), dlg);
+        closeBtn->setObjectName(QStringLiteral("toolLogCloseBtn"));
+        connect(copyTextBtn, &QPushButton::clicked, dlg, [copyReadableText]() {
+            QApplication::clipboard()->setText(copyReadableText);
+        });
+        connect(copyJsonBtn, &QPushButton::clicked, dlg, [copyJsonText]() {
+            QApplication::clipboard()->setText(copyJsonText);
+        });
+        connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+        btns->addWidget(copyTextBtn);
+        btns->addWidget(copyJsonBtn);
+        btns->addStretch(1);
+        btns->addWidget(closeBtn);
+        layout->addLayout(btns);
+    } else {
+        dlg->resize(680, 480);
+
+        layout->addWidget(new QLabel(tr("Входные параметры:"), dlg));
+        auto *argsEdit = new QPlainTextEdit(entry.argsPretty, dlg);
+        argsEdit->setReadOnly(true);
+        argsEdit->setFont(monoFont);
+        argsEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        argsEdit->setMaximumHeight(150);
+        layout->addWidget(argsEdit);
+
+        layout->addWidget(new QLabel(tr("Результат / ответ:"), dlg));
+        auto *resEdit = new QPlainTextEdit(entry.resultPretty, dlg);
+        resEdit->setReadOnly(true);
+        resEdit->setFont(monoFont);
+        resEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        layout->addWidget(resEdit, 1);
+
+        auto *btns = new QHBoxLayout();
+        auto *copyBtn = new QPushButton(tr("Копировать всё"), dlg);
+        auto *closeBtn = new QPushButton(tr("Закрыть"), dlg);
+        connect(copyBtn, &QPushButton::clicked, dlg, [copyJsonText]() {
+            QApplication::clipboard()->setText(copyJsonText);
+        });
+        connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+        btns->addWidget(copyBtn);
+        btns->addStretch(1);
+        btns->addWidget(closeBtn);
+        layout->addLayout(btns);
+    }
+
+    return dlg;
+}
+
+void AiChatSessionPane::showToolLogDialog(int index)
+{
+    if (index < 0 || index >= mToolLogs.size()) return;
+    const auto &entry = mToolLogs[index];
+    std::unique_ptr<QDialog> dlg(createToolLogDialog(
+        entry,
+        isDarkTheme(),
+        this,
+        [this](const QString &path, const QString &label) { openArtifactContextually(path, label); },
+        [this](const QString &path) { revealFileInExplorer(path); }));
+    if (dlg) {
+        dlg->exec();
+    }
 }
 
 void AiChatSessionPane::onOpenProjectKnowledgeClicked()
@@ -1539,10 +1793,15 @@ bool cardsRepresentSameDeliverable(const AiChatFileCard &older, const AiChatFile
         }
     }
 
-    if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:"))) return true;
-    if (oldTk.startsWith(QLatin1String("boq:")) && newTk.startsWith(QLatin1String("boq:"))) return true;
-
-    if (oldTk.startsWith(QLatin1String("plot:")) && newTk.startsWith(QLatin1String("plot:")) && oldTk != newTk) {
+    if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:")) &&
+        (oldTk == newTk || oldTk == QLatin1String("album:default") || newTk == QLatin1String("album:default"))) {
+        return true;
+    }
+    if (oldTk.startsWith(QLatin1String("boq:")) && newTk.startsWith(QLatin1String("boq:")) &&
+        (oldTk == newTk || oldTk == QLatin1String("boq:default") || newTk == QLatin1String("boq:default"))) {
+        return true;
+    }
+    if (AiSessionDeliverables::areDistinctSpecificTargets(oldTk, newTk)) {
         return false;
     }
     if (AiSessionDeliverables::areIndependentLocalRoots(older.filePath, oldTk, newer.filePath, newTk)) {
@@ -1681,6 +1940,9 @@ void AiChatSessionPane::openArtifactContextually(const QString &filePath,
     const QFileInfo fi(trimmed);
     const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
     const QString ext = fi.suffix().toLower();
+    if (mQualityObserver) {
+        mQualityObserver->onArtifactOpened();
+    }
 
     if (forceSystemApp) {
         if (interceptArtifactAction(QStringLiteral("system_open"), absPath)) return;
@@ -1763,6 +2025,7 @@ void AiChatSessionPane::openLocalFileOrViewer(const QString &filePath, const QSt
 
 void AiChatSessionPane::previewDeliverableFile(const QString &filePath, const QString &caption)
 {
+    AiScopedGuiOperation guiOp(QStringLiteral("ui_preview_render"), mCurrentSessionId);
     if (!QFileInfo::exists(filePath)) {
         appendSystemNote(tr("Файл не найден: %1").arg(filePath.toHtmlEscaped()), true);
         return;
@@ -2522,6 +2785,7 @@ void AiChatSessionPane::flushTurnFinalVisualsIfAny()
 
 bool AiChatSessionPane::applyDeliverableVersioningAcrossTurns(QList<AiChatFileCard> &newFiles)
 {
+    AiScopedGuiOperation guiOp(QStringLiteral("ui_publish_deliverables"), mCurrentSessionId);
     if (newFiles.isEmpty()) return false;
     bool supersededAny = false;
     ++mDeliverablesTurnCounter;

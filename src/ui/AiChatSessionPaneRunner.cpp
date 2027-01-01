@@ -1,5 +1,6 @@
 #include "AiChatSessionPane.h"
 #include "AiQualityBar.h"
+#include "AiQualityObserver.h"
 #include "AiChatSessionPaneInternal.h"
 #include "AiDialogTheme.h"
 #include "runtime/AiAgentRunner.h"
@@ -61,6 +62,7 @@
 #include <QIcon>
 #include <QImage>
 #include <QInputDialog>
+#include <QThreadPool>
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QLabel>
@@ -230,14 +232,19 @@ public:
         AiChatOptions opts = req.options;
         QJsonArray outboundMsgs;
         bool usedMask = false;
-        if (!mPane->prepareProtectedOutbound(QStringLiteral("chat"),
-                                             req.profile,
-                                             req.messages,
-                                             /*extraProjectId=*/0,
-                                             outboundMsgs,
-                                             opts,
-                                             &usedMask,
-                                             /*showBlockInChat=*/true)) {
+        bool outboundAllowed = false;
+        {
+            AiScopedGuiOperation guiOp(QStringLiteral("prepare_outbound_dlp"));
+            outboundAllowed = mPane->prepareProtectedOutbound(QStringLiteral("chat"),
+                                                              req.profile,
+                                                              req.messages,
+                                                              /*extraProjectId=*/0,
+                                                              outboundMsgs,
+                                                              opts,
+                                                              &usedMask,
+                                                              /*showBlockInChat=*/true);
+        }
+        if (!outboundAllowed) {
             AiLlmResponse blockedResp;
             blockedResp.ok = false;
             blockedResp.error = QStringLiteral("Исходящий запрос отклонён политикой безопасности.");
@@ -1691,48 +1698,29 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
 
 void AiChatSessionPane::finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive)
 {
-    if (mActiveScheduleRunId.isEmpty()) {
-        QString providerTag = QStringLiteral("unknown");
-        switch (currentProfile().provider) {
-        case AiProviderType::Ollama:
-        case AiProviderType::LmStudioOrVllm: providerTag = QStringLiteral("ollama"); break;
-        case AiProviderType::AnthropicClaude: providerTag = QStringLiteral("anthropic"); break;
-        case AiProviderType::GoogleGemini: providerTag = QStringLiteral("gemini"); break;
-        case AiProviderType::ClaudeCli:
-        case AiProviderType::CodexCli:
-        case AiProviderType::GeminiCli: providerTag = QStringLiteral("cli_subscription"); break;
-        default: providerTag = QStringLiteral("openai_compat"); break;
-        }
-        QString opClass = QStringLiteral("chat_only");
-        QString verStatus = QStringLiteral("not_applicable");
-        const auto allRecs = mTurnVerificationLedger.allRecords();
-        if (!allRecs.isEmpty()) {
-            const bool anyFailed = !mTurnVerificationLedger.failedRecords().isEmpty();
-            const bool anyStale = !mTurnVerificationLedger.staleRecords().isEmpty();
-            if (anyFailed || anyStale) verStatus = QStringLiteral("failed");
-            else if (mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()) verStatus = QStringLiteral("unverified");
-            else verStatus = QStringLiteral("verified");
-            const QString target = allRecs.last().targetKey.toLower();
-            if (target.endsWith(QLatin1String(".dwg")) || target.endsWith(QLatin1String(".dxf"))) opClass = QStringLiteral("dwg");
-            else if (target.endsWith(QLatin1String(".pdf"))) opClass = QStringLiteral("pdf");
-            else if (target.endsWith(QLatin1String(".docx")) || target.endsWith(QLatin1String(".doc"))) opClass = QStringLiteral("word");
-            else if (target.endsWith(QLatin1String(".xlsx")) || target.endsWith(QLatin1String(".xls"))) opClass = QStringLiteral("excel");
-            else opClass = QStringLiteral("file");
-        } else if (!mToolLogs.isEmpty()) {
-            const QString tn = mToolLogs.last().toolName.toLower();
-            if (tn.contains(QLatin1String("dwg")) || tn.contains(QLatin1String("dxf"))) opClass = QStringLiteral("dwg");
-            else if (tn.contains(QLatin1String("pdf"))) opClass = QStringLiteral("pdf");
-            else if (tn.contains(QLatin1String("word")) || tn.contains(QLatin1String("docx"))) opClass = QStringLiteral("word");
-            else if (tn.contains(QLatin1String("excel")) || tn.contains(QLatin1String("xlsx"))) opClass = QStringLiteral("excel");
-            else opClass = QStringLiteral("host_db");
-        }
-        const QJsonObject dims{
-            {QStringLiteral("runner_type"), runnerActive ? QStringLiteral("agent_runner") : QStringLiteral("legacy_chat")},
-            {QStringLiteral("provider_type"), providerTag},
-            {QStringLiteral("operation_class"), opClass},
-            {QStringLiteral("verification_status"), verStatus}
-        };
-        mQualityBar->beginAnswer(aiRunDeliveryStatusToString(mLastDeliveryStatus), dims);
+    if (mActiveScheduleRunId.isEmpty() && mQualityObserver) {
+        AiQualityObservedTurn obs;
+        obs.deliveryStatus = mLastDeliveryStatus;
+        obs.runnerActive = runnerActive;
+        obs.profile = currentProfile();
+        obs.executionMode = mExecutionMode;
+        obs.reasoningEffort = mReasoningEffort;
+        obs.projectId = mCurrentSessionProjectId;
+        obs.sessionId = mCurrentSessionId;
+        obs.sessionHasConfidentialRecord = mSessionHasConfidentialRecord;
+        obs.hasStagedActions = !mStagedActions.isEmpty()
+            || (mActiveCoreRunner && mActiveCoreRunner->hasStagedPlan());
+        obs.verificationLedger = &mTurnVerificationLedger;
+        obs.toolLogs = &mToolLogs;
+        obs.messages = &mMessages;
+        obs.deliverables = &mDeliverables;
+        obs.privacyConfig = &mPrivacyConfig;
+        obs.dlpVault = &mDlpVault;
+        obs.coreRunner = runnerActive ? mActiveCoreRunner.get() : nullptr;
+        obs.lastPromptTokens = mLastPromptTokens;
+        obs.terminalState = mLastTerminalState;
+        obs.terminalError = mLastTerminalError;
+        mQualityObserver->onTurnFinished(obs);
     }
     if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
         QStringList details;
@@ -1864,7 +1852,6 @@ void AiChatSessionPane::sendChatCompletionRequest()
     setBusyPhase(mAgentStepCount == 0
         ? tr("Ожидание ответа ИИ...")
         : tr("Анализ собранных данных… (цикл %1)").arg(mAgentStepCount + 1));
-    const QJsonArray tools = activeToolsForCurrentTurn();
     const bool routeThroughCoreRunner =
         mUseCoreAgentRunner && (mCustomCoreTransport != nullptr || mForceCoreRunnerOnLiveChat);
     if (routeThroughCoreRunner) {
@@ -1906,7 +1893,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rCfg.profile = profile;
         rCfg.userRequestText = mLastTurnUserText;
         rCfg.attachVisionImages = profile.supportsVision && !visionBlockedByPolicy;
-        rCfg.systemPrompt = effectiveSystemPrompt();
+        {
+            AiScopedGuiOperation guiOp(QStringLiteral("assemble_sys_prompt"), mCurrentSessionId);
+            rCfg.systemPrompt = effectiveSystemPrompt();
+        }
         rCfg.toolScope = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultToolScope >= 0)
             ? AiAgentService::toolScopeFromInt(profile.defaultToolScope) : mToolScope;
         rCfg.compactTools = (profile.isCorporate && profile.enforceUsageDefaults && profile.defaultEconomyMode >= 0)
@@ -1979,9 +1969,44 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     !selfGuard->mAttachedLocalFolders.isEmpty() &&
                     !isExplicitHostOrSpecialPlanTool &&
                     selfGuard->mWorkspaceOverlay.isLocalFileWriteTool(toolName, normArgs);
-                // handleToolInPlanMode() asks about AutoCAD scripts itself.
+                if (toolName == QLatin1String("run_autocad_script")) {
+                    if (!selfGuard->mActiveScheduleRunId.isEmpty()) {
+                        out.handled = true;
+                        out.syntheticResult = declinedToolResult();
+                        return out;
+                    }
+                    QJsonObject sandboxArgs;
+                    QString resolvedTargetOut;
+                    QJsonObject prepErrEnv;
+                    if (!selfGuard->prepareAutocadScriptPlanArgs(normArgs, sandboxArgs, resolvedTargetOut, prepErrEnv)) {
+                        out.handled = true;
+                        out.syntheticResult = prepErrEnv;
+                        return out;
+                    }
+                    if (!selfGuard->mAttachedLocalFolders.isEmpty()) {
+                        selfGuard->mWorkspaceOverlay.rewriteReadArgs(toolName, sandboxArgs);
+                    }
+                    AiToolExecutionContext draftCtx = rc.accessContext;
+                    draftCtx.channel = rc.channel;
+                    draftCtx.enforceChannelAllowlist = true;
+                    draftCtx.forceNoDbUpload = true;
+                    draftCtx.forceSandboxTempOnly = true;
+                    draftCtx.allowTempFiles = true;
+                    out.handled = false;
+                    out.rewrittenArgs = sandboxArgs;
+                    out.hasOverrideContext = true;
+                    out.overrideContext = draftCtx;
+                    out.postProcessResult = [selfGuard, normArgs, resolvedTargetOut](QJsonObject runRes) -> QJsonObject {
+                        if (!selfGuard || !runRes.value(QStringLiteral("ok")).toBool(false)) {
+                            return runRes;
+                        }
+                        bool stagedTmp = false;
+                        selfGuard->stageAutocadScriptPlanResults(normArgs, resolvedTargetOut, runRes, stagedTmp);
+                        return runRes;
+                    };
+                    return out;
+                }
                 if (AiToolAccessPolicy::runsArbitraryCode(toolName, normArgs) &&
-                    (isLocalOverlayWrite || toolName != QLatin1String("run_autocad_script")) &&
                     selfGuard->mService->evaluateToolAccess(toolName, normArgs, rc.accessContext).allowed &&
                     !selfGuard->confirmToolCall(toolName, normArgs, scriptWarning(toolName))) {
                     out.handled = true;
@@ -2109,6 +2134,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
                                                 const AiRunContext &rc) -> AiToolInterceptOutcome {
                 AiToolInterceptOutcome out; // pass-through (handled=false)
                 if (!selfGuard) return out;
+                if (toolName == QLatin1String("run_autocad_script") && !selfGuard->mActiveScheduleRunId.isEmpty()) {
+                    out.handled = true;
+                    out.syntheticResult = declinedToolResult();
+                    return out;
+                }
                 const bool runsCode = AiToolAccessPolicy::runsArbitraryCode(toolName, normArgs);
                 if ((selfGuard->mExecutionMode == AiExecutionMode::AskBeforeWrite || runsCode) &&
                     !selfGuard->mService->isReadOnlyToolCall(toolName, normArgs) &&
@@ -2132,7 +2162,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                                                              res.value(QStringLiteral("ok")).toBool(false));
         };
 
-        mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
+        {
+            AiScopedGuiOperation guiOp(QStringLiteral("create_core_runner"), mCurrentSessionId);
+            mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
+        }
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
         const AiAgentRunner *runner = mActiveCoreRunner.get();
         mActiveCoreRunner->addObserver(weakLife, [selfGuard, runner](const AiAgentEvent &ev) {
@@ -2187,13 +2220,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->recordCompaction(beforeTok, afterTok, removedMsgs);
                 }
-                selfGuard->appendSystemNote(
-                    tr("🧹 Автосжатие контекста (AiContextBudgetManager): %1 → %2 ток. (свёрнуто %3 сообщ., ID/хендлы/пары tool_calls сохранены).")
-                        .arg(beforeTok)
-                        .arg(afterTok)
-                        .arg(removedMsgs));
             } else if (ev.kind == QLatin1String("model_capability_notice")) {
-                selfGuard->appendSystemNote(QStringLiteral("ℹ️ ") + ev.payload.value(QStringLiteral("text")).toString().toHtmlEscaped());
+                const QString noticeText = ev.payload.value(QStringLiteral("text")).toString().trimmed();
+                if (!noticeText.isEmpty() && !selfGuard->mShownCapabilityNotices.contains(noticeText)) {
+                    selfGuard->mShownCapabilityNotices.insert(noticeText);
+                    selfGuard->appendSystemNote(QStringLiteral("ℹ️ ") + noticeText.toHtmlEscaped());
+                }
             } else if (ev.kind == QLatin1String("plan_updated")) {
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateDependencyPlan(ev.payload);
@@ -2245,6 +2277,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
             } else if (ev.kind == QLatin1String("stream_delta")) {
                 const QString chunk = ev.payload.value(QStringLiteral("chunk")).toString();
                 if (!chunk.isEmpty() && selfGuard->mBusy) {
+                    if (selfGuard->mQualityObserver) selfGuard->mQualityObserver->onFirstTokenOrChunk();
                     selfGuard->mStreamingBuffer += chunk;
                     if (selfGuard->mActivityThinkingLabel && selfGuard->mActivityThinkingLabel->isVisible()) {
                         selfGuard->mActivityThinkingLabel->setVisible(false);
@@ -2258,6 +2291,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
             } else if (ev.kind == QLatin1String("stream_reasoning_delta")) {
                 const QString chunk = ev.payload.value(QStringLiteral("chunk")).toString();
                 if (!chunk.isEmpty() && selfGuard->mBusy) {
+                    if (selfGuard->mQualityObserver) selfGuard->mQualityObserver->onFirstTokenOrChunk();
                     const bool firstReasoningChunk = selfGuard->mStreamingReasoningBuffer.isEmpty();
                     selfGuard->mStreamingReasoningBuffer += chunk;
                     selfGuard->mBusyPhase = tr("💭 Размышляет… (%1 симв.)").arg(selfGuard->mStreamingReasoningBuffer.size());
@@ -2316,11 +2350,17 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 }
             } else if (ev.kind == QLatin1String("tool_progress")) {
                 const QString msg = ev.payload.value(QStringLiteral("message")).toString().trimmed();
-                if (!msg.isEmpty() && selfGuard->mStatusLabel) {
-                    selfGuard->mStatusLabel->setText(QStringLiteral("⏳ ") + msg);
+                if (!msg.isEmpty()) {
+                    if (selfGuard->mStatusLabel) {
+                        selfGuard->mStatusLabel->setText(QStringLiteral("⏳ ") + msg);
+                    }
+                    if (selfGuard->mAgentTelemetryBar) {
+                        selfGuard->mAgentTelemetryBar->updateRunnerState(msg.left(64), false);
+                    }
                 }
             } else if (ev.kind == QLatin1String("tool_executed")) {
                 const QString tName = ev.payload.value(QStringLiteral("tool")).toString();
+                AiScopedGuiOperation guiOp(QStringLiteral("ui_tool_executed:") + tName, selfGuard->mCurrentSessionId);
                 selfGuard->trackPrivacyContext(tName, ev.payload.value(QStringLiteral("args")).toObject(),
                                                ev.payload.value(QStringLiteral("result")).toObject());
                 selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
@@ -2361,6 +2401,25 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     if (tOk) {
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
+                        if (!logEntry.images.isEmpty()) {
+                            QStringList imgPaths;
+                            for (const AiChatImageItem &im : std::as_const(logEntry.images)) {
+                                if (!im.filePath.isEmpty() && imgPaths.size() < 6) {
+                                    imgPaths.append(im.filePath);
+                                }
+                            }
+                            if (!imgPaths.isEmpty()) {
+                                QThreadPool::globalInstance()->start([imgPaths]() {
+                                    if (imgPaths.size() == 1) {
+                                        (void)AiTranscriptRenderer::makeThumbnailDataUri(imgPaths.first(), 330, 215);
+                                    } else {
+                                        for (const QString &p : imgPaths) {
+                                            (void)AiTranscriptRenderer::makeThumbnailDataUri(p, 160, 112);
+                                        }
+                                    }
+                                });
+                            }
+                        }
                         markInputFiles(tName, tArgs, logEntry.files);
                         for (AiChatFileCard &fc : logEntry.files) {
                             const QString target = selfGuard->draftTargetName(fc.filePath);
@@ -2381,6 +2440,26 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     const int logIdx = selfGuard->mToolLogs.size();
                     selfGuard->mToolLogs.append(logEntry);
                     selfGuard->appendToolLogNote(logIdx);
+
+                    if (tName == QLatin1String("run_autocad_script")) {
+                        const QString errCode = tRes.value(QStringLiteral("error_code")).toString(
+                            ev.payload.value(QStringLiteral("denial_code")).toString());
+                        const QString fileLabel = QFileInfo(tArgs.value(QStringLiteral("file_path")).toString()).fileName();
+                        const QString fullErr = ev.payload.value(QStringLiteral("error")).toString();
+                        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+                            {QStringLiteral("event_type"), QStringLiteral("autocad_script")},
+                            {QStringLiteral("purpose"), QStringLiteral("autocad_script")},
+                            {QStringLiteral("decision_code"), tOk ? QStringLiteral("autocad_script_ok") : errCode},
+                            {QStringLiteral("outcome"), tOk ? QStringLiteral("allowed") : QStringLiteral("error")},
+                            {QStringLiteral("tier"), QStringLiteral("local")},
+                            {QStringLiteral("tool_name"), QStringLiteral("run_autocad_script")},
+                            {QStringLiteral("file_name"), fileLabel},
+                            {QStringLiteral("duration_ms"), tRes.value(QStringLiteral("duration_ms")).toInteger(0)},
+                            {QStringLiteral("blocked"), false},
+                            {QStringLiteral("block_reason"), tOk ? QStringLiteral("Выполнен скрипт AutoCAD Core Console")
+                                                                 : fullErr.left(240)}
+                        });
+                    }
 
                     const int visAttachedToLlm = ev.payload.value(QStringLiteral("vision_images_attached_to_llm")).toInt(0);
                     if (visAttachedToLlm > 0) {
@@ -2435,6 +2514,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 }
                 selfGuard->saveCurrentSession();
             } else if (ev.kind == QLatin1String("completed")) {
+                selfGuard->mLastTerminalState = QStringLiteral("completed");
+                selfGuard->mLastTerminalError.clear();
                 selfGuard->clearActiveStreamingUiState();
                 if (selfGuard->mActiveCoreRunner) {
                     if (!selfGuard->mActiveCoreRunner->messages().isEmpty()) {
@@ -2474,7 +2555,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->mTurnFinalImages.clear();
                 selfGuard->mTurnFinalFiles.clear();
                 if (!answerText.isEmpty() || !finalImgs.isEmpty() || !finalFiles.isEmpty()) {
-                    selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText, finalImgs, finalFiles);
+                    {
+                        AiScopedGuiOperation guiOp(QStringLiteral("ui_append_assistant_msg"), selfGuard->mCurrentSessionId);
+                        selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText, finalImgs, finalFiles);
+                    }
                     if (!answerText.isEmpty()) {
                         bool suggestMulti = false;
                         const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText, &suggestMulti);
@@ -2490,7 +2574,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->setBusy(false);
                 selfGuard->updateUndoTurnBarUi();
                 selfGuard->refreshContextBudgetIndicator();
-                selfGuard->saveCurrentSession();
+                {
+                    AiScopedGuiOperation guiOp(QStringLiteral("ui_save_session_async"), selfGuard->mCurrentSessionId);
+                    selfGuard->saveCurrentSession();
+                }
                 selfGuard->maybeTriggerBackgroundKnowledgeUpdate(answerText);
             } else if (ev.kind == QLatin1String("failed") ||
                        ev.kind == QLatin1String("cancelled") ||
@@ -2501,6 +2588,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                        ev.kind == QLatin1String("reasoning_loop_detected") ||
                        (AiAgentRunner::isTerminalState(ev.state) && ev.state != AiAgentRunState::Completed)) {
                 selfGuard->clearActiveStreamingUiState();
+                const QList<AiChatImageItem> partialImgs = selfGuard->mTurnFinalImages;
+                QList<AiChatFileCard> partialFiles = selfGuard->mTurnFinalFiles;
                 selfGuard->mTurnFinalImages.clear();
                 selfGuard->mTurnFinalFiles.clear();
                 const QString errMsg = ev.payload.value(QStringLiteral("error")).toString().trimmed();
@@ -2514,13 +2603,25 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mLastDeliveryStatus = selfGuard->mActiveCoreRunner->deliveryStatus();
                     selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
-                if (ev.kind != QLatin1String("cancelled") &&
-                    selfGuard->mLastDeliveryStatus != AiRunDeliveryStatus::PartialResult) {
-                    selfGuard->mLastDeliveryStatus = AiRunDeliveryStatus::Error;
+                if (ev.kind != QLatin1String("cancelled")) {
+                    if (selfGuard->mLastDeliveryStatus != AiRunDeliveryStatus::PartialResult) {
+                        selfGuard->mLastDeliveryStatus = AiRunDeliveryStatus::Error;
+                    }
                     const auto prof = selfGuard->currentProfile();
                     AiRuntimeTelemetry::instance().recordChatError(
                         prof.displayName.isEmpty() ? prof.id : prof.displayName,
                         prof.model, ev.kind, errMsg, selfGuard->mCurrentSessionId);
+                    if (ev.kind == QLatin1String("stale_artifact") || ev.state == AiAgentRunState::Stale) {
+                        QString fmt = QStringLiteral("other");
+                        const auto staleRecs = selfGuard->mTurnVerificationLedger.staleRecords();
+                        if (!staleRecs.isEmpty()) {
+                            fmt = QFileInfo(staleRecs.first().targetKey).suffix().toLower();
+                            if (fmt.isEmpty()) fmt = QStringLiteral("other");
+                        }
+                        AiRuntimeTelemetry::instance().recordDeliverableAnomaly(
+                            selfGuard->mCurrentSessionId,
+                            QStringLiteral("{\"reason\":\"stale\",\"format\":\"%1\",\"expected_count\":1,\"actual_count\":1}").arg(fmt));
+                    }
                 }
                 if (selfGuard->mLastDeliveryReason.isEmpty()) {
                     selfGuard->mLastDeliveryReason = errMsg.isEmpty() ? ev.kind : errMsg;
@@ -2533,7 +2634,18 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mAgentTelemetryBar->updateRunnerState(stateLabel, true);
                 }
                 const QString answerText = withActionNames(ev.payload.value(QStringLiteral("content")).toString().trimmed());
-                if (!answerText.isEmpty()) selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
+                const bool keepVerifiedCards = (ev.kind != QLatin1String("cancelled")) &&
+                    (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult);
+                if (!answerText.isEmpty() || (keepVerifiedCards && (!partialImgs.isEmpty() || !partialFiles.isEmpty()))) {
+                    selfGuard->appendUserOrAssistantMessage(
+                        tr("ИИ-Инженер"), false, answerText,
+                        keepVerifiedCards ? partialImgs : QList<AiChatImageItem>{},
+                        keepVerifiedCards ? partialFiles : QList<AiChatFileCard>{});
+                    if (keepVerifiedCards && !partialFiles.isEmpty()) {
+                        selfGuard->notifySessionFilesChanged();
+                    }
+                }
+                QString plainErrForObserver;
                 if (!(ev.kind == QLatin1String("cancelled") && selfGuard->mIgnoreNextRunnerCancelNote)) {
                     QString displayErr = errMsg.isEmpty()
                         ? (ev.kind == QLatin1String("cancelled")
@@ -2543,11 +2655,22 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     QStringList saved;
                     for (const QJsonValue &f : ev.payload.value(QStringLiteral("saved_files")).toArray()) saved << f.toString();
                     if (!saved.isEmpty()) displayErr += QLatin1Char(' ') + tr("Уже сохранены: %1.").arg(saved.join(QStringLiteral(", ")));
+                    plainErrForObserver = displayErr;
                     const QString advice = ev.kind == QLatin1String("cancelled") ? QString() : AiLlmClient::adviceForError(errMsg);
                     if (!advice.isEmpty()) displayErr += QLatin1Char('\n') + advice;
                     displayErr = displayErr.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"));
                     if (!advice.isEmpty()) displayErr += QStringLiteral("<br><a href=\"vproject-ai://retry-last\"><b>%1</b></a>").arg(tr("▶ Вернуть вопрос в поле ввода"));
                     selfGuard->appendSystemNote(displayErr, ev.kind != QLatin1String("cancelled"));
+                }
+                if (ev.kind != QLatin1String("cancelled")) {
+                    selfGuard->mLastTerminalState = !ev.kind.isEmpty()
+                        ? ev.kind
+                        : AiAgentRunner::stateToString(ev.state);
+                    selfGuard->mLastTerminalError = plainErrForObserver.isEmpty() ? errMsg : plainErrForObserver;
+                    // Record W8 outcome + auto-capture Blackbox incident on EVERY non-cancelled failure!
+                    selfGuard->finalizeTurnDeliveryFeedback(
+                        /*emptyAnswerWithoutLedger=*/(ev.kind == QLatin1String("empty_output")),
+                        /*runnerActive=*/true);
                 }
                 selfGuard->setBusy(false);
                 selfGuard->updateUndoTurnBarUi();
@@ -2560,6 +2683,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
     }
 
     // Legacy non-AiAgentRunner loop (kept for explicit test hooks when setForceCoreRunnerOnLiveChat(false))
+    const QJsonArray tools = activeToolsForCurrentTurn();
     if (mAgentStepCount == 0) {
         beginAutonomousTurnFileRollbackJournal();
     }
@@ -2890,6 +3014,13 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             return;
         }
         mPausedOnError = true;
+        mLastDeliveryStatus = mTurnVerificationLedger.hasAnyVerified()
+            ? AiRunDeliveryStatus::PartialResult
+            : AiRunDeliveryStatus::Error;
+        mLastDeliveryReason = QStringLiteral("llm_error");
+        mLastTerminalState = QStringLiteral("failed");
+        mLastTerminalError = response.error.trimmed();
+        finalizeTurnDeliveryFeedback(/*emptyAnswerWithoutLedger=*/false, /*runnerActive=*/false);
         setBusy(false);
         updateUndoTurnBarUi();
         if (mAgentTelemetryBar) {
@@ -3383,7 +3514,7 @@ void AiChatSessionPane::runNextPendingToolCall()
                 finishSingleToolCall(tc, prepErrEnv, false, false);
                 return;
             }
-            if (!confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
+            if (!mActiveScheduleRunId.isEmpty()) {
                 finishSingleToolCall(tc, declinedToolResult(), false, false);
                 return;
             }
@@ -3965,8 +4096,6 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         const QString errCode = toolResult.value(QStringLiteral("error_code")).toString();
         const QJsonObject payload = ok ? toolResult.value(QStringLiteral("result")).toObject() : toolResult;
         const QString fileLabel = QFileInfo(tc.arguments.value(QStringLiteral("file_path")).toString()).fileName();
-        const QString lastPrompt = payload.value(QStringLiteral("last_prompt_line")).toString(
-            payload.value(QStringLiteral("last_console_line")).toString());
         AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
             {QStringLiteral("event_type"), QStringLiteral("autocad_script")},
             {QStringLiteral("purpose"), QStringLiteral("autocad_script")},
@@ -3980,16 +4109,6 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
             {QStringLiteral("block_reason"), ok ? QStringLiteral("Выполнен скрипт AutoCAD Core Console")
                                                 : toolResult.value(QStringLiteral("error")).toString().left(240)}
         });
-        if (!ok && (errCode == QLatin1String("autocad_script_prompt_hang") ||
-                    errCode == QLatin1String("autocad_script_timeout"))) {
-            const QString msg = errCode == QLatin1String("autocad_script_prompt_hang")
-                ? tr("⏱️ AutoCAD Core Console остановился в ожидании ввода: <code>%1</code>. "
-                     "Модель получила вывод консоли и подсказку для исправления скрипта.")
-                      .arg(lastPrompt.toHtmlEscaped())
-                : tr("⏱️ Превышено время ожидания AutoCAD Core Console. Последняя строка: <code>%1</code>.")
-                      .arg(lastPrompt.toHtmlEscaped());
-            appendSystemNote(msg, true);
-        }
     }
 
     if (tc.name == QLatin1String("save_project_twin") &&
@@ -4751,7 +4870,8 @@ void AiChatSessionPane::updateIdleStatusLabel()
 
 void AiChatSessionPane::setBusy(bool busy)
 {
-    if (busy && mQualityBar) mQualityBar->notifyTurnStarted();
+    if (busy && mQualityObserver) mQualityObserver->onTurnStarted();
+    else if (busy && mQualityBar) mQualityBar->notifyTurnStarted();
     const bool wasBusy = mBusy;
     mBusy = busy;
     mSendBtn->setEnabled(!busy);
@@ -4763,6 +4883,8 @@ void AiChatSessionPane::setBusy(bool busy)
     }
     if (busy) {
         mHasLastError = false;
+        mLastTerminalState.clear();
+        mLastTerminalError.clear();
         mLastSpinnerEmitSec = -1;
         mLastThinkingPreviewLen = -1;
         mCachedThinkingPreviewFlat.clear();

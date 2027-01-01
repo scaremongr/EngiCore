@@ -10,6 +10,7 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <memory>
 
 struct AICORE_EXPORT AiDecisionJournalInput {
     QString eventId;
@@ -78,6 +79,11 @@ public:
                                        IAiMandatoryAuditSink *mandatorySink = nullptr,
                                        bool mandatorySinkRequired = false);
 
+    /// Opens journal loading only the active segment (or last rotated segment if empty),
+    /// avoiding O(total_history) JSONL parsing on GUI thread when appending decisions.
+    static std::unique_ptr<AiSecurityDecisionJournal> openForFastAppend(const QString &journalDir,
+                                                                        int maxRecordsPerFile = 500);
+
     void setMandatorySink(IAiMandatoryAuditSink *sink, bool required);
     int maxRecordsPerFile() const { return mMaxRecordsPerFile; }
 
@@ -93,10 +99,13 @@ public:
     QString activeJournalPath() const;
 
 private:
+    struct FastAppendTag {};
+    AiSecurityDecisionJournal(const QString &journalDir, int maxRecordsPerFile, FastAppendTag);
     static QString genesisHash();
     static QString scrubBasisText(const QString &raw);
     QStringList orderedSegmentPaths() const;
     void reloadIndex();
+    void reloadTailForAppend();
     bool appendRecordToActiveFile(const AiDecisionJournalRecord &rec);
     bool rotateActiveFileIfNeeded();
 

@@ -183,11 +183,10 @@ QStringList commonRoots(const QStringList &a, const QStringList &b)
     return out;
 }
 
-/// Python or AutoCAD code written by the model. It runs with all rights of the user.
+/// Python code written by the model. It runs with all rights of the user.
 bool runsModelCode(const QString &toolName, AiToolEffects effects)
 {
-    return toolName == QLatin1String("run_autocad_script") ||
-           (toolName == QLatin1String("build_cad_3d") && effects.testFlag(AiToolEffect::ExternalProcess));
+    return toolName == QLatin1String("build_cad_3d") && effects.testFlag(AiToolEffect::ExternalProcess);
 }
 } // namespace
 

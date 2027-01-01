@@ -3,6 +3,8 @@
 
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
@@ -20,6 +22,30 @@ QByteArray serializeCompact(const QJsonArray &arr)
 {
     if (arr.isEmpty()) return QByteArray();
     return QJsonDocument(arr).toJson(QJsonDocument::Compact);
+}
+
+qint64 serializedCompactSizeCached(const QJsonArray &arr)
+{
+    if (arr.isEmpty()) return 0;
+    struct Entry {
+        QJsonArray key;
+        qint64 bytes = 0;
+    };
+    static QMutex sMutex;
+    static QList<Entry> sCache;
+    {
+        QMutexLocker lk(&sMutex);
+        for (const Entry &e : std::as_const(sCache)) {
+            if (e.key == arr) return e.bytes;
+        }
+    }
+    const qint64 bytes = QJsonDocument(arr).toJson(QJsonDocument::Compact).size();
+    {
+        QMutexLocker lk(&sMutex);
+        if (sCache.size() >= 4) sCache.removeFirst();
+        sCache.append(Entry{arr, bytes});
+    }
+    return bytes;
 }
 
 void measureMessagesExcludingBase64(const QJsonArray &messages, qint64 &bytesOut, int &tokensOut)
@@ -320,8 +346,7 @@ AiMeasuredContextBudget AiContextBudgetManager::measureBudget(const QString &sys
     b.systemPromptBytes = system.toUtf8().size();
     b.systemPromptTokens = estimateBytesTokens(b.systemPromptBytes);
 
-    const QByteArray toolBytes = serializeCompact(activeToolDefs);
-    b.toolSchemasBytes = toolBytes.size();
+    b.toolSchemasBytes = serializedCompactSizeCached(activeToolDefs);
     b.toolSchemasCount = activeToolDefs.size();
     b.toolSchemasTokens = estimateBytesTokens(b.toolSchemasBytes);
 

@@ -31,6 +31,7 @@ struct AiSettingsData {
     AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto;
     AiToolScope toolScope = AiToolScope::Auto;
     bool economyMode = false;
+    bool showQualityFeedbackBar = true;
     AiProxyConfig proxy;
     AiWebSearchConfig webSearch;
     AiPrivacyConfig privacy;

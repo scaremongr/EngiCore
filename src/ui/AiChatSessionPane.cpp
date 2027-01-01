@@ -10,6 +10,7 @@
 #include "AiAgentService.h"
 #include "AiAgentTelemetryBar.h"
 #include "AiQualityBar.h"
+#include "AiQualityObserver.h"
 #include "AiPromptLibraryDialog.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
@@ -490,6 +491,7 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
     mReasoningEffort = sharedSettings.reasoningEffort;
     mToolScope = sharedSettings.toolScope;
     mEconomyMode = sharedSettings.economyMode;
+    mShowQualityFeedbackBar = sharedSettings.showQualityFeedbackBar;
     mPrivacyConfig = AiPrivacyShield::effectiveConfig(sharedSettings.privacy);
     mSystemPrompt = sharedSettings.systemPrompt;
     mHasCustomSystemPrompt = hasCustomSystemPrompt;
@@ -506,6 +508,9 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
 
 AiChatSessionPane::~AiChatSessionPane()
 {
+    if (mQualityObserver) {
+        mQualityObserver->onSessionClosingOrReset();
+    }
     mRunnerObserverLifetime.reset();
     if (mStreamRenderTimer) {
         mStreamRenderTimer->stop();
@@ -558,12 +563,6 @@ void AiChatSessionPane::setDropHighlightVisible(bool visible)
 
 bool AiChatSessionPane::eventFilter(QObject *watched, QEvent *event)
 {
-    if (event && watched == mModeBar && event->type() == QEvent::Resize && mEconomyBtn && mProjectTeamBtn) {
-        // In a narrow chat two readable signs (names in the hints) are better than two cut words.
-        const bool narrow = mModeBar->width() < 420;
-        mEconomyBtn->setText(narrow ? QStringLiteral("⚡") : tr("⚡ Эконом"));
-        mProjectTeamBtn->setText(narrow ? QStringLiteral("👥") : tr("👥 Команда"));
-    }
     if (event) {
         switch (event->type()) {
         case QEvent::DragEnter: {
@@ -747,10 +746,15 @@ void AiChatSessionPane::applyThemeAndFont()
         f.setPointSize(mChatFontPointSize);
         mInputEdit->setFont(f);
         const QString inpFg = dark ? QStringLiteral("#f1f5f9") : QStringLiteral("#0f172a");
+        const QString inpBg = dark ? QStringLiteral("#161b22") : QStringLiteral("#ffffff");
+        QPalette inpPal = mInputEdit->palette();
+        inpPal.setColor(QPalette::Base, QColor(inpBg));
+        inpPal.setColor(QPalette::Text, QColor(inpFg));
+        mInputEdit->setPalette(inpPal);
         mInputEdit->setStyleSheet(
-            QStringLiteral("QPlainTextEdit { font-size: %1pt; color: %2; background: transparent; border: none; padding: 1px 2px; } ")
+            QStringLiteral("QPlainTextEdit { font-size: %1pt; color: %2; background-color: %3; border: none; padding: 1px 2px; } ")
                 .arg(mChatFontPointSize)
-                .arg(inpFg) + scrollCss + AiDialogTheme::placeholderStyle(dark));
+                .arg(inpFg, inpBg) + scrollCss + AiDialogTheme::placeholderStyle(dark));
     }
 
     if (mChatSearchBar) {
@@ -799,29 +803,53 @@ void AiChatSessionPane::applyThemeAndFont()
         }
     }
 
+    if (mAttachFileBtn) {
+        mAttachFileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Paperclip, dark, false, 14));
+        mAttachFileBtn->setIconSize(QSize(14, 14));
+    }
+
+    if (mTuningBtn) {
+        mTuningBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Sliders, dark, false, 12));
+        mTuningBtn->setIconSize(QSize(12, 12));
+    }
+
     if (mModeBar) {
         if (dark) {
             mModeBar->setStyleSheet(QStringLiteral(
-                "QWidget#aiModeBar QComboBox QAbstractItemView { background-color: #161b22; color: #e2e8f0; border: 1px solid #3b82f6; selection-background-color: #1f3350; selection-color: #ffffff; outline: none; padding: 2px; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
+                "QWidget#aiModeBar QPushButton#aiTuningBtn { min-width: 0px; padding: 0px 8px; font-size: 8pt; font-weight: 500; "
                 "  background-color: #1a2029; color: #cbd5e1; border: 1px solid #30363d; border-radius: 4px; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn:hover { background-color: #242c38; border-color: #4b5563; color: #f8fafc; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn:checked { background-color: #14532d; color: #bbf7d0; border-color: #22c55e; font-weight: bold; }"
-                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
-                "  background-color: #1a2029; color: #cbd5e1; border: 1px solid #30363d; border-radius: 4px; }"
-                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:hover { background-color: #242c38; border-color: #60a5fa; color: #f8fafc; }"
-                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:checked { background-color: #1e3a8a; color: #dbeafe; border-color: #3b82f6; font-weight: bold; }"));
+                "QWidget#aiModeBar QPushButton#aiTuningBtn:hover { background-color: #242c38; border-color: #4b5563; color: #f8fafc; }"
+                "QWidget#aiModeBar QPushButton#aiTuningBtn[hasCustomTuning=\"true\"] { border-color: #3b82f6; color: #93c5fd; background-color: #172554; }"));
         } else {
             mModeBar->setStyleSheet(QStringLiteral(
-                "QWidget#aiModeBar QComboBox QAbstractItemView { background-color: #ffffff; color: #1e293b; border: 1px solid #94a3b8; selection-background-color: #e8f1fd; selection-color: #1d4ed8; outline: none; padding: 2px; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
+                "QWidget#aiModeBar QPushButton#aiTuningBtn { min-width: 0px; padding: 0px 8px; font-size: 8pt; font-weight: 500; "
                 "  background-color: #f8fafc; color: #475569; border: 1px solid #cbd5e1; border-radius: 4px; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn:hover { background-color: #f1f5f9; border-color: #94a3b8; color: #0f172a; }"
-                "QWidget#aiModeBar QPushButton#aiEconomyBtn:checked { background-color: #dcfce7; color: #166534; border-color: #16a34a; font-weight: bold; }"
-                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn { min-width: 0px; padding: 0px 7px; font-size: 8pt; "
-                "  background-color: #f8fafc; color: #475569; border: 1px solid #cbd5e1; border-radius: 4px; }"
-                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:hover { background-color: #eff6ff; border-color: #60a5fa; color: #1e3a8a; }"
-                "QWidget#aiModeBar QPushButton#aiProjectTeamBtn:checked { background-color: #dbeafe; color: #1d4ed8; border-color: #2563eb; font-weight: bold; }"));
+                "QWidget#aiModeBar QPushButton#aiTuningBtn:hover { background-color: #f1f5f9; border-color: #94a3b8; color: #0f172a; }"
+                "QWidget#aiModeBar QPushButton#aiTuningBtn[hasCustomTuning=\"true\"] { border-color: #2563eb; color: #1d4ed8; background-color: #eff6ff; }"));
+        }
+    }
+
+    if (mTuningPopup) {
+        if (dark) {
+            mTuningPopup->setStyleSheet(QStringLiteral(
+                "QFrame#aiTuningPopup { background-color: #161b22; border: 1px solid #3b82f6; border-radius: 8px; }"
+                "QFrame#aiTuningPopup QLabel { color: #cbd5e1; font-size: 8.2pt; background: transparent; border: none; }"
+                "QFrame#aiTuningPopup QComboBox QAbstractItemView { background-color: #161b22; color: #e2e8f0; border: 1px solid #3b82f6; selection-background-color: #1f3350; selection-color: #ffffff; outline: none; padding: 2px; }"
+                "QFrame#aiTuningPopup QPushButton#aiEconomyBtn, QFrame#aiTuningPopup QPushButton#aiProjectTeamBtn { min-width: 0px; padding: 4px 10px; font-size: 8.2pt; font-weight: 600; text-align: left; "
+                "  background-color: #1a2029; color: #cbd5e1; border: 1px solid #30363d; border-radius: 5px; }"
+                "QFrame#aiTuningPopup QPushButton#aiEconomyBtn:hover, QFrame#aiTuningPopup QPushButton#aiProjectTeamBtn:hover { background-color: #242c38; border-color: #4b5563; color: #f8fafc; }"
+                "QFrame#aiTuningPopup QPushButton#aiEconomyBtn:checked { background-color: #14532d; color: #bbf7d0; border-color: #22c55e; }"
+                "QFrame#aiTuningPopup QPushButton#aiProjectTeamBtn:checked { background-color: #1e3a8a; color: #dbeafe; border-color: #3b82f6; }"));
+        } else {
+            mTuningPopup->setStyleSheet(QStringLiteral(
+                "QFrame#aiTuningPopup { background-color: #ffffff; border: 1px solid #94a3b8; border-radius: 8px; }"
+                "QFrame#aiTuningPopup QLabel { color: #475569; font-size: 8.2pt; background: transparent; border: none; }"
+                "QFrame#aiTuningPopup QComboBox QAbstractItemView { background-color: #ffffff; color: #1e293b; border: 1px solid #94a3b8; selection-background-color: #e8f1fd; selection-color: #1d4ed8; outline: none; padding: 2px; }"
+                "QFrame#aiTuningPopup QPushButton#aiEconomyBtn, QFrame#aiTuningPopup QPushButton#aiProjectTeamBtn { min-width: 0px; padding: 4px 10px; font-size: 8.2pt; font-weight: 600; text-align: left; "
+                "  background-color: #f8fafc; color: #475569; border: 1px solid #cbd5e1; border-radius: 5px; }"
+                "QFrame#aiTuningPopup QPushButton#aiEconomyBtn:hover, QFrame#aiTuningPopup QPushButton#aiProjectTeamBtn:hover { background-color: #f1f5f9; border-color: #94a3b8; color: #0f172a; }"
+                "QFrame#aiTuningPopup QPushButton#aiEconomyBtn:checked { background-color: #dcfce7; color: #166534; border-color: #16a34a; }"
+                "QFrame#aiTuningPopup QPushButton#aiProjectTeamBtn:checked { background-color: #dbeafe; color: #1d4ed8; border-color: #2563eb; }"));
         }
     }
 
@@ -832,10 +860,10 @@ void AiChatSessionPane::applyThemeAndFont()
             mChoicesBar->setStyleSheet(QString(
                 "QFrame#aiChoicesBar { background-color: #1b2836; border: 1px solid #3b82f6; border-radius: 6px; }"
                 "QFrame#aiChoicesBar QLabel#aiChoicesTitle { border: none; background: transparent; color: #93c5fd; font-size: %1pt; font-weight: bold; padding: 0px; }"
-                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle { min-width: 0px; min-height: 19px; max-height: 21px; padding: 0px 8px; "
+                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle { min-width: 0px; min-height: 19px; max-height: 21px; padding: 0px 8px; font-weight: 600; "
                 "  background-color: #243447; color: #cbd5e1; border: 1px solid #475569; border-radius: 4px; font-size: %2pt; }"
                 "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle:hover { background-color: #334155; color: #f8fafc; border-color: #60a5fa; }"
-                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle:checked { background-color: #1d4ed8; color: #ffffff; border-color: #60a5fa; font-weight: bold; }"
+                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle:checked { background-color: #1d4ed8; color: #ffffff; border-color: #60a5fa; font-weight: 600; }"
                 "QFrame#aiChoicesBar QPushButton#aiChoiceClose { min-width: 19px; max-width: 21px; min-height: 19px; max-height: 19px; padding: 0px; "
                 "  background: transparent; border: none; color: #94a3b8; font-size: %1pt; }"
                 "QFrame#aiChoicesBar QPushButton#aiChoiceClose:hover { color: #f8fafc; background-color: #334155; border-radius: 4px; }"
@@ -857,10 +885,10 @@ void AiChatSessionPane::applyThemeAndFont()
             mChoicesBar->setStyleSheet(QString(
                 "QFrame#aiChoicesBar { background-color: #f0f7ff; border: 1px solid #60a5fa; border-radius: 6px; }"
                 "QFrame#aiChoicesBar QLabel#aiChoicesTitle { border: none; background: transparent; color: #1d4ed8; font-size: %1pt; font-weight: bold; padding: 0px; }"
-                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle { min-width: 0px; min-height: 19px; max-height: 21px; padding: 0px 8px; "
+                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle { min-width: 0px; min-height: 19px; max-height: 21px; padding: 0px 8px; font-weight: 600; "
                 "  background-color: #ffffff; color: #334155; border: 1px solid #93c5fd; border-radius: 4px; font-size: %2pt; }"
                 "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle:hover { background-color: #dbeafe; color: #1d4ed8; border-color: #2563eb; }"
-                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle:checked { background-color: #2563eb; color: #ffffff; border-color: #1d4ed8; font-weight: bold; }"
+                "QFrame#aiChoicesBar QPushButton#aiChoiceMultiToggle:checked { background-color: #2563eb; color: #ffffff; border-color: #1d4ed8; font-weight: 600; }"
                 "QFrame#aiChoicesBar QPushButton#aiChoiceClose { min-width: 19px; max-width: 21px; min-height: 19px; max-height: 19px; padding: 0px; "
                 "  background: transparent; border: none; color: #64748b; font-size: %1pt; }"
                 "QFrame#aiChoicesBar QPushButton#aiChoiceClose:hover { color: #0f172a; background-color: #dbeafe; border-radius: 4px; }"
@@ -905,6 +933,9 @@ void AiChatSessionPane::applyThemeAndFont()
     }
     if (mAgentTelemetryBar) {
         mAgentTelemetryBar->applyTheme(dark);
+    }
+    if (mQualityBar) {
+        mQualityBar->applyTheme(dark);
     }
 
     if (mDeliverablesBar) {
@@ -1102,7 +1133,35 @@ void AiChatSessionPane::setupUi()
     connect(mChatView, &QTextBrowser::anchorClicked, this, &AiChatSessionPane::onAnchorClicked);
     root->addWidget(mChatView, 1);
     mQualityBar = new AiQualityBar(container);
+    mQualityObserver = new AiQualityObserver(mQualityBar, this);
+    mQualityObserver->setUserPromptVisible(mShowQualityFeedbackBar);
     root->addWidget(mQualityBar);
+    connect(mQualityBar, &AiQualityBar::mutePromptBarRequested, this, [this]() {
+        mShowQualityFeedbackBar = false;
+        emit qualityBarVisibilityChanged(false);
+    });
+    connect(mQualityBar, &AiQualityBar::recoveryActionRequested, this, [this](const QString &actionCode, const QString &) {
+        if (actionCode == QLatin1String("enable_economy")) {
+            if (mEconomyBtn && !mEconomyBtn->isChecked()) mEconomyBtn->setChecked(true);
+            else onEconomyModeToggled(true);
+        } else if (actionCode == QLatin1String("show_deliverables")) {
+            const auto slotsList = mDeliverables.activeSlots(true);
+            if (!slotsList.isEmpty()) {
+                if (mDeliverablesBar) mDeliverablesBar->show();
+                previewDeliverableFile(slotsList.first().current.filePath, slotsList.first().current.label);
+            }
+        } else if (actionCode == QLatin1String("refine_prompt")) {
+            if (mInputEdit) {
+                if (mInputEdit->toPlainText().trimmed().isEmpty()) {
+                    mInputEdit->setPlainText(tr("Уточнение к предыдущему ответу — исправь, пожалуйста: "));
+                    QTextCursor cur = mInputEdit->textCursor();
+                    cur.movePosition(QTextCursor::End);
+                    mInputEdit->setTextCursor(cur);
+                }
+                mInputEdit->setFocus();
+            }
+        }
+    });
     setQualityPilotDirectory(qApp->property("aiQualityPilotPath").toString());
 
     // Visual drop zone banner (shown while dragging local files or folders over the chat)
@@ -1285,7 +1344,7 @@ void AiChatSessionPane::setupUi()
     undoLayout->setSpacing(6);
     mUndoTurnLabel = new QLabel(tr("Файлы изменены за последний ход"), mUndoTurnBar);
     mUndoTurnLabel->setWordWrap(true);
-    mUndoTurnFilesBtn = new QPushButton(tr("↶ Откатить последние изменения файлов"), mUndoTurnBar);
+    mUndoTurnFilesBtn = new QPushButton(tr("↶ Откатить файлы"), mUndoTurnBar);
     mUndoTurnFilesBtn->setObjectName(QStringLiteral("aiUndoTurnFilesBtn"));
     mUndoTurnFilesBtn->setCursor(Qt::PointingHandCursor);
     mUndoTurnFilesBtn->setToolTip(tr("Побайтово восстановить изменённые файлы и удалить вновь созданные за последний ход агента"));
@@ -1394,7 +1453,7 @@ void AiChatSessionPane::setupUi()
     mInputEdit->setObjectName(QStringLiteral("aiComposerInput"));
     mInputEdit->setAccessibleName(tr("Поле ввода сообщения"));
     mInputEdit->setFrameShape(QFrame::NoFrame);
-    mInputEdit->setPlaceholderText(tr("Опишите задачу, вставьте скриншот (Ctrl+V) или перетащите файл/папку (Enter — отправить, Shift+Enter — новая строка)..."));
+    mInputEdit->setPlaceholderText(tr("Опишите задачу или перетащите файлы (Enter — отправить, Shift+Enter — новая строка)…"));
     mInputEdit->setMinimumHeight(52);
     mInputEdit->setMaximumHeight(96);
     mInputEdit->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -1410,8 +1469,11 @@ void AiChatSessionPane::setupUi()
     composerBottomRow->setContentsMargins(0, 0, 0, 0);
     composerBottomRow->setSpacing(5);
 
-    mAttachFileBtn = new QPushButton(QStringLiteral("📎"), mComposerCard);
+    mAttachFileBtn = new QPushButton(mComposerCard);
     mAttachFileBtn->setObjectName(QStringLiteral("aiAttachBtn"));
+    mAttachFileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Paperclip, isDarkTheme(), false, 14));
+    mAttachFileBtn->setIconSize(QSize(14, 14));
+    mAttachFileBtn->setAccessibleName(tr("Прикрепить файл или папку"));
     mAttachFileBtn->setCursor(Qt::PointingHandCursor);
     mAttachFileBtn->setFixedSize(26, kComposerBarH);
     mAttachFileBtn->setToolTip(tr("Прикрепить локальный файл(ы) или рабочую папку с документами"));
@@ -1483,99 +1545,118 @@ void AiChatSessionPane::setupUi()
     composerLay->addLayout(composerBottomRow);
     root->addWidget(mComposerCard);
 
-    // ── Single Aligned Tuning & Telemetry Footer Row (all pills strictly 21px tall!) ──
-    constexpr int kFooterPillH = 21;
+    // ── Single Clean Footer Row: Tuning popover trigger + spacious Status + Privacy badge ──
+    constexpr int kFooterPillH = 22;
     mModeBar = new QWidget(container);
     mModeBar->setObjectName(QStringLiteral("aiModeBar"));
     auto *footerRow = new QHBoxLayout(mModeBar);
     footerRow->setContentsMargins(1, 0, 1, 0);
-    footerRow->setSpacing(4);
+    footerRow->setSpacing(6);
 
-    auto *scopeCb = new AiCleanComboBox(true, mModeBar);
-    scopeCb->setCompactMetrics(8.0, 6, 15, 4.0);
+    mTuningBtn = new QPushButton(tr("Параметры"), mModeBar);
+    mTuningBtn->setObjectName(QStringLiteral("aiTuningBtn"));
+    mTuningBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Sliders, isDarkTheme(), false, 12));
+    mTuningBtn->setIconSize(QSize(12, 12));
+    mTuningBtn->setCursor(Qt::PointingHandCursor);
+    mTuningBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mTuningBtn->setFixedHeight(kFooterPillH);
+    mTuningBtn->setToolTip(tr("Параметры запуска: выбор инструментов, глубина рассуждений, экономия токенов и режим «Проектная команда»"));
+    connect(mTuningBtn, &QPushButton::clicked, this, &AiChatSessionPane::onToggleTuningPopup);
+    footerRow->addWidget(mTuningBtn, 0, Qt::AlignVCenter);
+
+    // Floating zero-reflow popover parented to mModeBar so findChild<...>() on pane keeps working identically
+    mTuningPopup = new QFrame(mModeBar, Qt::Popup | Qt::FramelessWindowHint);
+    mTuningPopup->setObjectName(QStringLiteral("aiTuningPopup"));
+    auto *tuningLay = new QVBoxLayout(mTuningPopup);
+    tuningLay->setContentsMargins(10, 10, 10, 10);
+    tuningLay->setSpacing(8);
+
+    auto *tuningForm = new QFormLayout();
+    tuningForm->setContentsMargins(0, 0, 0, 0);
+    tuningForm->setHorizontalSpacing(10);
+    tuningForm->setVerticalSpacing(6);
+
+    auto *scopeCb = new AiCleanComboBox(false, mTuningPopup);
+    scopeCb->setCompactMetrics(8.5, 7, 18, 5.0);
     mScopeCombo = scopeCb;
     mScopeCombo->setObjectName(QStringLiteral("aiScopeCombo"));
     mScopeCombo->setAccessibleName(tr("Область инструментов"));
-    mScopeCombo->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    mScopeCombo->setFixedHeight(kFooterPillH);
-    mScopeCombo->addItem(tr("🤖 Авто"), static_cast<int>(AiToolScope::Auto));
-    mScopeCombo->addItem(tr("🧰 Все"), static_cast<int>(AiToolScope::All));
+    mScopeCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    mScopeCombo->setFixedHeight(25);
+    mScopeCombo->addItem(tr("Авто (умный подбор)"), static_cast<int>(AiToolScope::Auto));
+    mScopeCombo->addItem(tr("Все инструменты"), static_cast<int>(AiToolScope::All));
     {
         int sIdx = mScopeCombo->findData(static_cast<int>(mToolScope));
         if (sIdx < 0) sIdx = 0;
         mScopeCombo->setCurrentIndex(sIdx);
     }
-    scopeCb->updateGeometry();
     mScopeCombo->setToolTip(tr(
         "Режим выбора инструментов для нейросети:\n\n"
-        "• 🤖 Авто (рекомендуется) — умный подбор с динамической догрузкой групп:\n"
+        "• Авто (рекомендуется) — умный подбор с динамической догрузкой групп:\n"
         "  — В начале диалога передаются ~22 базовых инструмента + нужная группа по вашим файлам и запросу (Word, Excel, DWG, МГЭ/PDF, ТИМ/BIM, ГИП, письма).\n"
-        "  — Если в ходе разговора понадобится другой раздел (например, после ревью Word перейти к проверке чертежа DWG), ИИ сам догрузит нужную группу — функциональность не ограничивается.\n"
-        "  — Экономит в 3–5× входных токенов и заметно повышает точность средних, российских (GigaChat/YandexGPT) и локальных моделей.\n\n"
-        "• 🧰 Все — передавать сразу все ~115+ инструментов на каждом шаге:\n"
-        "  — Без шагов догрузки групп; полезно для флагманских облачных моделей или нестандартных сквозных запросов сразу ко всем модулям.\n"
-        "  — Расходует больше входных токенов на каждый шаг."));
+        "  — Если в ходе разговора понадобится другой раздел, ИИ сам догрузит нужную группу.\n"
+        "  — Экономит в 3–5× входных токенов и заметно повышает точность средних и локальных моделей.\n\n"
+        "• Все — передавать сразу весь каталог инструментов на каждом шаге."));
     connect(mScopeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &AiChatSessionPane::onToolScopeChanged);
-    footerRow->addWidget(mScopeCombo, 0, Qt::AlignVCenter);
+    tuningForm->addRow(tr("Инструменты:"), mScopeCombo);
 
-    auto *reasCb = new AiCleanComboBox(true, mModeBar);
-    reasCb->setCompactMetrics(8.0, 6, 15, 4.0);
+    auto *reasCb = new AiCleanComboBox(false, mTuningPopup);
+    reasCb->setCompactMetrics(8.5, 7, 18, 5.0);
     mReasoningCombo = reasCb;
     mReasoningCombo->setObjectName(QStringLiteral("aiReasoningCombo"));
     mReasoningCombo->setAccessibleName(tr("Уровень рассуждений"));
-    mReasoningCombo->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    mReasoningCombo->setFixedHeight(kFooterPillH);
-    mReasoningCombo->addItem(tr("🧠 Авто"), static_cast<int>(AiReasoningEffort::Auto));
-    mReasoningCombo->addItem(tr("🧠 Выкл"), static_cast<int>(AiReasoningEffort::Off));
-    mReasoningCombo->addItem(tr("🧠 Низк."), static_cast<int>(AiReasoningEffort::Low));
-    mReasoningCombo->addItem(tr("🧠 Средн."), static_cast<int>(AiReasoningEffort::Medium));
-    mReasoningCombo->addItem(tr("🧠 Высок."), static_cast<int>(AiReasoningEffort::High));
+    mReasoningCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    mReasoningCombo->setFixedHeight(25);
+    mReasoningCombo->addItem(tr("Авто"), static_cast<int>(AiReasoningEffort::Auto));
+    mReasoningCombo->addItem(tr("Выкл"), static_cast<int>(AiReasoningEffort::Off));
+    mReasoningCombo->addItem(tr("Низкая (~1K)"), static_cast<int>(AiReasoningEffort::Low));
+    mReasoningCombo->addItem(tr("Средняя (~4K)"), static_cast<int>(AiReasoningEffort::Medium));
+    mReasoningCombo->addItem(tr("Высокая (~12K)"), static_cast<int>(AiReasoningEffort::High));
     mReasoningCombo->setCurrentIndex(qBound(0, static_cast<int>(mReasoningEffort), mReasoningCombo->count() - 1));
-    reasCb->updateGeometry();
     mReasoningCombo->setToolTip(tr(
         "Глубина рассуждений (thinking / reasoning):\n"
         "• Авто — настройка сервера/модели по умолчанию\n"
         "• Выкл — быстрые и самые дешёвые ответы без длинных размышлений\n"
         "• Низкая (~1K ток.) / Средняя (~4K) / Высокая (~12K)\n"
-        "Работает с DeepSeek, Qwen (Китай), Zhipu GLM, Kimi, GigaChat, YandexGPT, Ollama, vLLM и OpenRouter\n"
-        "(при неподдержке конкретной моделью автоматически откатывается в «Авто»)."));
+        "Работает с DeepSeek, Qwen, Zhipu GLM, Kimi, GigaChat, YandexGPT, Ollama, vLLM и OpenRouter."));
     connect(mReasoningCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &AiChatSessionPane::onReasoningEffortChanged);
-    footerRow->addWidget(mReasoningCombo, 0, Qt::AlignVCenter);
+    tuningForm->addRow(tr("Рассуждения:"), mReasoningCombo);
+    tuningLay->addLayout(tuningForm);
 
-    mEconomyBtn = new QPushButton(tr("⚡ Эконом"), mModeBar);
+    mEconomyBtn = new QPushButton(tr("⚡ Экономия токенов"), mTuningPopup);
     mEconomyBtn->setObjectName(QStringLiteral("aiEconomyBtn"));
     mEconomyBtn->setCheckable(true);
     mEconomyBtn->setChecked(mEconomyMode);
     mEconomyBtn->setCursor(Qt::PointingHandCursor);
-    mEconomyBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    mEconomyBtn->setFixedHeight(kFooterPillH);
+    mEconomyBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    mEconomyBtn->setFixedHeight(26);
     mEconomyBtn->setToolTip(tr(
         "Режим экономии токенов (−65% входных токенов на каждый шаг):\n"
-        "• Компактный системный гайд (~1.5K вместо ~16K токенов; подробности подгружаются по требованию)\n"
-        "• Компактные схемы всех 94 инструментов и умеренный лимит вывода инструментов\n"
-        "Особенно полезно для GigaChat, YandexGPT (32K), DeepSeek, Qwen, GLM, Kimi и локальной Ollama."));
+        "• Компактный системный гайд (~1.5K вместо ~16K токенов)\n"
+        "• Компактные схемы инструментов и умеренный лимит вывода."));
     mEconomyBtn->setAccessibleName(tr("Эконом"));
     connect(mEconomyBtn, &QPushButton::toggled, this, &AiChatSessionPane::onEconomyModeToggled);
-    footerRow->addWidget(mEconomyBtn, 0, Qt::AlignVCenter);
+    tuningLay->addWidget(mEconomyBtn);
 
-    mProjectTeamBtn = new QPushButton(tr("👥 Команда"), mModeBar);
+    mProjectTeamBtn = new QPushButton(tr("👥 Проектная команда"), mTuningPopup);
     mProjectTeamBtn->setObjectName(QStringLiteral("aiProjectTeamBtn"));
     mProjectTeamBtn->setCheckable(true);
     mProjectTeamBtn->setChecked(mProjectTeamMode);
     mProjectTeamBtn->setCursor(Qt::PointingHandCursor);
-    mProjectTeamBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    mProjectTeamBtn->setFixedHeight(kFooterPillH);
+    mProjectTeamBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    mProjectTeamBtn->setFixedHeight(26);
     mProjectTeamBtn->setToolTip(tr(
         "Режим «Проектная команда» (ГИП-оркестратор поверх project_twin.json):\n"
         "• Декомпозирует задачу на изолированные субагенты дисциплин (АР, КР, ЭОМ/ОВ/ВК, Нормоконтролёр)\n"
-        "• Каждый субагент работает строго в режиме ТОЛЬКО ЧТЕНИЕ в коротком контексте и возвращает структурированную сводку\n"
+        "• Каждый субагент работает строго в режиме ТОЛЬКО ЧТЕНИЕ\n"
         "• ГИП собирает единый отчёт и список мероприятий к согласованию."));
     mProjectTeamBtn->setAccessibleName(tr("Проектная команда"));
-    mModeBar->installEventFilter(this);
     connect(mProjectTeamBtn, &QPushButton::toggled, this, &AiChatSessionPane::onProjectTeamModeToggled);
-    footerRow->addWidget(mProjectTeamBtn, 0, Qt::AlignVCenter);
+    tuningLay->addWidget(mProjectTeamBtn);
+
+    updateTuningButtonSummary();
 
     mStatusLabel = new AiElidedStripLabel(mModeBar);
     mStatusLabel->setObjectName(QStringLiteral("aiStatusLabel"));
@@ -1856,11 +1937,59 @@ void AiChatSessionPane::applyCorporateProfileUsageDefaults(const AiProviderProfi
         }
     }
 
-    if (showNote && !appliedNotes.isEmpty()) {
-        appendSystemNote(tr("🏢 Параметры администратора применены%1: %2.")
-                             .arg(p.enforceUsageDefaults ? tr(" (зафиксированы)") : QString(),
-                                  appliedNotes.join(QStringLiteral(" · "))));
+    updateTuningButtonSummary();
+    if (showNote && p.enforceUsageDefaults && hasUserMessages() && !appliedNotes.isEmpty()) {
+        appendSystemNote(tr("🏢 Параметры администратора применены (зафиксированы): %1.")
+                             .arg(appliedNotes.join(QStringLiteral(" · "))));
     }
+}
+
+void AiChatSessionPane::updateTuningButtonSummary()
+{
+    if (!mTuningBtn) return;
+    QStringList activeTags;
+    if (mEconomyMode) activeTags << tr("Эконом");
+    if (mProjectTeamMode) activeTags << tr("Команда");
+    if (mToolScope == AiToolScope::All) activeTags << tr("Все инстр.");
+    if (mReasoningEffort != AiReasoningEffort::Auto) {
+        activeTags << AiLlmClient::reasoningEffortLabel(mReasoningEffort);
+    }
+    const bool hasCustom = !activeTags.isEmpty();
+    mTuningBtn->setText(hasCustom
+                            ? tr("Параметры · %1").arg(activeTags.join(QStringLiteral(", ")))
+                            : tr("Параметры"));
+    if (mTuningBtn->property("hasCustomTuning").toBool() != hasCustom) {
+        mTuningBtn->setProperty("hasCustomTuning", hasCustom);
+        if (mTuningBtn->style()) {
+            mTuningBtn->style()->unpolish(mTuningBtn);
+            mTuningBtn->style()->polish(mTuningBtn);
+        }
+    }
+    mTuningBtn->updateGeometry();
+}
+
+void AiChatSessionPane::onToggleTuningPopup()
+{
+    if (!mTuningPopup || !mTuningBtn) return;
+    if (mTuningPopup->isVisible()) {
+        mTuningPopup->hide();
+        return;
+    }
+    const int popW = 286;
+    mTuningPopup->adjustSize();
+    const int popH = qMax(148, mTuningPopup->sizeHint().height());
+    mTuningPopup->resize(popW, popH);
+    QPoint pos = mTuningBtn->mapToGlobal(QPoint(0, -popH - 4));
+    if (QScreen *scr = QGuiApplication::screenAt(mTuningBtn->mapToGlobal(QPoint(0, 0)))) {
+        const QRect avail = scr->availableGeometry();
+        if (pos.x() + popW > avail.right()) pos.setX(qMax(avail.left(), avail.right() - popW));
+        if (pos.y() < avail.top()) {
+            pos.setY(qMin(avail.bottom() - popH, mTuningBtn->mapToGlobal(QPoint(0, mTuningBtn->height() + 4)).y()));
+        }
+    }
+    mTuningPopup->move(pos);
+    mTuningPopup->show();
+    mTuningPopup->raise();
 }
 
 void AiChatSessionPane::loadSettings()
@@ -2109,6 +2238,7 @@ void AiChatSessionPane::onProfileChanged(int comboIndex)
     mActiveProfileIndex = realIdx;
     mActiveProfileId = mProfiles[realIdx].id;
     mReasoningFallbackPending = false;
+    mShownCapabilityNotices.clear();
     applyCorporateProfileUsageDefaults(mProfiles[realIdx], true);
     if (mMessages.size() == 1 &&
         mMessages[0].toObject().value(QStringLiteral("role")).toString() == QLatin1String("system")) {
@@ -2119,15 +2249,8 @@ void AiChatSessionPane::onProfileChanged(int comboIndex)
     updatePrivacyBadge();
     updateAttachmentsBar();
     updateIdleStatusLabel();
-    const auto p = currentProfile();
+    updateTuningButtonSummary();
     mProfileCombo->setToolTip(mProfileCombo->itemData(comboIndex, Qt::ToolTipRole).toString());
-    const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
-    appendSystemNote(tr("Переключено на профиль: <b>%1</b> (%2 %3) · модель <code>%4</code> · %5")
-                         .arg(p.displayName.toHtmlEscaped(),
-                              AiPrivacyShield::tierBadge(tier),
-                              AiPrivacyShield::tierShortLabel(tier).toHtmlEscaped(),
-                              p.model.toHtmlEscaped(),
-                              p.supportsVision ? tr("<b>👁 Vision (сканы)</b>") : tr("<b>📝 Только текст</b>")));
 }
 
 void AiChatSessionPane::onExecutionModeChanged(int index)
@@ -2135,15 +2258,7 @@ void AiChatSessionPane::onExecutionModeChanged(int index)
     if (index < 0 || index > static_cast<int>(AiExecutionMode::Autonomous)) return;
     mExecutionMode = static_cast<AiExecutionMode>(index);
     saveSettings();
-    if (mExecutionMode == AiExecutionMode::PlanStaging) {
-        appendSystemNote(tr("Включён <b>Режим плана (черновик)</b>: изменения и новые файлы не сохраняются %1 до вашего ручного ревью и утверждения.")
-                             .arg(AiHostRegistry::identity().storageLabelLoc));
-    } else if (mExecutionMode == AiExecutionMode::AskBeforeWrite) {
-        appendSystemNote(tr("Включён режим <b>с подтверждением</b> каждого изменения."));
-    } else {
-        appendSystemNote(tr("Включён <b>Автономный режим</b>: изменения сохраняются %1 сразу.")
-                             .arg(AiHostRegistry::identity().storageLabelLoc));
-    }
+    updateIdleStatusLabel();
 }
 
 void AiChatSessionPane::onReasoningEffortChanged(int index)
@@ -2154,8 +2269,7 @@ void AiChatSessionPane::onReasoningEffortChanged(int index)
     mReasoningEffort = next;
     mReasoningFallbackPending = false;
     saveSettings();
-    appendSystemNote(tr("Глубина рассуждений: <b>%1</b>.")
-                         .arg(AiLlmClient::reasoningEffortLabel(mReasoningEffort).toHtmlEscaped()));
+    updateTuningButtonSummary();
 }
 
 void AiChatSessionPane::onToolScopeChanged(int index)
@@ -2165,12 +2279,7 @@ void AiChatSessionPane::onToolScopeChanged(int index)
     if (mToolScope == next) return;
     mToolScope = next;
     saveSettings();
-    if (mToolScope == AiToolScope::Auto) {
-        appendSystemNote(tr("Набор инструментов: <b>🤖 Авто (умный подбор)</b> — стартует с нужных групп по контексту и сам догружает дополнительные инструменты по ходу диалога (экономия токенов в 3–5×)."));
-    } else {
-        const int toolCnt = mService ? mService->openAiToolDefinitions(mEconomyMode, mToolScope).size() : 0;
-        appendSystemNote(tr("Набор инструментов: <b>🧰 Все</b> (доступны сразу все %1 инструментов на каждом шаге).").arg(toolCnt));
-    }
+    updateTuningButtonSummary();
 }
 
 void AiChatSessionPane::expandToolGroupsForTurn(const QString &userText)
@@ -2570,10 +2679,8 @@ void AiChatSessionPane::onEconomyModeToggled(bool checked)
         mLastPromptTokens = 0;
         mMsgCountAtLastPrompt = 0;
     }
+    updateTuningButtonSummary();
     updateIdleStatusLabel();
-    appendSystemNote(mEconomyMode
-        ? tr("⚡ Включён <b>режим экономии токенов</b>: компактный гайд и сжатые схемы инструментов (−65% входа; подробный гайд доступен модели по требованию).")
-        : tr("Режим экономии токенов выключен: используются полный системный гайд и полные описания инструментов."));
 }
 
 void AiChatSessionPane::setProjectTeamMode(bool enabled)
@@ -2594,20 +2701,20 @@ void AiChatSessionPane::onProjectTeamModeToggled(bool checked)
         const QSignalBlocker blk(mProjectTeamBtn);
         mProjectTeamBtn->setChecked(checked);
     }
-    appendSystemNote(mProjectTeamMode
-        ? tr("👥 Включён режим <b>«Проектная команда»</b>: запросы будут декомпозироваться ГИП-оркестратором по разделам АР, КР, ЭОМ/ОВ/ВК и Нормоконтроль поверх <code>project_twin.json</code>.")
-        : tr("Режим «Проектная команда» выключен: используется обычный одноагентный режим."));
+    updateTuningButtonSummary();
 }
 
 void AiChatSessionPane::setQualityPilotDirectory(const QString &path)
 {
-    mQualityBar->setPilotDirectory(path);
+    if (mQualityObserver) mQualityObserver->setPilotDirectory(path);
+    else if (mQualityBar) mQualityBar->setPilotDirectory(path);
 }
 
 void AiChatSessionPane::resetConversation()
 {
     flushPendingChatAudit(tr("Диалог сброшен до ответа модели"));
-    if (mQualityBar) mQualityBar->clearAnswer();
+    if (mQualityObserver) mQualityObserver->onSessionClosingOrReset();
+    else if (mQualityBar) mQualityBar->clearAnswer();
     mCurrentSessionId = AiSessionStore::generateSessionId();
     mCurrentSessionTitle.clear();
     mCurrentSessionCreatedAt = QDateTime::currentDateTime();
@@ -2615,6 +2722,7 @@ void AiChatSessionPane::resetConversation()
     mHasUnreadUpdate = false;
     mHasLastError = false;
     mInjectedKnowledgeProjects.clear();
+    mShownCapabilityNotices.clear();
     mActiveToolGroups.clear();
     resetCliSessionState();
     mDlpVault.clear();
@@ -2718,6 +2826,7 @@ void AiChatSessionPane::resetConversation()
     // Welcome quick-start cards for engineers (auto-hidden as soon as the dialog starts)
     mWelcomeCardsVisible = true;
     appendWelcomeQuickStartCards();
+    notifySessionFilesChanged();
     emit statusChanged(mCurrentSessionId);
 }
 
@@ -2753,22 +2862,7 @@ QString AiChatSessionPane::welcomeNoteHtml() const
                   "облачный сервис с ключом API или подписку CLI. Затем нажмите «Проверить» и «Сохранить».<br>"
                   "Файлы и папки можно прикрепить уже сейчас: перетащите их в это окно.");
     }
-    const auto p = currentProfile();
-    const int savedCount = AiSessionStore::listSessions().size();
-    const QString sessionsHint = savedCount > 0
-        ? tr("<br>Сохранённых сессий: <b>%1</b> (выпадающий список сессий сверху · %2).")
-              .arg(savedCount)
-              .arg(AiSessionStore::isDbSessionStorageAvailable()
-                       ? AiHostRegistry::identity().storageLabelLoc
-                       : tr("локально"))
-        : QString();
-    return tr("Профиль: <b>%1</b> · модель <code>%2</code> · %3<br>"
-                        "Режим: <b>%4</b> · Подсказка: правый клик по документу проекта → «Добавить в чат ИИ» или перетащите файл/скриншот (<code>Ctrl+V</code>) в поле ввода.%5")
-                         .arg(p.displayName.toHtmlEscaped(),
-                              p.model.toHtmlEscaped(),
-                              p.supportsVision ? tr("<b>👁 Vision</b>") : tr("<b>📝 Текст</b>"),
-                              mModeCombo ? mModeCombo->currentText().toHtmlEscaped() : tr("Режим плана"),
-                              sessionsHint);
+    return tr("Готов к работе. Опишите задачу, выберите сценарий ниже или перетащите в чат файлы / скриншот (<code>Ctrl+V</code>).");
 }
 
 void AiChatSessionPane::appendWelcomeQuickStartCards()
@@ -2820,7 +2914,7 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
     QHash<QString, int> usageCounts;
     QHash<QString, qint64> usageLast;
     AiSessionStore::loadWorkflowUsage(usageCounts, usageLast);
-    const QStringList topIds = AiSessionStore::rankQuickStartIds(candidateIds, usageCounts, usageLast, defPrio, 6);
+    const QStringList topIds = AiSessionStore::rankQuickStartIds(candidateIds, usageCounts, usageLast, defPrio, 4);
 
     bool hasPersonalStats = false;
     mDisplayedQuickCards.clear();
@@ -2843,13 +2937,12 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
             .arg(mDisplayedQuickCards.size() - 1)
             .arg(titleFg, it->title.toHtmlEscaped(), freqBadge, subFg, it->subtitle.toHtmlEscaped()));
     }
-    while (cardCells.size() < 6) {
+    Q_UNUSED(hasPersonalStats);
+    while (cardCells.size() < 4) {
         cardCells.append(QStringLiteral("<td width=\"49%%\"></td>"));
     }
 
-    const QString heading = hasPersonalStats
-        ? tr("<b>Быстрый старт</b> · ваши частые сценарии (нажмите на карточку — запрос подставится в поле ввода):")
-        : tr("<b>Быстрый старт</b> (нажмите на карточку — запрос подставится в поле ввода; карточки подстраиваются под ваши частые команды):");
+    const QString heading = tr("<b>Быстрый старт:</b>");
 
     const QString welcomeCards = QStringLiteral(
         "<div style=\"margin:6px 4px 4px 2px;\">"
@@ -2857,12 +2950,10 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
         "<table width=\"98%%\" cellspacing=\"6\" cellpadding=\"0\" style=\"border-collapse:separate;\">"
         "<tr>%3%4</tr>"
         "<tr>%5%6</tr>"
-        "<tr>%7%8</tr>"
         "</table></div>")
         .arg(subFg, heading,
              cardCells.at(0), cardCells.at(1),
-             cardCells.at(2), cardCells.at(3),
-             cardCells.at(4), cardCells.at(5));
+             cardCells.at(2), cardCells.at(3));
     if (mWelcomeCardsAnchorPos < 0) {
         mWelcomeCardsAnchorPos = mChatView->document()->rootFrame()->lastCursorPosition().position();
     }
@@ -3101,7 +3192,8 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
 
     flushPendingChatAudit(tr("Переключение сессии до ответа модели"));
     AiRuntimeTelemetry::instance().rotateSession(QStringLiteral("load_session"));
-    mQualityBar->clearAnswer();
+    if (mQualityObserver) mQualityObserver->onSessionClosingOrReset();
+    else if (mQualityBar) mQualityBar->clearAnswer();
     mLlmClient->abort();
     if (mCompactClient) mCompactClient->abort();
     if (mBgKbClient) mBgKbClient->abort();
@@ -4614,6 +4706,10 @@ void AiChatSessionPane::applySharedSettings(const AiSettingsData &shared,
     mReasoningEffort = shared.reasoningEffort;
     mToolScope = shared.toolScope;
     mEconomyMode = shared.economyMode;
+    mShowQualityFeedbackBar = shared.showQualityFeedbackBar;
+    if (mQualityObserver) {
+        mQualityObserver->setUserPromptVisible(mShowQualityFeedbackBar);
+    }
     mReasoningFallbackPending = false;
     mPrivacyConfig = AiPrivacyShield::effectiveConfig(shared.privacy);
     if (AiPrivacyShield::isLocalPilotProfile()) {

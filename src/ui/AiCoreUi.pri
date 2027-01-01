@@ -19,6 +19,8 @@ HEADERS += \
     $$PWD/AiCoreUi_global.h \
     $$PWD/AiAgentTelemetryBar.h \
     $$PWD/AiQualityBar.h \
+    $$PWD/AiQualityObserver.h \
+    $$PWD/AiQualityTrendChartWidget.h \
     $$PWD/AiArtifactPreviewPane.h \
     $$PWD/AiChangeRegisterWidget.h \
     $$PWD/AiChatDockWidget.h \
@@ -45,6 +47,8 @@ HEADERS += \
 SOURCES += \
     $$PWD/AiAgentTelemetryBar.cpp \
     $$PWD/AiQualityBar.cpp \
+    $$PWD/AiQualityObserver.cpp \
+    $$PWD/AiQualityTrendChartWidget.cpp \
     $$PWD/AiArtifactPreviewPane.cpp \
     $$PWD/AiChangeRegisterWidget.cpp \
     $$PWD/AiChatDockWidget.cpp \

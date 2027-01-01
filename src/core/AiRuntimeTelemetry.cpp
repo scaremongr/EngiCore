@@ -377,6 +377,9 @@ const QSet<QString> &knownChatErrorCodes()
         QStringLiteral("stream_error"), QStringLiteral("stream_timeout"),
         QStringLiteral("context_length_exceeded"), QStringLiteral("model_error"),
         QStringLiteral("provider_error"), QStringLiteral("edit_verification_failed"),
+        QStringLiteral("stale_artifact"), QStringLiteral("budget_exhausted"),
+        QStringLiteral("policy_blocked"), QStringLiteral("empty_output"),
+        QStringLiteral("reasoning_loop_detected"),
         QStringLiteral("runner_error"), QStringLiteral("failed"), QStringLiteral("error")
     };
     return s;
@@ -421,7 +424,7 @@ QString classifyOperationClass(const QString &activeOp)
         return QStringLiteral("dwg_build");
     }
     if (s.contains(QLatin1String("dwg_render")) || s.contains(QLatin1String("render_dwg")) ||
-        s.contains(QLatin1String("preview"))) {
+        s.contains(QLatin1String("preview")) || s.contains(QLatin1String("image_viewer"))) {
         return QStringLiteral("dwg_render");
     }
     if (s.contains(QLatin1String("office")) || s.contains(QLatin1String("word")) ||
@@ -429,15 +432,79 @@ QString classifyOperationClass(const QString &activeOp)
         s.contains(QLatin1String("xlsx")) || s.contains(QLatin1String("pdf"))) {
         return QStringLiteral("office_render");
     }
-    if (s.contains(QLatin1String("layout")) || s.contains(QLatin1String("paint")) ||
-        s.contains(QLatin1String("resize")) || s.contains(QLatin1String("ui"))) {
-        return QStringLiteral("ui_layout");
-    }
-    if (s.contains(QLatin1String("db")) || s.contains(QLatin1String("sql")) ||
+    if (s.contains(QLatin1String("admin_")) || s.contains(QLatin1String("db_")) ||
+        s.contains(QLatin1String("db")) || s.contains(QLatin1String("sql")) ||
+        s.contains(QLatin1String("get_context")) || s.contains(QLatin1String("plot")) ||
+        s.contains(QLatin1String("project")) || s.contains(QLatin1String("export")) ||
         s.contains(QLatin1String("load_doc")) || s.contains(QLatin1String("query"))) {
         return QStringLiteral("db_wait");
     }
+    if (s.contains(QLatin1String("ui_")) || s.contains(QLatin1String("layout")) ||
+        s.contains(QLatin1String("paint")) || s.contains(QLatin1String("resize")) ||
+        s.contains(QLatin1String("markdown")) || s.contains(QLatin1String("transcript")) ||
+        s.contains(QLatin1String("session")) || s.contains(QLatin1String("file_dialog")) ||
+        s.contains(QLatin1String("ui"))) {
+        return QStringLiteral("ui_layout");
+    }
     return QStringLiteral("unknown");
+}
+
+QString classifyGuiStallStage(const QString &activeOp)
+{
+    const QString s = activeOp.trimmed().toLower();
+    if (s.startsWith(QLatin1String("prepare_tool:")) ||
+        s.startsWith(QLatin1String("ui_tool_executed:")) ||
+        s.startsWith(QLatin1String("tool:")) ||
+        s.startsWith(QLatin1String("assess_mutating_tool:"))) {
+        return QStringLiteral("tool_execution");
+    }
+    if (s.contains(QLatin1String("ui_preview")) ||
+        s.contains(QLatin1String("preview")) ||
+        s.contains(QLatin1String("render_dwg")) ||
+        s.contains(QLatin1String("image_viewer"))) {
+        return QStringLiteral("ui_preview");
+    }
+    if (s.contains(QLatin1String("ui_append")) ||
+        s.contains(QLatin1String("ui_render")) ||
+        s.contains(QLatin1String("ui_session")) ||
+        s.contains(QLatin1String("ui_markdown")) ||
+        s.contains(QLatin1String("ui_publish")) ||
+        s.contains(QLatin1String("ui_send"))) {
+        return QStringLiteral("ui_present");
+    }
+    if (s.startsWith(QLatin1String("admin_")) ||
+        s.startsWith(QLatin1String("policy:")) ||
+        s.contains(QLatin1String("enterprise_policy"))) {
+        return QStringLiteral("policy");
+    }
+    if (s.startsWith(QLatin1String("db_")) || s.startsWith(QLatin1String("host_db:"))) {
+        return QStringLiteral("db_init");
+    }
+    if (s.startsWith(QLatin1String("startup:"))) {
+        return QStringLiteral("startup");
+    }
+    if (s.startsWith(QLatin1String("host_init:"))) {
+        return QStringLiteral("host_init");
+    }
+    return QStringLiteral("ui_input");
+}
+
+QString extractGuiStallToolName(const QString &activeOp)
+{
+    const QString s = activeOp.trimmed().toLower();
+    static const QStringList kPrefixes = {
+        QStringLiteral("prepare_tool:"),
+        QStringLiteral("ui_tool_executed:"),
+        QStringLiteral("tool:"),
+        QStringLiteral("assess_mutating_tool:")
+    };
+    for (const QString &pref : kPrefixes) {
+        if (s.startsWith(pref)) {
+            const QString tool = s.mid(pref.size()).trimmed();
+            return normalizeToolName(tool);
+        }
+    }
+    return QStringLiteral("none");
 }
 
 QString extractHttpClass(const QString &code)
@@ -1370,9 +1437,9 @@ void AiRuntimeTelemetry::recordGuiStall(qint64 stallMs, const QString &activeOp,
             {QStringLiteral("recovered"), true}
         };
         st.enqueueRemoteAnomalyLocked(
-            QStringLiteral("gui_stall"), 3, QStringLiteral("ui_input"),
+            QStringLiteral("gui_stall"), 3, classifyGuiStallStage(activeOp),
             st.ctx.runnerType, st.ctx.executionMode, QStringLiteral("not_used"),
-            QStringLiteral("none"), QStringLiteral("gui_stall_timeout"),
+            extractGuiStallToolName(activeOp), QStringLiteral("gui_stall_timeout"),
             runUuid, /*hasDuration=*/true, stallMs, det);
         st.recordMetricsDeltaLocked(
             QStringLiteral("gui_observation"), QString(), -1,

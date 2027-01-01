@@ -292,6 +292,7 @@ private:
                                const QString &stepId);
     bool tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId);
     void finalizeVerificationFailure(const QString &stepId);
+    void finalizeStaleFailure(const QString &stepId);
     QString ensureSessionSpillDir();
     QJsonArray resolveToolsForRequest(bool compactTools, AiToolScope scope, const QSet<QString> &groups) const;
     QJsonArray toolsOfForm(int form) const; // see mRequestForm
@@ -392,6 +393,7 @@ private:
     AiReasoningEffort mForcedReasoningEffort = AiReasoningEffort::Auto;
     int mVerificationCorrectiveTurnsUsed = 0;
     bool mAwaitingVerificationCorrectiveTurn = false;
+    bool mAwaitingStaleCorrectiveTurn = false;
     QString mSavedFinalAnswerBeforeCorrection;
     bool mStepLimitWrapupSent = false;
     bool mAwaitingStepLimitWrapup = false;

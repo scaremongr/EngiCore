@@ -871,7 +871,47 @@ int main(int argc, char *argv[])
         cfg.profile.displayName = pObj.value(QStringLiteral("name")).toString(pObj.value(QStringLiteral("provider")).toString(QStringLiteral("CLI")));
         cfg.profile.baseUrl = pObj.value(QStringLiteral("base_url")).toString();
         cfg.profile.apiKey = pObj.value(QStringLiteral("api_key")).toString();
-        cfg.profile.model = pObj.value(QStringLiteral("model")).toString(QStringLiteral("cli-model"));
+        cfg.profile.extraParam = pObj.value(QStringLiteral("extra_param")).toString();
+        cfg.profile.ignoreSslErrors = pObj.value(QStringLiteral("ignore_ssl_errors")).toBool(false);
+        const QString provStr = pObj.value(QStringLiteral("provider")).toString().trimmed().toLower();
+        if (provStr == QLatin1String("codex_cli") || provStr == QLatin1String("codex")) {
+            cfg.profile.provider = AiProviderType::CodexCli;
+        } else if (provStr == QLatin1String("claude_cli") || provStr == QLatin1String("claude")) {
+            cfg.profile.provider = AiProviderType::ClaudeCli;
+        } else if (provStr == QLatin1String("gemini_cli") || provStr == QLatin1String("gemini")) {
+            cfg.profile.provider = AiProviderType::GeminiCli;
+        } else if (provStr == QLatin1String("openai")) {
+            cfg.profile.provider = AiProviderType::OpenAI;
+        } else if (provStr == QLatin1String("openrouter")) {
+            cfg.profile.provider = AiProviderType::OpenRouter;
+        } else if (provStr == QLatin1String("deepseek")) {
+            cfg.profile.provider = AiProviderType::DeepSeek;
+        } else if (provStr == QLatin1String("gigachat")) {
+            cfg.profile.provider = AiProviderType::GigaChat;
+        } else if (provStr == QLatin1String("yandexgpt") || provStr == QLatin1String("yandex")) {
+            cfg.profile.provider = AiProviderType::YandexGpt;
+        } else if (provStr == QLatin1String("anthropic") || provStr == QLatin1String("anthropic_claude")) {
+            cfg.profile.provider = AiProviderType::AnthropicClaude;
+        } else if (provStr == QLatin1String("google_gemini")) {
+            cfg.profile.provider = AiProviderType::GoogleGemini;
+        } else if (provStr == QLatin1String("custom_openai") || provStr == QLatin1String("custom")) {
+            cfg.profile.provider = AiProviderType::CustomOpenAi;
+        } else if (provStr == QLatin1String("lmstudio") || provStr == QLatin1String("vllm")) {
+            cfg.profile.provider = AiProviderType::LmStudioOrVllm;
+        } else if (provStr == QLatin1String("ollama")) {
+            cfg.profile.provider = AiProviderType::Ollama;
+        } else if (!cfg.profile.baseUrl.trimmed().isEmpty()) {
+            cfg.profile.provider = AiProviderType::OpenAI;
+        } else {
+            cfg.profile.provider = AiProviderType::Ollama;
+        }
+        const bool isCliProvider =
+            (cfg.profile.provider == AiProviderType::CodexCli ||
+             cfg.profile.provider == AiProviderType::ClaudeCli ||
+             cfg.profile.provider == AiProviderType::GeminiCli);
+        cfg.profile.model = pObj.contains(QStringLiteral("model"))
+            ? pObj.value(QStringLiteral("model")).toString().trimmed()
+            : (isCliProvider ? QString() : QStringLiteral("cli-model"));
         cfg.profile.supportsVision = pObj.value(QStringLiteral("supports_vision")).toBool(false);
         cfg.profile.maxOutputTokens = pObj.value(QStringLiteral("max_output_tokens")).toInt(0);
         cfg.compactTools = parser.isSet(compactToolsOpt);
@@ -969,6 +1009,20 @@ int main(int argc, char *argv[])
         AiEvalSuiteReport finishedSuite;
         bool suiteDone = false;
         QEventLoop loop;
+        QObject::connect(&engine, &AiEvalEngine::caseStarted, &loop,
+                         [](int idx, int total, const QString &caseId, const QString &) {
+                             fprintf(stderr, "[%d/%d] START %s\n", idx + 1, total, caseId.toUtf8().constData());
+                             fflush(stderr);
+                         });
+        QObject::connect(&engine, &AiEvalEngine::caseFinished, &loop,
+                         [](int idx, const AiEvalCaseReport &rep) {
+                             const char *status = rep.skipped ? "SKIP" : (rep.passed ? "PASS" : "FAIL");
+                             fprintf(stderr, "[%d] %s %s (%d/%d checks, %lld ms)\n",
+                                     idx + 1, status, rep.caseId.toUtf8().constData(),
+                                     rep.checksPassed, rep.checksTotal,
+                                     static_cast<long long>(rep.elapsedMs));
+                             fflush(stderr);
+                         });
         QObject::connect(&engine, &AiEvalEngine::suiteFinished, &loop,
                          [&](const AiEvalSuiteReport &rep) {
                              finishedSuite = rep;

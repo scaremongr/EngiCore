@@ -515,6 +515,7 @@ QJsonObject AiSettingsDialog::exportConfigToJson(const AiSettingsData &data, boo
     root.insert("reasoning_effort", static_cast<int>(data.reasoningEffort));
     root.insert("tool_scope", static_cast<int>(data.toolScope));
     root.insert("economy_mode", data.economyMode);
+    root.insert("show_quality_feedback_bar", data.showQualityFeedbackBar);
 
     QJsonArray profArr;
     for (const auto &p : data.profiles) {
@@ -578,6 +579,7 @@ AiSettingsData AiSettingsDialog::importConfigFromJson(const QJsonObject &obj, co
     if (obj.contains("reasoning_effort")) out.reasoningEffort = AiLlmClient::reasoningEffortFromInt(obj.value("reasoning_effort").toInt());
     if (obj.contains("tool_scope")) out.toolScope = AiAgentService::toolScopeFromInt(obj.value("tool_scope").toInt());
     if (obj.contains("economy_mode")) out.economyMode = obj.value("economy_mode").toBool(out.economyMode);
+    if (obj.contains("show_quality_feedback_bar")) out.showQualityFeedbackBar = obj.value("show_quality_feedback_bar").toBool(out.showQualityFeedbackBar);
 
     if (obj.value("profiles").isArray()) {
         for (const QJsonValue &pv : obj.value("profiles").toArray()) {
@@ -750,8 +752,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         fl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         fl->setRowWrapPolicy(QFormLayout::DontWrapRows);
         fl->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        fl->setVerticalSpacing(7);
-        fl->setHorizontalSpacing(6);
+        fl->setVerticalSpacing(8);
+        fl->setHorizontalSpacing(10);
     };
 
     const QJsonObject enterprisePolicy = AiHostRegistry::host()
@@ -810,7 +812,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     // ── Left Column: Profiles List (resizable, stretches vertically) ──
     auto *leftCol = new QWidget(splitter);
-    leftCol->setMinimumWidth(174);
+    leftCol->setMinimumWidth(184);
     leftCol->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *listGroupLay = new QVBoxLayout(leftCol);
     listGroupLay->setContentsMargins(0, 0, 4, 0);
@@ -847,6 +849,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *addProfileBtn = new QPushButton(tr("Добавить"), leftCol);
     addProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, darkTheme, false, 13));
+    addProfileBtn->setFixedHeight(28);
     addProfileBtn->setObjectName(QStringLiteral("aiSettingsAddProfileBtn"));
     addProfileBtn->setToolTip(tr("Создать новый профиль (подписка CLI, локальный сервер или API) · Insert"));
     auto *addProfileMenu = new QMenu(addProfileBtn);
@@ -854,8 +857,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *dupProfileBtn = new QPushButton(leftCol);
     dupProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Copy, darkTheme, false, 13));
-    dupProfileBtn->setFixedWidth(26);
-    dupProfileBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
+    dupProfileBtn->setFixedSize(28, 28);
+    dupProfileBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     dupProfileBtn->setObjectName(QStringLiteral("aiSettingsDupProfileBtn"));
     dupProfileBtn->setToolTip(tr("Дублировать выбранный профиль (Ctrl+D)"));
 
@@ -870,31 +873,32 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *setActiveBtn = new QPushButton(tr("Активен"), leftCol);
     setActiveBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Star, darkTheme, false, 13));
+    setActiveBtn->setFixedHeight(28);
     setActiveBtn->setObjectName(QStringLiteral("aiSettingsSetActiveBtn"));
-    setActiveBtn->setStyleSheet(QStringLiteral("padding: 5px 5px;"));
+    setActiveBtn->setStyleSheet(QStringLiteral("padding: 4px 6px;"));
     setActiveBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setActiveBtn->setToolTip(tr("Назначить выбранный профиль активным по умолчанию (Пробел)"));
 
     auto *moveUpBtn = new QPushButton(leftCol);
     moveUpBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowUp, darkTheme, false, 13));
     moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
-    moveUpBtn->setFixedWidth(22);
-    moveUpBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
+    moveUpBtn->setFixedSize(28, 28);
+    moveUpBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
 
     auto *moveDownBtn = new QPushButton(leftCol);
     moveDownBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowDown, darkTheme, false, 13));
     moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
-    moveDownBtn->setFixedWidth(22);
-    moveDownBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
+    moveDownBtn->setFixedSize(28, 28);
+    moveDownBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
 
     auto *delProfileBtn = new QPushButton(leftCol);
     delProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, darkTheme, false, 13));
     delProfileBtn->setProperty("aiRole", QStringLiteral("danger"));
     delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
-    delProfileBtn->setFixedWidth(22);
-    delProfileBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
+    delProfileBtn->setFixedSize(28, 28);
+    delProfileBtn->setStyleSheet(QStringLiteral("padding: 0px;"));
     delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
 
     profBottomBtns->addWidget(setActiveBtn, 1);
@@ -1029,7 +1033,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *refreshModelsBtn = new QPushButton(tr("Список"), modelRowWidget);
     refreshModelsBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, darkTheme, false, 13));
     refreshModelsBtn->setObjectName(QStringLiteral("aiSettingsRefreshModelsBtn"));
-    refreshModelsBtn->setStyleSheet(QStringLiteral("padding: 5px 7px;"));
+    refreshModelsBtn->setStyleSheet(QStringLiteral("padding: 5px 8px;"));
     configureCompactButton(refreshModelsBtn);
     refreshModelsBtn->setToolTip(tr("Загрузить актуальный каталог моделей с сервера провайдера (/models)"));
     modelRow->addWidget(modelCombo, 1);
@@ -1077,7 +1081,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *tempPresetCombo = new QComboBox(tempRowWidget);
     configureShrinkableCombo(tempPresetCombo, 10);
-    tempPresetCombo->addItem(tr("Авто — по умолчанию модели (рек.)"), -2);
+    tempPresetCombo->addItem(tr("Авто (по модели)"), -2);
     tempPresetCombo->addItem(tr("Строгий (0.0)"), 0);
     tempPresetCombo->addItem(tr("Точный инженерный (0.2)"), 200);
     tempPresetCombo->addItem(tr("Сбалансированный (0.4)"), 400);
@@ -1089,7 +1093,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     tempSpin->setRange(0.0, 1.5);
     tempSpin->setSingleStep(0.1);
     tempSpin->setDecimals(2);
-    tempSpin->setFixedWidth(64);
+    tempSpin->setMinimumWidth(82);
     tempSpin->setToolTip(tempTip);
 
     tempRow->addWidget(tempPresetCombo, 1);
@@ -1113,7 +1117,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *ctxPresetCombo = new QComboBox(ctxRowWidget);
     configureShrinkableCombo(ctxPresetCombo, 10);
-    ctxPresetCombo->addItem(tr("Авто по модели (рек.)"), 0);
+    ctxPresetCombo->addItem(tr("Авто (по модели)"), 0);
     ctxPresetCombo->addItem(tr("32K (~50 стр.)"), 32);
     ctxPresetCombo->addItem(tr("64K (~100 стр.)"), 64);
     ctxPresetCombo->addItem(tr("128K (~200 стр.)"), 128);
@@ -1128,7 +1132,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     ctxSpin->setSingleStep(16);
     ctxSpin->setValue(128);
     ctxSpin->setSuffix(tr("K"));
-    ctxSpin->setFixedWidth(86);
+    ctxSpin->setMinimumWidth(92);
     ctxSpin->setToolTip(ctxTip);
     ctxSpin->setVisible(false);
 
@@ -1150,7 +1154,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *maxOutPresetCombo = new QComboBox(maxOutRowWidget);
     configureShrinkableCombo(maxOutPresetCombo, 10);
-    maxOutPresetCombo->addItem(tr("Авто — без потолка (рек.)"), 0);
+    maxOutPresetCombo->addItem(tr("Авто (без лимита)"), 0);
     maxOutPresetCombo->addItem(tr("Короткий — до 2 048 ток."), 2048);
     maxOutPresetCombo->addItem(tr("Стандартный — до 4 096 ток."), 4096);
     maxOutPresetCombo->addItem(tr("Подробный — до 8 192 ток."), 8192);
@@ -1163,7 +1167,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     maxOutSpin->setRange(512, 64000);
     maxOutSpin->setSingleStep(1024);
     maxOutSpin->setValue(8192);
-    maxOutSpin->setFixedWidth(96);
+    maxOutSpin->setMinimumWidth(104);
     maxOutSpin->setToolTip(maxOutTip);
     maxOutSpin->setVisible(false);
 
@@ -1499,7 +1503,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     retentionDaysSpin->setRange(1, 3650);
     retentionDaysSpin->setValue(AiSessionStore::defaultRetentionDays());
     retentionDaysSpin->setSuffix(tr(" дн."));
-    retentionDaysSpin->setMinimumWidth(78);
+    retentionDaysSpin->setMinimumWidth(92);
     retentionDaysSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto *storageStatsLbl = new QLabel(storageBox);
     storageStatsLbl->setWordWrap(true);
@@ -1684,13 +1688,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     fontSpin->setRange(7, 18);
     fontSpin->setSuffix(" pt");
     fontSpin->setValue(mData.chatFontPointSize);
-    fontSpin->setFixedWidth(76);
+    fontSpin->setMinimumWidth(84);
 
     auto *maxStepsSpin = new QSpinBox(fontAndStepsWrap);
     maxStepsSpin->setRange(0, 250);
     maxStepsSpin->setSpecialValueText(tr("∞"));
     maxStepsSpin->setValue(qBound(0, mData.maxAgentSteps, 250));
-    maxStepsSpin->setFixedWidth(76);
+    maxStepsSpin->setMinimumWidth(84);
     maxStepsSpin->setToolTip(tr("Максимум последовательных вызовов инструментов за один ход (0 = без лимита, защита от зацикливания работает отдельно)."));
 
     fontAndStepsRow->addWidget(fontSpin);
@@ -1715,10 +1719,17 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *autoKbCheck = new QCheckBox(tr("Авто-БЗ"), perfWrap);
     autoKbCheck->setToolTip(tr("Автоматически обновлять базу знаний проекта (PROJECT.md) в фоновом режиме."));
     autoKbCheck->setChecked(mData.autoUpdateProjectKnowledge);
+    auto *feedbackBarCheck = new QCheckBox(tr("Панель оценки ответов (👍 / 👎)"), perfWrap);
+    feedbackBarCheck->setObjectName(QStringLiteral("aiSettingsShowFeedbackBarCheck"));
+    feedbackBarCheck->setToolTip(
+        tr("Показывать ненавязчивую строку оценки после ответа ИИ (если сбор оценок включён). "
+           "Можно выключить в любой момент, чтобы панель не отвлекала от работы."));
+    feedbackBarCheck->setChecked(mData.showQualityFeedbackBar);
     perfGrid->addWidget(streamCheck, 0, 0);
     perfGrid->addWidget(cacheCheck, 0, 1);
     perfGrid->addWidget(economyCheck, 1, 0);
     perfGrid->addWidget(autoKbCheck, 1, 1);
+    perfGrid->addWidget(feedbackBarCheck, 2, 0, 1, 2);
     perfGrid->setColumnStretch(0, 1);
     perfGrid->setColumnStretch(1, 1);
 
@@ -2310,7 +2321,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         if (autoIdx >= 0) {
             ctxPresetCombo->setItemText(
                 autoIdx,
-                QObject::tr("Авто по модели (сейчас ~%1K · ~%2 стр. текста — рек.)").arg(autoK).arg(approxPages));
+                QObject::tr("Авто (~%1K · ~%2 стр.)").arg(autoK).arg(approxPages));
         }
     };
 
@@ -2453,6 +2464,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             modelCombo->blockSignals(true);
             modelCombo->clear();
             modelCombo->blockSignals(false);
+            setTempUiFromValue(-1.0);
+            setCtxUiFromTokens(0);
+            setMaxOutUiFromTokens(0);
             tierBanner->clear();
             hintLabel->clear();
             emptyStateLabel->setVisible(true);
@@ -2740,6 +2754,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             }
         }
         modelCombo->setCurrentText(p.model);
+        if (QLineEdit *le = modelCombo->lineEdit()) le->setCursorPosition(0);
         modelCombo->blockSignals(false);
         updateTierBanner();
     };
@@ -3034,6 +3049,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         if (!rawId.isEmpty()) {
             modelCombo->blockSignals(true);
             modelCombo->setEditText(rawId);
+            if (QLineEdit *le = modelCombo->lineEdit()) le->setCursorPosition(0);
             modelCombo->blockSignals(false);
             if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
                 mData.profiles[mEditedIdx].model = rawId;
@@ -3172,6 +3188,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             }
         }
         if (!prev.isEmpty()) modelCombo->setEditText(prev);
+        if (QLineEdit *le = modelCombo->lineEdit()) le->setCursorPosition(0);
         modelCombo->blockSignals(false);
         if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size() &&
             AiLlmClient::isCliSubscriptionProvider(mEditedIdx >= 0 ? mData.profiles[mEditedIdx].provider : AiProviderType::Ollama)) {
@@ -3200,7 +3217,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     auto collectAllUiToData = [this, saveFieldsToEdited, fontSpin, maxStepsSpin, autoKbCheck, streamCheck, cacheCheck,
-                               reasoningCombo, economyCheck, helperCombo, scopeCombo,
+                               reasoningCombo, economyCheck, feedbackBarCheck, helperCombo, scopeCombo,
                                policyCombo, orDenyCheck, orZdrCheck, dlpScopeCombo, visionBlockCombo,
                                dlpOrgsCheck, dlpPeopleCheck, dlpProjectsCheck, dlpPathsCheck, dlpReqCheck, dlpWebCheck, dlpMcpCheck,
                                confIdsEdit, confAllowRuCheck, termsEdit, auditCheck, retentionDaysSpin,
@@ -3227,6 +3244,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         mData.reasoningEffort = AiLlmClient::reasoningEffortFromInt(reasoningCombo->currentData().toInt());
         mData.toolScope = AiAgentService::toolScopeFromInt(scopeCombo->currentData().toInt());
         mData.economyMode = economyCheck->isChecked();
+        mData.showQualityFeedbackBar = feedbackBarCheck->isChecked();
 
         mData.privacy.allowedPolicy = static_cast<AiAllowedCloudPolicy>(policyCombo->currentData().toInt());
         mData.privacy.openRouterDenyDataCollection = orDenyCheck->isChecked();
@@ -3371,7 +3389,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     connect(importCfgAct, &QAction::triggered, this,
             [this, collectAllUiToData, rebuildProfilesList, loadFieldsFromEdited,
              fontSpin, maxStepsSpin, autoKbCheck, streamCheck, cacheCheck,
-             reasoningCombo, economyCheck, helperCombo, scopeCombo,
+             reasoningCombo, economyCheck, feedbackBarCheck, helperCombo, scopeCombo,
              policyCombo, orDenyCheck, orZdrCheck, dlpScopeCombo, visionBlockCombo, updateDlpVisionWarn,
              dlpOrgsCheck, dlpPeopleCheck, dlpProjectsCheck, dlpPathsCheck, dlpReqCheck, dlpWebCheck, dlpMcpCheck,
              confIdsEdit, confAllowRuCheck, termsEdit, auditCheck,
@@ -3409,6 +3427,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         cacheCheck->setChecked(mData.enablePromptCaching);
         reasoningCombo->setCurrentIndex(qBound(0, static_cast<int>(mData.reasoningEffort), reasoningCombo->count() - 1));
         economyCheck->setChecked(mData.economyMode);
+        feedbackBarCheck->setChecked(mData.showQualityFeedbackBar);
         {
             const QString hId = (mData.helperProfileIndex >= 0 && mData.helperProfileIndex < mData.profiles.size())
                 ? mData.profiles[mData.helperProfileIndex].id : QString();

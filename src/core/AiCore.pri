@@ -150,6 +150,7 @@ HEADERS += \
     $$PWD/AiPrivacyShield.h \
     $$PWD/AiReconciliationEngine.h \
     $$PWD/AiSchedulerManager.h \
+    $$PWD/AiQualityReportUtils.h \
     $$PWD/AiRuntimeTelemetry.h \
     $$PWD/AiSessionDeliverables.h \
     $$PWD/AiSessionStore.h \
@@ -291,6 +292,7 @@ SOURCES += \
     $$PWD/AiPrivacyShield.cpp \
     $$PWD/AiReconciliationEngine.cpp \
     $$PWD/AiSchedulerManager.cpp \
+    $$PWD/AiQualityReportUtils.cpp \
     $$PWD/AiRuntimeTelemetry.cpp \
     $$PWD/AiSessionDeliverables.cpp \
     $$PWD/AiSessionStore.cpp \

@@ -121,9 +121,13 @@
 
 #ifdef AICORE_HAS_UI
 #include <QAbstractSpinBox>
+#include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
+#include <QDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QTabWidget>
 #include <QSplitter>
@@ -210,6 +214,29 @@ void tst_AiCore::testQuota03ToolCatalogBudgetAndDigests()
                                  .arg(coreBytes + movedCompactBytes - aliasCompactBytes)
                                  .arg(7 - 1)
                                  .arg(movedCompactBytes - aliasCompactBytes);
+    }
+
+    // Anti-orphan invariant (standalone catalog): every non-alias tool must be reachable via core or a tool group.
+    {
+        const QStringList allGroupIds = svc.allToolGroupIds();
+        const QSet<QString> allGroups(allGroupIds.cbegin(), allGroupIds.cend());
+        QSet<QString> actuallyReachable;
+        for (const QJsonValue &v : svc.openAiToolDefinitionsForGroups(true, allGroups)) {
+            actuallyReachable.insert(v.toObject().value(QStringLiteral("function")).toObject()
+                                         .value(QStringLiteral("name")).toString());
+        }
+        QStringList orphans;
+        for (const QJsonValue &v : svc.toolDefinitions()) {
+            const QJsonObject def = v.toObject();
+            const QString tName = def.value(QStringLiteral("name")).toString();
+            if (tName.isEmpty()) continue;
+            if (!def.value(QStringLiteral("hiddenAliasOf")).toString().trimmed().isEmpty()) continue;
+            if (!actuallyReachable.contains(tName)) orphans.append(tName);
+        }
+        orphans.sort();
+        QVERIFY2(orphans.isEmpty(),
+                 qPrintable(QStringLiteral("Orphaned standalone ai_core tools unreachable via core/toolGroups: %1")
+                                .arg(orphans.join(QStringLiteral(", ")))));
     }
 
     auto parseObject = [](const QString &raw) {
@@ -5890,8 +5917,10 @@ void tst_AiCore::testIteration8PromptsTelemetryAndAutocadHang()
         const QString psScript = QString::fromUtf8(R"PS(
 $ErrorActionPreference = 'Stop'
 $scr = ''
+$inDwg = ''
 for ($i = 0; $i -lt $args.Count; $i++) {
   if ($args[$i] -eq '/s' -and $i + 1 -lt $args.Count) { $scr = $args[++$i] }
+  elseif ($args[$i] -eq '/i' -and $i + 1 -lt $args.Count) { $inDwg = $args[++$i] }
 }
 $txt = Get-Content -LiteralPath $scr -Raw -Encoding UTF8
 $stdout = [System.Console]::OpenStandardOutput()
@@ -5901,6 +5930,54 @@ if ($txt -match 'MODE=HANG') {
   $stdout.Flush()
   Start-Sleep -Seconds 30
   exit 0
+}
+if ($txt -match 'MODE=NEW_RELATIVE_SAVE') {
+  $cwd = (Get-Location).Path
+  $hasSaveAs = ($txt -match '_\.SAVEAS' -and $txt -match 'output\.dwg')
+  $hasEpilogue = ($txt -match 'findfile' -and $txt -match 'DBMOD')
+  [System.IO.File]::WriteAllBytes((Join-Path $cwd 'Test_Plate.dwg'), [System.Text.Encoding]::ASCII.GetBytes("MOCK_REL_DWG"))
+  $msg = [System.Text.Encoding]::Unicode.GetBytes("CWD=$cwd`r`nHAS_SAVEAS=$hasSaveAs`r`nHAS_EPILOGUE=$hasEpilogue`r`n")
+  $stdout.Write($msg, 0, $msg.Length)
+  $stdout.Flush()
+  exit 0
+}
+if ($txt -match 'MODE=INPLACE_QSAVE') {
+  if ($inDwg -and (Test-Path -LiteralPath $inDwg)) {
+    [System.IO.File]::AppendAllText($inDwg, '_INPLACE_MOD')
+  }
+  $msg = [System.Text.Encoding]::Unicode.GetBytes("INPLACE_QSAVE_OK`r`n")
+  $stdout.Write($msg, 0, $msg.Length)
+  $stdout.Flush()
+  exit 0
+}
+if ($txt -match 'MODE=SUPPORT_DIRS') {
+  $hasSup = ($txt -match 'vla-put-SupportPath')
+  $hasStyle = ($txt -match 'vla-put-PrinterStyleSheetPath')
+  $hasCfg = ($txt -match 'vla-put-PrinterConfigPath')
+  $acadEnv = $env:ACAD
+  $msg = [System.Text.Encoding]::Unicode.GetBytes("HAS_SUP=$hasSup`r`nHAS_STYLE=$hasStyle`r`nHAS_CFG=$hasCfg`r`nACAD=$acadEnv`r`n")
+  $stdout.Write($msg, 0, $msg.Length)
+  $stdout.Flush()
+  exit 0
+}
+if ($txt -match '\(load\s+"([^"]+)"\)') {
+  $lspPath = $Matches[1]
+  if (Test-Path -LiteralPath $lspPath) {
+    $lsp = Get-Content -LiteralPath $lspPath -Raw -Encoding UTF8
+    if ($lsp -match '\(vp_plot_album_main\s+.*?"([^"]+)"\s+"[^"]*"\s+"[^"]*"\s+"[^"]*"\s+"([^"]+)"\s+[01]\)') {
+      $pdfPath = $Matches[1] + 'p1.pdf'
+      $mfPath = $Matches[2]
+      $pdfDir = Split-Path -Parent $pdfPath
+      if (-not (Test-Path -LiteralPath $pdfDir)) { New-Item -ItemType Directory -Force -Path $pdfDir | Out-Null }
+      $pdfBytes = [System.Text.Encoding]::ASCII.GetBytes("%PDF-1.4`n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Contents 4 0 R >> endobj`n4 0 obj << /Length 44 >> stream`n0 0 0 RG 1 w 50 50 742 495 re S`nendstream endobj`nxref`n0 5`n0000000000 65535 f `n0000000009 00000 n `n0000000058 00000 n `n0000000115 00000 n `n0000000201 00000 n `ntrailer << /Size 5 /Root 1 0 R >>`nstartxref`n295`n%%EOF`n")
+      [System.IO.File]::WriteAllBytes($pdfPath, $pdfBytes)
+      [System.IO.File]::WriteAllText($mfPath, "Model`t$pdfPath`n", [System.Text.Encoding]::UTF8)
+      $msg = [System.Text.Encoding]::Unicode.GetBytes("PLOTTED=$pdfPath`r`n")
+      $stdout.Write($msg, 0, $msg.Length)
+      $stdout.Flush()
+      exit 0
+    }
+  }
 }
 $msg = [System.Text.Encoding]::Unicode.GetBytes("ГОТОВО: чертёж обработан успешно`r`n")
 $stdout.Write($msg, 0, $msg.Length)
@@ -5926,27 +6003,42 @@ exit 0
             QFile f(mockSh);
             QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
             f.write(
-                "#!/bin/sh\n"
-                "scr=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  case \"$1\" in\n"
-                "    /s) scr=\"$2\"; shift 2 ;;\n"
-                "    *) shift ;;\n"
-                "  esac\n"
-                "done\n"
-                "python3 - \"$scr\" <<'PY'\n"
-                "import sys, time\n"
-                "txt = open(sys.argv[1], encoding='utf-8').read()\n"
-                "out = sys.stdout.buffer\n"
-                "if 'MODE=HANG' in txt:\n"
-                "    out.write('Loading script...\\r\\nSpecify next point or [Undo]: '.encode('utf-16-le'))\n"
-                "    out.flush()\n"
-                "    time.sleep(30)\n"
-                "else:\n"
-                "    out.write('ГОТОВО: чертёж обработан успешно\\r\\n'.encode('utf-16-le'))\n"
-                "    out.flush()\n"
-                "PY\n"
-                "exit 0\n");
+        "#!/bin/sh\n"
+        "scr=''\n"
+        "indwg=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    /s) scr=\"$2\"; shift 2 ;;\n"
+        "    /i) indwg=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "python3 - \"$scr\" \"$indwg\" <<'PY'\n"
+        "import os, sys, time\n"
+        "txt = open(sys.argv[1], encoding='utf-8').read()\n"
+        "indwg = sys.argv[2]\n"
+        "out = sys.stdout.buffer\n"
+        "if 'MODE=HANG' in txt:\n"
+        "    out.write('Loading script...\\r\\nSpecify next point or [Undo]: '.encode('utf-16-le'))\n"
+        "    out.flush()\n"
+        "    time.sleep(30)\n"
+        "elif 'MODE=NEW_RELATIVE_SAVE' in txt:\n"
+        "    cwd = os.getcwd()\n"
+        "    has_saveas = ('_.SAVEAS' in txt and 'output.dwg' in txt)\n"
+        "    has_epilogue = ('findfile' in txt and 'DBMOD' in txt)\n"
+        "    open(os.path.join(cwd, 'Test_Plate.dwg'), 'wb').write(b'MOCK_REL_DWG')\n"
+        "    out.write(f'CWD={cwd}\\r\\nHAS_SAVEAS={has_saveas}\\r\\nHAS_EPILOGUE={has_epilogue}\\r\\n'.encode('utf-16-le'))\n"
+        "    out.flush()\n"
+        "elif 'MODE=INPLACE_QSAVE' in txt:\n"
+        "    if indwg and os.path.exists(indwg):\n"
+        "        open(indwg, 'ab').write(b'_INPLACE_MOD')\n"
+        "    out.write('INPLACE_QSAVE_OK\\r\\n'.encode('utf-16-le'))\n"
+        "    out.flush()\n"
+        "else:\n"
+        "    out.write('ГОТОВО: чертёж обработан успешно\\r\\n'.encode('utf-16-le'))\n"
+        "    out.flush()\n"
+        "PY\n"
+        "exit 0\n");
             f.close();
             QFile::setPermissions(mockSh,
                                   QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
@@ -5994,7 +6086,315 @@ exit 0
         QCOMPARE(hangRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("autocad_script_prompt_hang"));
         QVERIFY(hangRes.value(QStringLiteral("last_prompt_line")).toString().contains(QStringLiteral("Specify next point")));
         QVERIFY(!hangRes.value(QStringLiteral("remediation_hint")).toString().isEmpty());
+        QVERIFY2(hangRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("console_tail")).toString().contains(QStringLiteral("Specify next point")),
+                 "Failed run_autocad_script must preserve console_tail inside result for AiAgentRunner");
         QVERIFY2(hangTimer.elapsed() < 12000, qPrintable(QStringLiteral("Prompt hang took too long: %1 ms").arg(hangTimer.elapsed())));
+
+        // 3c. AutoLISP continuation/debugger prompts & Russian AutoCAD prompts must be detected
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("(_>")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("_1>")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("1>")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Новое значение FILEDIA <0>:")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Имя листа:")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Масштаб видового экрана:")));
+
+        // 3d. run_autocad_script must NOT be exposed in default dwg_edit / local_folders groups (only cad_utilities)
+        const QSet<QString> groupsWithAcad = AiAgentService::groupsContainingTool(QStringLiteral("run_autocad_script"));
+        QVERIFY(groupsWithAcad.contains(QStringLiteral("cad_utilities")));
+        QVERIFY(!groupsWithAcad.contains(QStringLiteral("dwg_edit")));
+        QVERIFY(!groupsWithAcad.contains(QStringLiteral("local_folders")));
+
+        // 3e. Tool log dialog shows human-readable unescaped script/console tab for run_autocad_script (Light & Dark)
+        {
+            const QJsonObject acadArgs{
+                {QStringLiteral("file_path"), QStringLiteral("C:/work/drawing_v2.dwg")},
+                {QStringLiteral("script_content"),
+                 QStringLiteral("FILEDIA\n0\n_.ZOOM\n_E\n_.QSAVE\n_.QUIT\n")},
+                {QStringLiteral("lisp_content"),
+                 QStringLiteral("(defun c:fix ()\n  (princ \"\\nГотово\")\n  (princ))\n(c:fix)\n")}
+            };
+            const QJsonObject acadPayload{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("AutoCAD Core Console завис в ожидании ввода (idle timeout 12 c).")},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("console_output"),
+                     QStringLiteral("AutoCAD Core Console 2025\nOpening drawing: C:/work/drawing_v2.dwg\nCommand: FILEDIA\nEnter new value for FILEDIA <1>: 0\nCommand: _.ZOOM\nSpecify corner of window: _E\nИмя листа:\n")},
+                    {QStringLiteral("stderr_output"),
+                     QStringLiteral("Warning: font GOST2304.shx substituted")},
+                    {QStringLiteral("last_prompt_line"),
+                     QStringLiteral("Имя листа:")},
+                    {QStringLiteral("remediation_hint"),
+                     QStringLiteral("Используйте встроенное ядро AiDwgCore или передайте недостающий ответ в script_content.")}
+                }}
+            };
+
+            AiToolLogEntry acadEntry;
+            acadEntry.toolName = QStringLiteral("run_autocad_script");
+            acadEntry.friendlyName = QStringLiteral("Скрипт AutoCAD (Core Console)");
+            acadEntry.targetSummary = QStringLiteral("drawing_v2.dwg");
+            acadEntry.argsPretty = QString::fromUtf8(QJsonDocument(acadArgs).toJson(QJsonDocument::Indented));
+            acadEntry.resultPretty = QString::fromUtf8(QJsonDocument(acadPayload).toJson(QJsonDocument::Indented));
+            acadEntry.ok = false;
+
+            QStringList toolDlgIssues;
+            auto runToolDlgAudit = [&](bool dark, const QString &tag) {
+                std::unique_ptr<QDialog> dlg(AiChatSessionPane::createToolLogDialog(acadEntry, dark));
+                QVERIFY(dlg != nullptr);
+                dlg->show();
+                QTest::qWait(40);
+
+                auto *tabs = dlg->findChild<QTabWidget *>(QStringLiteral("toolLogTabs"));
+                QVERIFY(tabs != nullptr);
+                QCOMPARE(tabs->count(), 2);
+                QCOMPARE(tabs->currentIndex(), 0);
+
+                auto *scriptView = dlg->findChild<QPlainTextEdit *>(QStringLiteral("toolLogScriptView"));
+                QVERIFY(scriptView != nullptr);
+                const QString scriptTxt = scriptView->toPlainText();
+                QVERIFY(scriptTxt.contains(QLatin1Char('\n')));
+                QVERIFY(scriptTxt.contains(QStringLiteral("_.ZOOM")));
+                QVERIFY(scriptTxt.contains(QStringLiteral("(defun c:fix ()")));
+                QVERIFY(!scriptTxt.contains(QStringLiteral("\\nГотово\\n")));
+                QVERIFY(scriptTxt.contains(QStringLiteral("AutoCAD Script (script_content)")));
+                QVERIFY(scriptTxt.contains(QStringLiteral("AutoLISP (lisp_content)")));
+
+                auto *consoleView = dlg->findChild<QPlainTextEdit *>(QStringLiteral("toolLogConsoleView"));
+                QVERIFY(consoleView != nullptr);
+                const QString consoleTxt = consoleView->toPlainText();
+                QVERIFY(consoleTxt.contains(QLatin1Char('\n')));
+                QVERIFY(consoleTxt.contains(QStringLiteral("Opening drawing: C:/work/drawing_v2.dwg")));
+                QVERIFY(consoleTxt.contains(QStringLiteral("--- STDERR ---")));
+                QVERIFY(consoleTxt.contains(QStringLiteral("GOST2304.shx")));
+
+                auto *diagBanner = dlg->findChild<QLabel *>(QStringLiteral("toolLogDiagBanner"));
+                QVERIFY(diagBanner != nullptr);
+                QVERIFY(diagBanner->text().contains(QStringLiteral("idle timeout")));
+                QVERIFY(diagBanner->text().contains(QStringLiteral("Имя листа:")));
+
+                auto *copyTextBtn = dlg->findChild<QPushButton *>(QStringLiteral("toolLogCopyTextBtn"));
+                QVERIFY(copyTextBtn != nullptr);
+                copyTextBtn->click();
+                const QString clip = QApplication::clipboard()->text();
+                QVERIFY(clip.contains(QStringLiteral("=== Script ===")));
+                QVERIFY(clip.contains(QStringLiteral("=== Console Output ===")));
+                QVERIFY(clip.contains(QStringLiteral("_.ZOOM\n_E")));
+
+                const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(dlg.get(), tag);
+                QVERIFY(AiUiScreenshotRecorder::capture(dlg.get(), tag, lint));
+                if (!lint.ok) toolDlgIssues.append(lint.summary());
+                dlg->close();
+            };
+
+            runToolDlgAudit(false, QStringLiteral("tool_log_console_light_800x620"));
+            runToolDlgAudit(true, QStringLiteral("tool_log_console_dark_800x620"));
+            if (!toolDlgIssues.isEmpty()) {
+                QFAIL(qPrintable(QStringLiteral("Tool log console dialog lint failures:\n%1").arg(toolDlgIssues.join(QLatin1Char('\n')))));
+            }
+
+            // Plain non-console tool keeps the compact single-page layout (no tabs)
+            AiToolLogEntry plainEntry;
+            plainEntry.toolName = QStringLiteral("get_plot_info");
+            plainEntry.friendlyName = QStringLiteral("Сведения о документе");
+            plainEntry.argsPretty = QStringLiteral("{\n  \"plot_id\": 42\n}");
+            plainEntry.resultPretty = QStringLiteral("{\n  \"ok\": true,\n  \"code\": \"АР-01\"\n}");
+            plainEntry.ok = true;
+            std::unique_ptr<QDialog> plainDlg(AiChatSessionPane::createToolLogDialog(plainEntry, false));
+            QVERIFY(plainDlg != nullptr);
+            QVERIFY(plainDlg->findChild<QTabWidget *>(QStringLiteral("toolLogTabs")) == nullptr);
+        }
+
+        // 3f. run_autocad_script sets workDir CWD, rewrites QSAVE on new drawings, adds auto-save epilogue,
+        // and recovers in-place QSAVE mutations on inputCopy.
+        {
+            const QString relOutPath = tmp.filePath(QStringLiteral("Test_Plate.dwg"));
+            const QJsonObject relRes = svc.executeTool(
+                QStringLiteral("run_autocad_script"),
+                QJsonObject{
+                    {QStringLiteral("output_path"), QDir::toNativeSeparators(relOutPath)},
+                    {QStringLiteral("script_content"),
+                     QStringLiteral("; MODE=NEW_RELATIVE_SAVE\n(command \"_.QSAVE\")\n")},
+                    {QStringLiteral("timeout_sec"), 15}
+                },
+                ctx);
+            QVERIFY2(relRes.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QString::fromUtf8(QJsonDocument(relRes).toJson(QJsonDocument::Compact))));
+            QVERIFY2(QFileInfo::exists(relOutPath), "Expected output file produced via relative SAVE in workDir");
+            const QString relOutText = relRes.value(QStringLiteral("result")).toObject()
+                                           .value(QStringLiteral("console_output")).toString();
+            const QString normRelOut = QDir::fromNativeSeparators(relOutText).toLower();
+            QVERIFY2(normRelOut.contains(QStringLiteral("autocad_script_")),
+                     qPrintable(QStringLiteral("Expected console CWD inside autocad_script_* sandbox, got: %1").arg(relOutText)));
+            QVERIFY2(relOutText.contains(QStringLiteral("HAS_SAVEAS=True"), Qt::CaseInsensitive),
+                     qPrintable(QStringLiteral("Expected _.QSAVE rewritten to _.SAVEAS output.dwg, got: %1").arg(relOutText)));
+            QVERIFY2(relOutText.contains(QStringLiteral("HAS_EPILOGUE=True"), Qt::CaseInsensitive),
+                     qPrintable(QStringLiteral("Expected auto-save epilogue before _.QUIT, got: %1").arg(relOutText)));
+
+            const QString inplaceOutPath = tmp.filePath(QStringLiteral("edited_inplace.dwg"));
+            const QJsonObject inplaceRes = svc.executeTool(
+                QStringLiteral("run_autocad_script"),
+                QJsonObject{
+                    {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
+                    {QStringLiteral("output_path"), QDir::toNativeSeparators(inplaceOutPath)},
+                    {QStringLiteral("script_content"),
+                     QStringLiteral("; MODE=INPLACE_QSAVE\n(command \"_.QSAVE\")\n")},
+                    {QStringLiteral("timeout_sec"), 15}
+                },
+                ctx);
+            QVERIFY2(inplaceRes.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QString::fromUtf8(QJsonDocument(inplaceRes).toJson(QJsonDocument::Compact))));
+            QVERIFY2(QFileInfo::exists(inplaceOutPath), "Expected in-place QSAVE mutation to produce output file");
+            QFile outF(inplaceOutPath);
+            QVERIFY(outF.open(QIODevice::ReadOnly));
+            const QByteArray bytes = outF.readAll();
+            QVERIFY2(bytes.contains("_INPLACE_MOD"),
+                     qPrintable(QStringLiteral("Expected mutated content, got: %1").arg(QString::fromLatin1(bytes))));
+        }
+
+        // 3g. Schemas expose plot_id on run_autocad_script when a host bridge is attached (hidden standalone),
+        // and expose use_autocad_plot on publish_dwg_album; support_dirs propagate to ACAD env +
+        // SupportPath/PrinterStyleSheetPath/PrinterConfigPath; publish_dwg_album(use_autocad_plot=true) plots PDF.
+        {
+            auto checkSchemas = [&](bool expectPlotId) {
+                const QJsonArray allDefs = svc.openAiToolDefinitionsForGroups(
+                    true, QSet<QString>{QStringLiteral("cad_utilities"), QStringLiteral("dwg_edit")});
+                bool foundRunAcad = false;
+                bool foundRunAcadPlotId = false;
+                bool foundPubUseAcad = false;
+                for (const QJsonValue &dv : allDefs) {
+                    const QJsonObject fn = dv.toObject().value(QStringLiteral("function")).toObject();
+                    const QString name = fn.value(QStringLiteral("name")).toString();
+                    const QJsonObject props = fn.value(QStringLiteral("parameters")).toObject()
+                                                  .value(QStringLiteral("properties")).toObject();
+                    if (name == QLatin1String("run_autocad_script")) {
+                        foundRunAcad = true;
+                        foundRunAcadPlotId = props.contains(QStringLiteral("plot_id"));
+                    } else if (name == QLatin1String("publish_dwg_album")) {
+                        foundPubUseAcad = props.contains(QStringLiteral("use_autocad_plot"));
+                    }
+                }
+                QVERIFY2(foundRunAcad, "run_autocad_script must exist in cad_utilities group");
+                QCOMPARE(foundRunAcadPlotId, expectPlotId);
+                QVERIFY2(foundPubUseAcad, "publish_dwg_album schema must expose use_autocad_plot");
+            };
+
+            // Standalone (no custom host): plot_id is hidden cleanly
+            checkSchemas(false);
+
+            // With custom EDMS host (like VProject): plot_id IS exposed on run_autocad_script
+            {
+                IAiHostBridge hostStub;
+                AiHostRegistry::setHost(&hostStub);
+                auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+                checkSchemas(true);
+            }
+
+            const QString supDir = tmp.filePath(QStringLiteral("companion_fonts"));
+            QVERIFY(QDir().mkpath(supDir));
+            // support_dirs is injected internally by AiVProjectToolProvider into workerArgs after schema validation
+            const QJsonObject supRes = AiDwgEngine::runAutocadScript(QJsonObject{
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
+                {QStringLiteral("support_dirs"), QJsonArray{QDir::toNativeSeparators(supDir)}},
+                {QStringLiteral("script_content"), QStringLiteral("; MODE=SUPPORT_DIRS\n(princ)\n")},
+                {QStringLiteral("timeout_sec"), 15},
+                {QStringLiteral("_access_mode"), QStringLiteral("InteractiveAutonomous")},
+                {QStringLiteral("_allowed_folders"), QJsonArray{QDir::toNativeSeparators(tmp.path())}}
+            });
+            QVERIFY2(supRes.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QString::fromUtf8(QJsonDocument(supRes).toJson(QJsonDocument::Compact))));
+            const QString supOut = supRes.value(QStringLiteral("result")).toObject()
+                                       .value(QStringLiteral("console_output")).toString();
+            QVERIFY2(supOut.contains(QStringLiteral("HAS_SUP=True"), Qt::CaseInsensitive), qPrintable(supOut));
+            QVERIFY2(supOut.contains(QStringLiteral("HAS_STYLE=True"), Qt::CaseInsensitive), qPrintable(supOut));
+            QVERIFY2(supOut.contains(QStringLiteral("HAS_CFG=True"), Qt::CaseInsensitive), qPrintable(supOut));
+            QVERIFY2(QDir::fromNativeSeparators(supOut).toLower().contains(QStringLiteral("companion_fonts")),
+                     qPrintable(QStringLiteral("Expected companion_fonts in ACAD env var, got: %1").arg(supOut)));
+
+            const QString albOutDir = tmp.filePath(QStringLiteral("acad_album_out"));
+            const QString albOutPdf = QDir(albOutDir).filePath(QStringLiteral("printed.pdf"));
+            const QJsonObject albRes = svc.executeTool(
+                QStringLiteral("publish_dwg_album"),
+                QJsonObject{
+                    {QStringLiteral("drawings"), QJsonArray{
+                        QJsonObject{{QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)}}
+                    }},
+                    {QStringLiteral("output_dir"), QDir::toNativeSeparators(albOutDir)},
+                    {QStringLiteral("output_pdf"), QDir::toNativeSeparators(albOutPdf)},
+                    {QStringLiteral("use_autocad_plot"), true},
+                    {QStringLiteral("render_contact_sheet"), false}
+                },
+                ctx);
+            QVERIFY2(albRes.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QString::fromUtf8(QJsonDocument(albRes).toJson(QJsonDocument::Compact))));
+            const QJsonObject albObj = albRes.value(QStringLiteral("result")).toObject();
+            QVERIFY2(albObj.value(QStringLiteral("engine")).toString().contains(QStringLiteral("AutoCAD")),
+                     qPrintable(QString::fromUtf8(QJsonDocument(albObj).toJson(QJsonDocument::Compact))));
+            QVERIFY2(QFileInfo::exists(albOutPdf), "Expected plotted PDF created by use_autocad_plot=true");
+            QVERIFY2(!albObj.value(QStringLiteral("per_layout_pdfs")).toArray().isEmpty(),
+                     "Expected per_layout_pdfs to list plotted AutoCAD PDF(s)");
+        }
+    }
+
+    // 3h. Regression: cad_utilities auto-routing for AutoCAD / Core Console / run_autocad_script
+    {
+        const QSet<QString> g = AiAgentService::detectToolGroupsForContext(
+            QStringLiteral("Выполни правку через run_autocad_script в AutoCAD Core Console"),
+            QStringList{QStringLiteral("dwg")});
+        QVERIFY2(g.contains(QStringLiteral("cad_utilities")),
+                 "Expected cad_utilities group to be auto-routed for run_autocad_script / AutoCAD Core Console");
+        const QSet<QString> gRu = AiAgentService::detectToolGroupsForContext(
+            QStringLiteral("Открой через автокад и запусти .lsp"),
+            QStringList{});
+        QVERIFY2(gRu.contains(QStringLiteral("cad_utilities")),
+                 "Expected cad_utilities group to be auto-routed for автокад / .lsp");
+    }
+
+    // 3i. Live AutoCAD Core Console smoke test (skipped cleanly if accoreconsole.exe is not installed)
+    {
+        const QString realAcExe = AiDwgEngine::findAcCoreConsole();
+        const QString dwgCoreExe = AiDwgEngine::findDwgCoreExe();
+        if (!realAcExe.isEmpty() && !dwgCoreExe.isEmpty()) {
+            QTemporaryDir liveTmp;
+            QVERIFY(liveTmp.isValid());
+            const QString liveDwg = liveTmp.filePath(QStringLiteral("live_plot_a3.dwg"));
+            const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+                {QStringLiteral("output_path"), liveDwg},
+                {QStringLiteral("scale"), QStringLiteral("1:100")},
+                {QStringLiteral("also_render_preview"), false},
+                {QStringLiteral("plan_elements"), QJsonObject{
+                    {QStringLiteral("walls"), QJsonArray{
+                        QJsonObject{{QStringLiteral("from"), QJsonArray{0, 0}}, {QStringLiteral("to"), QJsonArray{6000, 0}}, {QStringLiteral("thickness"), 300}},
+                        QJsonObject{{QStringLiteral("from"), QJsonArray{6000, 0}}, {QStringLiteral("to"), QJsonArray{6000, 4000}}, {QStringLiteral("thickness"), 300}},
+                        QJsonObject{{QStringLiteral("from"), QJsonArray{6000, 4000}}, {QStringLiteral("to"), QJsonArray{0, 4000}}, {QStringLiteral("thickness"), 300}},
+                        QJsonObject{{QStringLiteral("from"), QJsonArray{0, 4000}}, {QStringLiteral("to"), QJsonArray{0, 0}}, {QStringLiteral("thickness"), 300}}
+                    }},
+                    {QStringLiteral("build_explication"), false}
+                }},
+                {QStringLiteral("gost_sheet"), QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("Лист 1")},
+                    {QStringLiteral("format"), QStringLiteral("A3")},
+                    {QStringLiteral("landscape"), true},
+                    {QStringLiteral("form"), 3},
+                    {QStringLiteral("code"), QStringLiteral("TEST-AC-PLOT")},
+                    {QStringLiteral("drawing_title"), QStringLiteral("Тест печати AutoCAD")}
+                }}
+            });
+            QVERIFY2(built.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QString::fromUtf8(QJsonDocument(built).toJson(QJsonDocument::Compact))));
+            const QString liveOutDir = liveTmp.filePath(QStringLiteral("out"));
+            const QString liveOutPdf = QDir(liveOutDir).filePath(QStringLiteral("ac_live.pdf"));
+            const QJsonObject liveAlb = AiDwgEngine::publishDwgAlbum(QJsonObject{
+                {QStringLiteral("drawings"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), liveDwg}}}},
+                {QStringLiteral("output_dir"), liveOutDir},
+                {QStringLiteral("output_pdf"), liveOutPdf},
+                {QStringLiteral("use_autocad_plot"), true},
+                {QStringLiteral("render_contact_sheet"), false}
+            });
+            QVERIFY2(liveAlb.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QString::fromUtf8(QJsonDocument(liveAlb).toJson(QJsonDocument::Compact))));
+            QFile pf(liveOutPdf);
+            QVERIFY2(pf.exists() && pf.size() > 1000 && pf.open(QIODevice::ReadOnly) && pf.read(5) == "%PDF-",
+                     qPrintable(QStringLiteral("Expected valid plotted PDF >1000 bytes at %1 (size=%2)").arg(liveOutPdf).arg(pf.size())));
+        }
     }
 
     // 4. AiAgentTelemetryBar hidden by default, plain Russian labels, auto-reveals at >=75% context
@@ -6186,68 +6586,25 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
         }
     }
 
-    // ── Journey 2 + 3: Preview side pane hide->reopen + 10-iteration multi-turn document deduplication ──
+    // ── Journey 2 + 3: Separate Preview Window + New Dialog Reset + 10-iteration document deduplication ──
     {
         AiAgentService svc;
         QWidget hostWin;
         hostWin.setObjectName(QStringLiteral("AiChatWindowJourneyTest"));
         auto *rootLay = new QVBoxLayout(&hostWin);
         rootLay->setContentsMargins(0, 0, 0, 0);
-        auto *splitter = new QSplitter(Qt::Horizontal, &hostWin);
-        rootLay->addWidget(splitter, 1);
 
-        auto *dock = new AiChatDockWidget(&svc, nullptr, splitter);
+        auto *dock = new AiChatDockWidget(&svc, nullptr, &hostWin);
         dock->setEmbeddedMode(true);
-        dock->setPreviewPaneAvailable(true);
-        dock->setPreviewPaneVisibleState(false, 0);
-        splitter->addWidget(dock);
+        rootLay->addWidget(dock, 1);
 
-        auto *previewPane = new AiArtifactPreviewPane(splitter);
-        previewPane->hide();
-        splitter->addWidget(previewPane);
+        AiArtifactPreviewWindow previewWin(&hostWin, dock);
+        AiArtifactPreviewPane *previewPane = previewWin.ensurePreviewPane();
 
-        bool previewDismissed = false;
-        QList<QPair<QString, QString>> latestPreviewable;
-        auto setPreviewVisible = [&](bool visible) {
-            previewPane->setVisible(visible);
-            dock->setPreviewPaneVisibleState(previewPane->isVisible(), latestPreviewable.size());
-        };
-
-        QObject::connect(previewPane, &AiArtifactPreviewPane::hideRequested, &hostWin, [&]() {
-            previewDismissed = true;
-            setPreviewVisible(false);
-        });
-        QObject::connect(dock, &AiChatDockWidget::previewToggleRequested, &hostWin, [&](bool visible) {
-            previewDismissed = !visible;
-            if (visible && previewPane->currentFilePath().isEmpty() && !latestPreviewable.isEmpty()) {
-                previewPane->showFile(latestPreviewable.first().first);
-            }
-            setPreviewVisible(visible);
-        });
-        QObject::connect(dock, &AiChatDockWidget::previewFileInSidePaneRequested, &hostWin, [&](const QString &path) {
-            previewDismissed = false;
-            previewPane->showFile(path);
-            setPreviewVisible(true);
-        });
-        QObject::connect(dock, &AiChatDockWidget::activeSessionFilesChanged, &hostWin,
-                         [&](const QStringList &, const QList<QPair<QString, QString>> &generated) {
-            latestPreviewable.clear();
-            for (const auto &g : generated) {
-                if (QFileInfo(g.first).isFile() && AiArtifactPreviewPane::canPreview(g.first)) {
-                    latestPreviewable.append(g);
-                }
-            }
-            const QString changed = previewPane->setSessionFiles(latestPreviewable);
-            if (!changed.isEmpty() && !previewDismissed) {
-                setPreviewVisible(true);
-            } else {
-                dock->setPreviewPaneVisibleState(previewPane->isVisible(), latestPreviewable.size());
-            }
-        });
-
-        hostWin.resize(1120, 720);
+        hostWin.resize(620, 720);
         hostWin.show();
         QTest::qWait(40);
+        const QRect initialChatGeom = hostWin.geometry();
 
         AiChatSessionPane *pane = dock->activeSessionPane();
         QVERIFY(pane != nullptr);
@@ -6321,22 +6678,24 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
             pane->flushTurnFinalVisualsIfAny();
             QTest::qWait(15);
 
-            // On Turn 1, preview pane MUST have auto-opened!
+            // On Turn 1, separate preview window MUST have auto-opened WITHOUT resizing/moving chat window!
             if (turn == 0) {
-                QVERIFY2(previewPane->isVisible(), "Preview pane MUST auto-open after first generated deliverable");
+                QVERIFY2(previewWin.isVisible(), "Separate preview window MUST auto-open after first generated deliverable");
+                QCOMPARE(hostWin.geometry(), initialChatGeom);
                 auto *previewBtn = dock->findChild<QToolButton *>(QStringLiteral("aiHeaderPreviewBtn"));
                 QVERIFY(previewBtn != nullptr);
                 QVERIFY(previewBtn->isVisible());
                 QVERIFY(previewBtn->isChecked());
 
-                // User clicks Hide ('X') on the preview pane
+                // User clicks Hide ('X') on the preview pane inside the separate window
                 auto *hideBtn = previewPane->findChild<QToolButton *>(QStringLiteral("aiPreviewHideBtn"));
                 QVERIFY(hideBtn != nullptr);
                 hideBtn->click();
                 QTest::qWait(20);
-                QVERIFY2(!previewPane->isVisible(), "Clicking Hide must close preview pane");
+                QVERIFY2(!previewWin.isVisible(), "Clicking Hide must close separate preview window");
                 QVERIFY2(!previewBtn->isChecked(), "Header Preview button must reflect hidden state");
                 QVERIFY2(previewBtn->isVisible(), "Header Preview button MUST stay visible so user can reopen!");
+                QCOMPARE(hostWin.geometry(), initialChatGeom);
             }
             prevPath = p;
         }
@@ -6393,23 +6752,28 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
         }
         QCOMPARE(finalDocxEntries, 1);
 
-        // ASSERT: Preview pane remained hidden while dismissed, and now REOPENS via header toggle button!
-        QVERIFY(!previewPane->isVisible());
+        // ASSERT: Preview window remained hidden while dismissed, and now REOPENS via header toggle button!
+        QVERIFY(!previewWin.isVisible());
         auto *previewBtn = dock->findChild<QToolButton *>(QStringLiteral("aiHeaderPreviewBtn"));
         QVERIFY(previewBtn != nullptr);
         previewBtn->click();
         QTest::qWait(60);
-        QVERIFY2(previewPane->isVisible(), "Clicking header 'Превью' button MUST reopen the preview pane");
+        QVERIFY2(previewWin.isVisible(), "Clicking header 'Превью' button MUST reopen the separate preview window");
         QVERIFY(previewBtn->isChecked());
+        QCOMPARE(hostWin.geometry(), initialChatGeom);
 
-        // Capture visual audit screenshots at wide (with preview open) & narrow (preview hidden)
+        // Capture visual audit screenshots of chat window and separate preview window!
         QStringList lintIssues;
         {
-            splitter->setSizes({640, 480});
+            const AiUiLintReport chatLint = AiUiGeometryLinter::auditWidget(&hostWin, QStringLiteral("chat_with_preview_toggle_wide_620x720"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&hostWin, QStringLiteral("chat_with_preview_toggle_wide_620x720"), chatLint));
+            if (!chatLint.ok) lintIssues.append(chatLint.summary());
+
+            previewWin.resize(540, 720);
             QTest::qWait(60);
-            const AiUiLintReport wideLint = AiUiGeometryLinter::auditWidget(&hostWin, QStringLiteral("chat_with_preview_toggle_wide_1120x720"));
-            QVERIFY(AiUiScreenshotRecorder::capture(&hostWin, QStringLiteral("chat_with_preview_toggle_wide_1120x720"), wideLint));
-            if (!wideLint.ok) lintIssues.append(wideLint.summary());
+            const AiUiLintReport pvLint = AiUiGeometryLinter::auditWidget(&previewWin, QStringLiteral("preview_window_540x720"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&previewWin, QStringLiteral("preview_window_540x720"), pvLint));
+            if (!pvLint.ok) lintIssues.append(pvLint.summary());
         }
 
         // Hide again, then reopen by clicking the "Превью" button inside mDeliverablesBar!
@@ -6417,7 +6781,7 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
         QVERIFY(hideBtn != nullptr);
         hideBtn->click();
         QTest::qWait(30);
-        QVERIFY(!previewPane->isVisible());
+        QVERIFY(!previewWin.isVisible());
 
         {
             hostWin.resize(440, 680);
@@ -6425,7 +6789,7 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
             const AiUiLintReport narrowLint = AiUiGeometryLinter::auditWidget(&hostWin, QStringLiteral("chat_with_preview_toggle_narrow_440x680"));
             QVERIFY(AiUiScreenshotRecorder::capture(&hostWin, QStringLiteral("chat_with_preview_toggle_narrow_440x680"), narrowLint));
             if (!narrowLint.ok) lintIssues.append(narrowLint.summary());
-            hostWin.resize(1120, 720);
+            hostWin.resize(620, 720);
             QTest::qWait(30);
         }
 
@@ -6439,7 +6803,7 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
         QVERIFY2(deliverablePreviewBtn != nullptr, "Deliverables bar must provide a 'Превью' button");
         deliverablePreviewBtn->click();
         QTest::qWait(50);
-        QVERIFY2(previewPane->isVisible(), "Clicking 'Превью' on a deliverable card MUST reopen the side preview pane");
+        QVERIFY2(previewWin.isVisible(), "Clicking 'Превью' on a deliverable card MUST reopen the separate preview window");
 
         // Save session and reload into a fresh pane -> verify 10 iterations STILL collapse to 4 final files!
         pane->saveSessionNow();
@@ -6448,6 +6812,40 @@ void tst_AiCore::testUserJourneyStartupPreviewAndTenIterations()
         const auto reloadedGen = reloaded.generatedArtifactFiles();
         QCOMPARE(reloadedGen.size(), 4);
 
+        // ── Journey 4: Clicking "New dialog" MUST clear & hide the preview window ──
+        dock->startNewSession();
+        QTest::qWait(40);
+        QVERIFY2(!previewWin.isVisible(), "New dialog MUST hide the separate preview window");
+        QVERIFY2(previewPane->currentFilePath().isEmpty(), "New dialog MUST clear the previous session's preview file");
+        QVERIFY2(!previewBtn->isChecked(), "New dialog MUST uncheck header Preview button");
+
+        // Switch back to savedId -> 4 deliverables return and preview can reopen with them
+        dock->revealSession(savedId);
+        QTest::qWait(40);
+        previewBtn->click();
+        QTest::qWait(40);
+        QVERIFY2(previewWin.isVisible(), "Returning to old dialog must allow reopening its preview");
+        QVERIFY2(!previewPane->currentFilePath().isEmpty(), "Returning to old dialog must restore previewable file");
+
+        // Switch back to a fresh new dialog and generate a single new file -> ONLY the new file shows!
+        dock->startNewSession();
+        QTest::qWait(40);
+        QVERIFY(!previewWin.isVisible());
+        QVERIFY(previewPane->currentFilePath().isEmpty());
+        AiChatSessionPane *newPane = dock->activeSessionPane();
+        QVERIFY(newPane != nullptr && newPane != pane);
+        const QString freshDoc = makeDocx(QStringLiteral("fresh_session_note.docx"), QStringLiteral("Новый диалог"));
+        newPane->recordTurnFinalVisualsAndFiles(
+            QStringLiteral("build_gost_docx"), {},
+            {AiChatFileCard{freshDoc, QStringLiteral("fresh_session_note.docx"), QStringLiteral("docx"),
+                            QFileInfo(freshDoc).size(), QString()}},
+            QString(), {});
+        newPane->flushTurnFinalVisualsIfAny();
+        QTest::qWait(40);
+        QVERIFY2(previewWin.isVisible(), "New dialog MUST auto-open preview when it produces its own deliverable");
+        QCOMPARE(QFileInfo(previewPane->currentFilePath()).fileName(), QStringLiteral("fresh_session_note.docx"));
+
+        previewWin.allowRealCloseAndClose();
         hostWin.close();
         if (!lintIssues.isEmpty()) {
             QFAIL(qPrintable(QStringLiteral("Preview toggle / deliverables layout lint failures:\n%1").arg(lintIssues.join(QLatin1Char('\n')))));
@@ -6675,6 +7073,98 @@ void tst_AiCore::testDeliverablesDistinctLocalRootsAndPqa01Restore()
             reg.publish(in);
         }
         QCOMPARE(reg.slotCount(), 2);
+    }
+
+    // 1c. Distinct album:plot:* and boq:plot:* targets must stay separate (never merge by prefix/stem)
+    //     while re-publishing the same target or album:default still merges cleanly.
+    {
+        AiSessionDeliverables reg;
+        const QList<QPair<QString, QString>> albumItems{
+            {QStringLiteral("album_1111aaaa.pdf"), QStringLiteral("album:plot:231984")},
+            {QStringLiteral("album_2222bbbb.pdf"), QStringLiteral("album:plot:231985")},
+            {QStringLiteral("album_3333cccc.pdf"), QStringLiteral("album:plot:231986")},
+            {QStringLiteral("album_4444dddd.pdf"), QStringLiteral("album:plot:231987")}
+        };
+        for (int i = 0; i < albumItems.size(); ++i) {
+            AiDeliverablePublishInput in;
+            in.filePath = QDir(dirA).filePath(albumItems.at(i).first);
+            in.kind = QStringLiteral("pdf");
+            in.sourceTool = QStringLiteral("publish_dwg_album");
+            in.targetKey = albumItems.at(i).second;
+            in.turnIndex = i + 1;
+            reg.publish(in);
+        }
+        QCOMPARE(reg.slotCount(), 4);
+        QCOMPARE(reg.totalSupersededCount(), 0);
+        QVERIFY2(reg.detectAnomalies().isEmpty(),
+                 qPrintable(reg.detectAnomalies().join(QStringLiteral("; "))));
+
+        // Re-publishing the same plot target updates that slot (v1 -> v2) instead of creating a 5th slot
+        AiDeliverablePublishInput rerun;
+        rerun.filePath = QDir(dirA).filePath(QStringLiteral("album_5555eeee.pdf"));
+        rerun.kind = QStringLiteral("pdf");
+        rerun.sourceTool = QStringLiteral("publish_dwg_album");
+        rerun.targetKey = QStringLiteral("album:plot:231984");
+        rerun.turnIndex = 5;
+        const auto res = reg.publish(rerun);
+        QVERIFY(res.updatedExisting);
+        QCOMPARE(res.versionNum, 2);
+        QCOMPARE(reg.slotCount(), 4);
+        QCOMPARE(reg.totalSupersededCount(), 1);
+    }
+    {
+        AiSessionDeliverables reg;
+        const QList<QPair<QString, QString>> boqItems{
+            {QStringLiteral("boq_1111aaaa.xlsx"), QStringLiteral("boq:plot:231984")},
+            {QStringLiteral("boq_2222bbbb.xlsx"), QStringLiteral("boq:plot:231985")}
+        };
+        for (int i = 0; i < boqItems.size(); ++i) {
+            AiDeliverablePublishInput in;
+            in.filePath = QDir(dirA).filePath(boqItems.at(i).first);
+            in.kind = QStringLiteral("xlsx");
+            in.sourceTool = QStringLiteral("extract_dwg_boq");
+            in.targetKey = boqItems.at(i).second;
+            in.turnIndex = i + 1;
+            reg.publish(in);
+        }
+        QCOMPARE(reg.slotCount(), 2);
+        QCOMPARE(reg.totalSupersededCount(), 0);
+    }
+    {
+        // Backward compatibility: album:plot:231984 + album:default still merges into 1 slot
+        AiSessionDeliverables reg;
+        AiDeliverablePublishInput a1;
+        a1.filePath = QDir(dirA).filePath(QStringLiteral("album_1111aaaa.pdf"));
+        a1.kind = QStringLiteral("pdf");
+        a1.sourceTool = QStringLiteral("publish_dwg_album");
+        a1.targetKey = QStringLiteral("album:plot:231984");
+        a1.turnIndex = 1;
+        reg.publish(a1);
+        AiDeliverablePublishInput a2;
+        a2.filePath = QDir(dirA).filePath(QStringLiteral("album_2222bbbb.pdf"));
+        a2.kind = QStringLiteral("pdf");
+        a2.sourceTool = QStringLiteral("publish_dwg_album");
+        a2.targetKey = QStringLiteral("album:default");
+        a2.turnIndex = 2;
+        reg.publish(a2);
+        QCOMPARE(reg.slotCount(), 1);
+        QCOMPARE(reg.totalSupersededCount(), 1);
+    }
+    {
+        // Backward compatibility: album:default + album:default still merges into 1 slot
+        AiSessionDeliverables reg;
+        for (int i = 0; i < 2; ++i) {
+            AiDeliverablePublishInput in;
+            in.filePath = QDir(dirA).filePath(i == 0 ? QStringLiteral("album_aaaa1111.pdf")
+                                                     : QStringLiteral("album_bbbb2222.pdf"));
+            in.kind = QStringLiteral("pdf");
+            in.sourceTool = QStringLiteral("publish_dwg_album");
+            in.targetKey = QStringLiteral("album:default");
+            in.turnIndex = i + 1;
+            reg.publish(in);
+        }
+        QCOMPARE(reg.slotCount(), 1);
+        QCOMPARE(reg.totalSupersededCount(), 1);
     }
 
     // 2. Full 10-turn PQA-01 sequence in AiSessionDeliverables (both keyed=false and keyed=true):
@@ -8218,6 +8708,56 @@ void tst_AiCore::testW7TelemetryPipelineTel01To08()
         if (sa.value(QStringLiteral("reason")).toString() == QLatin1String("missing")) hasMissing = true;
     }
     QVERIFY(hasDup && hasMissing);
+
+    // Duplicate PDF preview detector (2 previews generated in same turn without distinct plot_id)
+    AiSessionDeliverables previewDeliv;
+    for (int i = 1; i <= 2; ++i) {
+        AiDeliverablePublishInput pin;
+        pin.filePath = tmpDir.filePath(QStringLiteral("drawing_preview_%1.pdf").arg(i));
+        pin.kind = QStringLiteral("pdf");
+        pin.sourceTool = QStringLiteral("render_dwg_preview");
+        pin.turnIndex = 7;
+        pin.sizeBytes = 4096;
+        previewDeliv.publish(pin);
+    }
+    const QList<QJsonObject> prevAnoms = previewDeliv.detectStructuredAnomalies(false);
+    bool hasDupPdfPreview = false;
+    for (const QJsonObject &pa : prevAnoms) {
+        if (pa.value(QStringLiteral("reason")).toString() == QLatin1String("duplicate") &&
+            pa.value(QStringLiteral("format")).toString() == QLatin1String("pdf") &&
+            pa.value(QStringLiteral("expected_count")).toInt() == 1 &&
+            pa.value(QStringLiteral("actual_count")).toInt() == 2) {
+            hasDupPdfPreview = true;
+        }
+    }
+    QVERIFY(hasDupPdfPreview);
+
+    // GUI stall stage, tool_name, and operation_class attribution for actionable diagnostics
+    tel.rotateSession(QStringLiteral("gui_stall_attr"));
+    monoMs += 120000;
+    emittedAnomalies.clear();
+    tel.recordGuiStall(720, QStringLiteral("ui_tool_executed:get_context"));
+    monoMs += 60000;
+    tel.recordGuiStall(750, QStringLiteral("ui_preview_render"));
+    tel.flushPendingTelemetry(true);
+    bool sawToolStageStall = false;
+    bool sawPreviewStageStall = false;
+    for (const QJsonObject &ev : emittedAnomalies) {
+        if (ev.value(QStringLiteral("kind")).toString() != QLatin1String("gui_stall")) continue;
+        const QString stg = ev.value(QStringLiteral("stage")).toString();
+        const QString tn = ev.value(QStringLiteral("tool_name")).toString();
+        const QString oc = ev.value(QStringLiteral("details")).toObject()
+                               .value(QStringLiteral("operation_class")).toString();
+        if (stg == QLatin1String("tool_execution") && tn == QLatin1String("get_context") && oc == QLatin1String("db_wait")) {
+            sawToolStageStall = true;
+        }
+        if (stg == QLatin1String("ui_preview") && oc == QLatin1String("dwg_render")) {
+            sawPreviewStageStall = true;
+        }
+        tel.notifyTelemetryAck(ev.value(QStringLiteral("event_id")).toString(), QStringLiteral("accepted"));
+    }
+    QVERIFY(sawToolStageStall);
+    QVERIFY(sawPreviewStageStall);
 
     // 10. Multi-chat tab switch (rotateSession) MUST preserve active run UUID bindings
     //     for concurrent chats A and B until explicit endRunUuid()!

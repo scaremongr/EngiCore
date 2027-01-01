@@ -9,6 +9,7 @@
 #include <QComboBox>
 #include <QDateEdit>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -232,6 +233,8 @@ public:
                 QStringLiteral("segoeuib.ttf"),
                 QStringLiteral("segoeuii.ttf"),
                 QStringLiteral("segoeuiz.ttf"),
+                QStringLiteral("consola.ttf"),
+                QStringLiteral("consolab.ttf"),
                 QStringLiteral("arial.ttf"),
                 QStringLiteral("arialbd.ttf"),
             };
@@ -242,6 +245,12 @@ public:
                 }
             }
         }
+        QFont::insertSubstitutions(
+            QStringLiteral("monospace"),
+            {QStringLiteral("Consolas"), QStringLiteral("Courier New"), QStringLiteral("Segoe UI")});
+        QFont::insertSubstitutions(
+            QStringLiteral("Courier"),
+            {QStringLiteral("Consolas"), QStringLiteral("Courier New")});
         if (hasFamily(QStringLiteral("Segoe UI"))) {
             QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 9));
         } else if (hasFamily(QStringLiteral("Arial"))) {
@@ -327,7 +336,7 @@ public:
                 }
             }
 
-            // 1d. QGroupBox title truncation check
+            // 1d. QGroupBox title truncation & title/content overlap check
             if (const auto *gb = qobject_cast<const QGroupBox *>(w)) {
                 const QString clean = stripMnemonicAndEmojiPrefix(gb->title());
                 if (clean.size() >= 3 && gb->width() >= 40) {
@@ -336,6 +345,21 @@ public:
                     if (gb->width() + 4 < needW) {
                         rep.issues.append(QStringLiteral("GROUPBOX_TEXT_CLIP: %1 needs>=%2px for '%3'")
                                               .arg(describeWidget(gb)).arg(needW).arg(clean));
+                    }
+                }
+                if (!gb->title().trimmed().isEmpty()) {
+                    const QFontMetrics fm(gb->font());
+                    const int titleBottom = 7 + qMax(gb->isCheckable() ? 16 : 0, fm.height());
+                    for (QWidget *cw : gb->findChildren<QWidget *>()) {
+                        if (!cw || cw == gb || !cw->isVisibleTo(root)) continue;
+                        if (isInternalSubControl(cw)) continue;
+                        if (!isInteractiveSibling(cw) && !qobject_cast<const QLabel *>(cw)) continue;
+                        const int topInGb = cw->mapTo(const_cast<QGroupBox *>(gb), QPoint(0, 0)).y();
+                        if (topInGb < titleBottom + 3) {
+                            rep.issues.append(QStringLiteral("GROUPBOX_TITLE_OVERLAP: %1 titleBottom=%2 child=%3 topY=%4")
+                                                  .arg(describeWidget(gb)).arg(titleBottom)
+                                                  .arg(describeWidget(cw)).arg(topInGb));
+                        }
                     }
                 }
             }
@@ -456,17 +480,40 @@ public:
                 }
             }
 
-            // 4. Button / ToolButton / CheckBox / RadioButton text truncation checks
+            // 4. Button / ToolButton / CheckBox / RadioButton / SpinBox text truncation checks
             if (const auto *btn = qobject_cast<const QPushButton *>(w)) {
                 const QString clean = stripMnemonicAndEmojiPrefix(btn->text());
                 if (clean.size() >= 3) {
-                    const QFontMetrics fm(btn->font());
+                    QFont mf = btn->font();
+                    const QString aiRole = btn->property("aiRole").toString();
+                    const QString pName = btn->parentWidget() ? btn->parentWidget()->objectName() : QString();
+                    const bool isCompactBar = (pName == QLatin1String("aiModeBar") || pName == QLatin1String("aiChoicesBar"));
+                    int padW = isCompactBar ? 10 : 12;
+                    if (aiRole == QLatin1String("segment")) {
+                        mf.setWeight(QFont::DemiBold);
+                        padW = 18;
+                    } else if (aiRole == QLatin1String("primary")) {
+                        mf.setWeight(QFont::DemiBold);
+                        padW = 14;
+                    }
+                    const QFontMetrics fm(mf);
                     const int iconW = btn->icon().isNull() ? 0 : (btn->iconSize().width() + 5);
                     const int arrowW = btn->menu() ? 14 : 0;
-                    const int neededTextW = fm.horizontalAdvance(clean) + iconW + arrowW + 10;
+                    const int neededTextW = fm.horizontalAdvance(clean) + iconW + arrowW + padW;
                     if (btn->width() < neededTextW) {
                         rep.issues.append(QStringLiteral("BUTTON_TEXT_CLIP: %1 needs>=%2px for '%3'")
                                               .arg(describeWidget(btn)).arg(neededTextW).arg(clean));
+                    }
+                }
+            } else if (qobject_cast<const QSpinBox *>(w) || qobject_cast<const QDoubleSpinBox *>(w)) {
+                const auto *sb = qobject_cast<const QAbstractSpinBox *>(w);
+                const QString txt = sb->text().trimmed();
+                if (!txt.isEmpty()) {
+                    const QFontMetrics fm(sb->font());
+                    const int neededW = fm.horizontalAdvance(txt) + 26;
+                    if (sb->width() + 2 < neededW) {
+                        rep.issues.append(QStringLiteral("SPINBOX_TEXT_CLIP: %1 needs>=%2px for '%3'")
+                                              .arg(describeWidget(sb)).arg(neededW).arg(txt));
                     }
                 }
             } else if (const auto *tb = qobject_cast<const QToolButton *>(w)) {

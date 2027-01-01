@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QImage>
+#include <QImageReader>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
@@ -261,6 +262,11 @@ QString AiTranscriptRenderer::friendlyToolName(const QString &name)
         {"generate_word_from_template", "Генерация Word по шаблону"},
         {"generate_excel_from_template", "Генерация Excel по шаблону"},
         {"export_plot_file", "Выгрузка файла документа"},
+        {"list_plot_add_files", "Список доп. файлов документа"},
+        {"extract_plot_add_file", "Извлечение доп. файла документа"},
+        {"attach_plot_add_file", "Прикрепление доп. файла к документу"},
+        {"update_plot_add_file", "Обновление доп. файла документа"},
+        {"delete_plot_add_file", "Удаление доп. файла документа"},
         {"open_plot_in_editor", "Открытие документа в редакторе"},
         {"open_ui_view", "Открытие раздела интерфейса"},
         {"update_plot_metadata", "Обновление карточки документа"},
@@ -668,8 +674,8 @@ QString AiTranscriptRenderer::makeThumbnailDataUri(const QString &filePath, int 
     QByteArray ba;
     QBuffer buf(&ba);
     buf.open(QIODevice::WriteOnly);
-    // Crisp lossless PNG preserves razor-sharp 1px CAD lines & Cyrillic text without JPEG mud
-    const bool saved = img.save(&buf, "PNG");
+    // Crisp lossless PNG preserves razor-sharp 1px CAD lines & Cyrillic text; quality=80 maps to fast zlib level 1
+    const bool saved = img.save(&buf, "PNG", 80);
     if (!saved || ba.isEmpty()) return QString();
 
     const QString uri = QStringLiteral("data:image/png;base64,") + QString::fromLatin1(ba.toBase64());
@@ -718,11 +724,12 @@ QString AiTranscriptRenderer::renderImageStripHtml(const QList<AiChatImageItem> 
         if (cap.size() > maxCapChars) cap = cap.left(qMax(6, maxCapChars - 1)) + QStringLiteral("…");
 
         int cardW = maxW + 8;
-        const QImage dimProbe(vi.item.filePath);
-        if (!dimProbe.isNull() && dimProbe.width() > 0 && dimProbe.height() > 0) {
-            const QSize scaled = dimProbe.size().scaled(qMin(dimProbe.width(), maxW),
-                                                        qMin(dimProbe.height(), maxH),
-                                                        Qt::KeepAspectRatio);
+        QImageReader dimReader(vi.item.filePath);
+        const QSize dimSz = dimReader.size();
+        if (dimSz.isValid() && dimSz.width() > 0 && dimSz.height() > 0) {
+            const QSize scaled = dimSz.scaled(qMin(dimSz.width(), maxW),
+                                              qMin(dimSz.height(), maxH),
+                                              Qt::KeepAspectRatio);
             cardW = qMax(maxW > 100 ? 110 : 68, scaled.width() + 8);
         }
 
@@ -1196,34 +1203,33 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                 if (!fc.superseded) { allSupersededFilesOnly = false; break; }
             }
         }
-        const QString roleColor = allSupersededFilesOnly
-            ? (dark ? QStringLiteral("#64748b") : QStringLiteral("#64748b"))
-            : (dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d"));
-        const QString rolePrefix = allSupersededFilesOnly ? QStringLiteral("🗂") : QStringLiteral("🤖");
-        QString actionsHtml;
-        if (entryIndex >= 0 && !entry.rawText.trimmed().isEmpty()) {
-            const QString mutedAct = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#596880");
-            actionsHtml = QStringLiteral(
-                "<div style='margin-top:3px; margin-bottom:2px; font-size:80%%; color:%1; text-align:left;'>"
-                "<a href='vproject-ai://copy-msg/%2' style='color:%1; text-decoration:none;'>📋 Копировать</a>"
-                " &nbsp;·&nbsp; "
-                "<a href='vproject-ai://export-msg-docx/%2' style='color:%1; text-decoration:none;'>📄 В Word (.docx)</a>"
-                "</div>")
-                .arg(mutedAct)
-                .arg(entryIndex);
+        if (allSupersededFilesOnly) {
+            const QString roleColor = dark ? QStringLiteral("#64748b") : QStringLiteral("#64748b");
+            return QString(
+                "<p style='margin-top:4px; margin-bottom:1px; font-size:83%; color:%1; text-align:left;'>🗂 %2</p>%3%4")
+                .arg(roleColor,
+                     entry.roleTitle.toHtmlEscaped(),
+                     bodyHtml,
+                     extrasHtml);
         }
-
-        const QString roleStyle = allSupersededFilesOnly
-            ? QStringLiteral("margin-top:6px; margin-bottom:1px; font-size:85%; color:%1; text-align:left;").arg(roleColor)
-            : QStringLiteral("margin-top:10px; margin-bottom:2px; font-weight:bold; color:%1; text-align:left;").arg(roleColor);
+        // Distinct emerald-accented card for AI Engineer replies so they stand out clearly from tool/service rows
+        const QString accentCol = dark ? QStringLiteral("#22c55e") : QStringLiteral("#16a34a");
+        const QString cardBg = dark ? QStringLiteral("#17222b") : QStringLiteral("#f5fbf7");
+        const QString cardBorder = dark ? QStringLiteral("#243e36") : QStringLiteral("#bfe8cd");
+        const QString roleColor = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
         return QString(
-            "<p style='%1'>%2 %3</p>%4%5%6")
-            .arg(roleStyle,
-                 rolePrefix,
+            "<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:8px; margin-bottom:6px; border:1px solid %1; border-collapse:collapse;'>"
+            "<tr>"
+            "<td width='4' style='background-color:%2; padding:0;'></td>"
+            "<td style='background-color:%3; padding:7px 10px; text-align:left;'>"
+            "<div style='margin:0 0 4px 0; font-weight:bold; color:%4; text-align:left;'>🤖 %5</div>"
+            "%6%7"
+            "</td>"
+            "</tr></table>")
+            .arg(cardBorder, accentCol, cardBg, roleColor,
                  entry.roleTitle.toHtmlEscaped(),
                  bodyHtml,
-                 extrasHtml,
-                 actionsHtml);
+                 extrasHtml);
     }
 
     if (entry.kind == AiTranscriptEntry::Kind::Thinking) {
@@ -1235,21 +1241,21 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
         const QString titleCol = dark ? QStringLiteral("#c4b5fd") : QStringLiteral("#7c3aed");
 
         const QString flat = txt.simplified();
-        if (flat.size() <= 260) {
+        if (flat.size() <= 190) {
             return QString(
-                "<p style='margin-top:5px; margin-bottom:4px; background-color:%1; color:%2; font-size:86%; text-align:left;'>"
+                "<p style='margin-top:3px; margin-bottom:3px; margin-left:8px; background-color:%1; color:%2; font-size:84%; text-align:left;'>"
                 "<span style='color:%3; font-weight:bold;'>💭 Размышления:</span> <i>%4</i>"
                 "</p>")
                 .arg(bgCol, mutedCol, titleCol, flat.toHtmlEscaped());
         }
-        const QString preview = flat.left(240).toHtmlEscaped() + QStringLiteral("…");
+        const QString preview = flat.left(180).toHtmlEscaped() + QStringLiteral("…");
         const QString linkHtml = (entry.thinkingIndex >= 0)
             ? QStringLiteral(" · <a href=\"vproject-ai://thinking/%1\">развернуть полностью (%2 симв.)</a>")
                   .arg(entry.thinkingIndex)
                   .arg(txt.size())
             : QString();
         return QString(
-            "<p style='margin-top:5px; margin-bottom:4px; background-color:%1; color:%2; font-size:86%; text-align:left;'>"
+            "<p style='margin-top:3px; margin-bottom:3px; margin-left:8px; background-color:%1; color:%2; font-size:84%; text-align:left;'>"
             "<span style='color:%3; font-weight:bold;'>💭 Размышления:</span> <i>%4</i>%5"
             "</p>")
             .arg(bgCol, mutedCol, titleCol, preview, linkHtml);
@@ -1258,11 +1264,11 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
     if (entry.kind == AiTranscriptEntry::Kind::ToolLog) {
         if (entry.toolLogIndex < 0 || entry.toolLogIndex >= toolLogs.size()) return QString();
         const auto &log = toolLogs[entry.toolLogIndex];
-        const QString mutedColor = dark ? "#9ca3af" : "#616161";
-        const QString targetColor = dark ? "#d1d5db" : "#374151";
-        const QString okColor = dark ? "#81c784" : "#2e7d32";
-        const QString warnColor = dark ? "#ffb74d" : "#e65100";
-        const QString errColor = dark ? "#ef9a9a" : "#c62828";
+        const QString mutedColor = dark ? QStringLiteral("#8b95a5") : QStringLiteral("#64748b");
+        const QString targetColor = dark ? QStringLiteral("#9ca3af") : QStringLiteral("#475569");
+        const QString okColor = dark ? QStringLiteral("#81c784") : QStringLiteral("#2e7d32");
+        const QString warnColor = dark ? QStringLiteral("#ffb74d") : QStringLiteral("#e65100");
+        const QString errColor = dark ? QStringLiteral("#ef9a9a") : QStringLiteral("#c62828");
 
         QString badge;
         if (log.staged) {
@@ -1327,7 +1333,7 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                                       .arg(fIdx)
                                       .arg(icon, fname.toHtmlEscaped());
                 }
-                mediaLinks += QStringLiteral(" <a href=\"vproject-ai://tool-reveal-file/%1/%2\" title=\"Показать в папке\">📁 Показать в папке</a>")
+                mediaLinks += QStringLiteral(" <a href=\"vproject-ai://tool-reveal-file/%1/%2\" title=\"Показать в папке\" style=\"text-decoration:none;\">📁</a>")
                                   .arg(entry.toolLogIndex)
                                   .arg(fIdx);
             }
@@ -1336,8 +1342,8 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
             }
         }
 
-        return QString("<p style='margin-top:2px; margin-bottom:2px; color:%1; font-size:90%; text-align:left;'>"
-                       "<i>%2</i>%3 → %4 · <a href=\"vproject-ai://tool/%5\">%6</a>%7"
+        return QString("<p style='margin-top:1px; margin-bottom:1px; margin-left:8px; color:%1; font-size:84%; text-align:left;'>"
+                       "⚙ <i>%2</i>%3 → %4 · <a href=\"vproject-ai://tool/%5\">%6</a>%7"
                        "</p>")
             .arg(mutedColor,
                  log.friendlyName.toHtmlEscaped(),
@@ -1348,10 +1354,13 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                  mediaLinks);
     }
 
-    const QString noteColor = entry.isError
-        ? (dark ? "#ef9a9a" : "#c62828")
-        : (dark ? "#b0bec5" : "#616161");
-    return QString("<p style='margin-top:4px; margin-bottom:4px; color:%1; font-size:90%; text-align:left;'>%2</p>")
+    if (entry.isError) {
+        const QString errColor = dark ? QStringLiteral("#ef9a9a") : QStringLiteral("#c62828");
+        return QString("<p style='margin-top:5px; margin-bottom:5px; color:%1; font-size:90%; text-align:left;'>%2</p>")
+            .arg(errColor, entry.rawText);
+    }
+    const QString noteColor = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    return QString("<p style='margin-top:2px; margin-bottom:2px; margin-left:8px; color:%1; font-size:84%; text-align:left;'>%2</p>")
         .arg(noteColor, entry.rawText);
 }
 
@@ -1472,7 +1481,7 @@ QString AiTranscriptRenderer::renderStreamingHeaderHtml(const QString &roleTitle
     }
     // Exact same header markup as final renderEntryHtml(Kind::Message) -> seamless transition!
     out += QString(
-        "<p style='margin-top:9px; margin-bottom:2px; font-weight:bold; color:%1; text-align:left;'>%2</p>")
+        "<p style='margin-top:9px; margin-bottom:3px; font-weight:bold; color:%1; text-align:left;'>🤖 %2</p>")
         .arg(roleColor, roleTitle.toHtmlEscaped());
     return out;
 }

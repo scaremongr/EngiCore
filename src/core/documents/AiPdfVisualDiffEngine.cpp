@@ -263,19 +263,27 @@ struct Cluster
 struct PageCompare
 {
     static constexpr double kDpi = 200.0;
+    static constexpr int kMaxCompareDim = 4400;
     static constexpr int kColour = 48;      // Of 255, per channel
     static constexpr int kMean = 20;        // Mean of a 5 x 5 square
     static constexpr int kMargin = 3;       // Rows read around a band
-    static constexpr qint64 kBandPixels = 24000000;
+    static constexpr qint64 kBandPixels = 4000000;
 
     int w = 0, h = 0;
     std::vector<quint8> diff;               // 1 = ink added, 2 = ink removed, 3 = other colour
     qint64 changed = 0, ink = 0;
 
-    static QSize sizeOf(QPdfDocument &pdf, int page)
+    static double effectiveDpi(const QSizeF &ptA, const QSizeF &ptB)
+    {
+        const double maxPt = qMax(qMax(ptA.width(), ptA.height()), qMax(ptB.width(), ptB.height()));
+        if (maxPt <= 0.0) return kDpi;
+        return qMax(16.0, qMin(kDpi, double(kMaxCompareDim) * 72.0 / maxPt));
+    }
+
+    static QSize sizeOf(QPdfDocument &pdf, int page, double dpi = kDpi)
     {
         const QSizeF pt = pdf.pagePointSize(page);
-        return QSize(qMax(16, qRound(pt.width() * kDpi / 72.0)), qMax(16, qRound(pt.height() * kDpi / 72.0)));
+        return QSize(qMax(16, qRound(pt.width() * dpi / 72.0)), qMax(16, qRound(pt.height() * dpi / 72.0)));
     }
 
     /// Rows [y, y + rows) of the sheet; rows outside of the sheet stay white.
@@ -293,25 +301,36 @@ struct PageCompare
             const QSize sz = side ? sb : sa;
             prof[side][0].assign(size_t(sz.width()), 0);
             prof[side][1].assign(size_t(sz.height()), 0);
+            int *profX = prof[side][0].data();
+            int *profY = prof[side][1].data();
             for (int y0 = 0; y0 < sz.height(); y0 += rows) {
+                if (AiToolCancellation::isCancelled()) return QPoint();
                 const QImage img = side ? band(b, pb, sz, y0, qMin(rows, sz.height() - y0)) : band(a, pa, sz, y0, qMin(rows, sz.height() - y0));
-                for (int y = 0; y < img.height(); ++y) {
+                if (img.isNull()) return QPoint();
+                const int ih = img.height();
+                const int iw = img.width();
+                for (int y = 0; y < ih; ++y) {
+                    if ((y & 63) == 0 && AiToolCancellation::isCancelled()) return QPoint();
                     const QRgb *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
-                    for (int x = 0; x < img.width(); ++x) {
+                    int rowSum = 0;
+                    for (int x = 0; x < iw; ++x) {
                         const int d = 255 - qGray(line[x]);
-                        prof[side][0][size_t(x)] += d;
-                        prof[side][1][size_t(y0 + y)] += d;
+                        profX[x] += d;
+                        rowSum += d;
                     }
+                    profY[y0 + y] += rowSum;
                 }
             }
         }
         const auto best = [](const std::vector<int> &u, const std::vector<int> &v, int around) {
             const int n = int(qMin(u.size(), v.size()));
+            const int *uPtr = u.data();
+            const int *vPtr = v.data();
             double bestCost = 1e300;
             int at = around;
             for (int s = around - 4; s <= around + 4; ++s) {
                 double c = 0.0;
-                for (int i = qAbs(s); i < n - qAbs(s); ++i) c += qAbs(double(u[size_t(i)]) - v[size_t(i + s)]);
+                for (int i = qAbs(s); i < n - qAbs(s); ++i) c += qAbs(double(uPtr[i]) - vPtr[i + s]);
                 if (c < bestCost) { bestCost = c; at = s; }
             }
             return at;
@@ -319,104 +338,153 @@ struct PageCompare
         return QPoint(guess.x() ? best(prof[0][0], prof[1][0], guess.x()) : 0, guess.y() ? best(prof[0][1], prof[1][1], guess.y()) : 0);
     }
 
-    bool run(QPdfDocument &a, int pa, QPdfDocument &b, int pb, QPoint shift)
+    bool run(QPdfDocument &a, int pa, QPdfDocument &b, int pb, QPoint shift, double dpi = kDpi)
     {
-        const QSize sa = sizeOf(a, pa), sb = sizeOf(b, pb);
+        const QSize sa = sizeOf(a, pa, dpi), sb = sizeOf(b, pb, dpi);
         w = qMax(sa.width(), sb.width());
         h = qMax(sa.height(), sb.height());
         diff.assign(size_t(w) * h, 0);
-        const int rows = int(qMax<qint64>(64, kBandPixels / w));
+        const int rows = int(qMax<qint64>(64, kBandPixels / qMax(1, w)));
         for (int y0 = 0; y0 < h; y0 += rows) {
             if (AiToolCancellation::isCancelled()) return false;
             const int n = qMin(rows, h - y0);
             const QImage ia = band(a, pa, sa, y0 - shift.y() - kMargin, n + 2 * kMargin);
             const QImage ib = band(b, pb, sb, y0 - kMargin, n + 2 * kMargin);
             if (ia.isNull() || ib.isNull()) return false;
-            compareBand(ia, ib, shift.x(), y0, n);
+            if (!compareBand(ia, ib, shift.x(), y0, n)) return false;
         }
         return true;
     }
 
 private:
-    void compareBand(const QImage &ia, const QImage &ib, int sx, int y0, int n)
+    bool compareBand(const QImage &ia, const QImage &ib, int sx, int y0, int n)
     {
         constexpr QRgb white = 0xFFFFFFFF;
         // Both bands on one grid with a white border, so that no bounds have to be checked below.
         const int gw = w + 2 * kMargin, gh = n + 2 * kMargin;
         std::vector<QRgb> ga(size_t(gw) * gh, white), gb(size_t(gw) * gh, white);
-        const auto put = [&](const QImage &src, std::vector<QRgb> &dst, int dx) {
-            for (int y = 0; y < qMin(gh, src.height()); ++y) {
+        QRgb *gaPtr = ga.data();
+        QRgb *gbPtr = gb.data();
+        quint8 *diffPtr = diff.data();
+        const auto put = [&](const QImage &src, QRgb *dst, int dx) {
+            const int hLim = qMin(gh, src.height());
+            const int sw = src.width();
+            const int from = qMax(0, -(dx + kMargin)), to = qMin(sw, gw - dx - kMargin);
+            if (to <= from) return;
+            for (int y = 0; y < hLim; ++y) {
                 const QRgb *line = reinterpret_cast<const QRgb *>(src.constScanLine(y));
-                const int from = qMax(0, -(dx + kMargin)), to = qMin(src.width(), gw - dx - kMargin);
-                if (to > from) std::copy(line + from, line + to, dst.begin() + qsizetype(y) * gw + from + dx + kMargin);
+                std::copy(line + from, line + to, dst + size_t(y) * gw + from + dx + kMargin);
             }
         };
-        put(ia, ga, sx);
-        put(ib, gb, 0);
-        const auto outside = [&](const std::vector<QRgb> &p, const std::vector<QRgb> &q, size_t k) {
+        put(ia, gaPtr, sx);
+        put(ib, gbPtr, 0);
+
+        // O(1) 5 x 5 local mean difference via 3-channel 2D summed-area tables of (ga - gb).
+        const int sw = gw + 1;
+        const size_t satSize = size_t(sw) * size_t(gh + 1);
+        std::vector<qint64> satR(satSize, 0), satG(satSize, 0), satB(satSize, 0);
+        qint64 *satRPtr = satR.data();
+        qint64 *satGPtr = satG.data();
+        qint64 *satBPtr = satB.data();
+        for (int gy = 0; gy < gh; ++gy) {
+            if ((gy & 63) == 0 && AiToolCancellation::isCancelled()) return false;
+            const size_t rowBase = size_t(gy) * size_t(gw);
+            const size_t prevRow = size_t(gy) * size_t(sw);
+            const size_t curRow = size_t(gy + 1) * size_t(sw);
+            qint64 runR = 0, runG = 0, runB = 0;
+            for (int gx = 0; gx < gw; ++gx) {
+                const QRgb pa = gaPtr[rowBase + size_t(gx)];
+                const QRgb pb = gbPtr[rowBase + size_t(gx)];
+                runR += qint64(qRed(pa)) - qint64(qRed(pb));
+                runG += qint64(qGreen(pa)) - qint64(qGreen(pb));
+                runB += qint64(qBlue(pa)) - qint64(qBlue(pb));
+                const size_t dst = curRow + size_t(gx + 1);
+                const size_t above = prevRow + size_t(gx + 1);
+                satRPtr[dst] = satRPtr[above] + runR;
+                satGPtr[dst] = satGPtr[above] + runG;
+                satBPtr[dst] = satBPtr[above] + runB;
+            }
+        }
+
+        const auto meanDiffers = [&](int gx, int gy) {
+            const int x0 = gx - 2, x1 = gx + 3;
+            const int y0s = gy - 2, y1s = gy + 3;
+            const size_t r0 = size_t(y0s) * size_t(sw);
+            const size_t r1 = size_t(y1s) * size_t(sw);
+            const qint64 sr = satRPtr[r1 + size_t(x1)] - satRPtr[r0 + size_t(x1)] - satRPtr[r1 + size_t(x0)] + satRPtr[r0 + size_t(x0)];
+            if (qAbs(sr) > 25 * kMean) return true;
+            const qint64 sg = satGPtr[r1 + size_t(x1)] - satGPtr[r0 + size_t(x1)] - satGPtr[r1 + size_t(x0)] + satGPtr[r0 + size_t(x0)];
+            if (qAbs(sg) > 25 * kMean) return true;
+            const qint64 sb = satBPtr[r1 + size_t(x1)] - satBPtr[r0 + size_t(x1)] - satBPtr[r1 + size_t(x0)] + satBPtr[r0 + size_t(x0)];
+            return qAbs(sb) > 25 * kMean;
+        };
+        const auto outside = [&](const QRgb *p, const QRgb *q, size_t k) {
+            const QRgb pk = p[k];
             for (int c = 0; c < 24; c += 8) {
                 int lo = 255, hi = 0;
                 for (int dy = -1; dy <= 1; ++dy) {
+                    const QRgb *qr = q + k + qsizetype(dy) * gw;
                     for (int dx = -1; dx <= 1; ++dx) {
-                        const int v = (q[k + dy * qsizetype(gw) + dx] >> c) & 255;
+                        const int v = (qr[dx] >> c) & 255;
                         lo = qMin(lo, v);
                         hi = qMax(hi, v);
                     }
                 }
-                const int v = (p[k] >> c) & 255;
+                const int v = (pk >> c) & 255;
                 if (v < lo - kColour || v > hi + kColour) return true;
             }
             return false;
         };
-        const auto meanDiffers = [&](size_t k) {
-            for (int c = 0; c < 24; c += 8) {
-                int sum = 0;
-                for (int dy = -2; dy <= 2; ++dy) {
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        const size_t m = k + dy * qsizetype(gw) + dx;
-                        sum += int((ga[m] >> c) & 255) - int((gb[m] >> c) & 255);
-                    }
-                }
-                if (qAbs(sum) > 25 * kMean) return true;
-            }
-            return false;
-        };
         for (int y = 0; y < n; ++y) {
+            if ((y & 63) == 0 && AiToolCancellation::isCancelled()) return false;
+            const int gy = y + kMargin;
+            const size_t gRow = size_t(gy) * size_t(gw);
+            const size_t dRow = size_t(y0 + y) * size_t(w);
             for (int x = 0; x < w; ++x) {
-                const size_t k = size_t(y + kMargin) * gw + x + kMargin;
-                const int va = qGray(ga[k]), vb = qGray(gb[k]);
+                const int gx = x + kMargin;
+                const size_t k = gRow + size_t(gx);
+                const QRgb pa = gaPtr[k];
+                const QRgb pb = gbPtr[k];
+                const int va = qGray(pa), vb = qGray(pb);
                 if (va < 250 || vb < 250) ++ink;
-                if (ga[k] == gb[k]) continue;
-                if (!(outside(ga, gb, k) || outside(gb, ga, k)) || !meanDiffers(k)) continue;
+                if (pa == pb) continue;
+                if (!meanDiffers(gx, gy) || !(outside(gaPtr, gbPtr, k) || outside(gbPtr, gaPtr, k))) continue;
                 const bool light = qMin(va, vb) >= 190;
-                const quint8 kind = !light && qMax(va, vb) < 190 ? 3 : (ga[k] & 0xFFFFFF) == 0xFFFFFF || vb < va ? 1 : 2;
-                diff[size_t(y0 + y) * w + x] = kind;
+                const quint8 kind = !light && qMax(va, vb) < 190 ? 3 : (pa & 0xFFFFFF) == 0xFFFFFF || vb < va ? 1 : 2;
+                diffPtr[dRow + size_t(x)] = kind;
                 ++changed;
             }
         }
+        return true;
     }
 };
 
 /// Morphological closing on a coarse grid followed by connected components.
 QList<Cluster> clusterChanges(const std::vector<quint8> &diff, int w, int h, double pxPerMm)
 {
+    const quint8 *diffPtr = diff.data();
     const int cell = qMax(2, qRound(1.5 * pxPerMm));
     const int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell;
     std::vector<int> count(size_t(gw) * gh, 0);
+    int *countPtr = count.data();
     for (int y = 0; y < h; ++y) {
+        if ((y & 127) == 0 && AiToolCancellation::isCancelled()) return {};
+        const quint8 *row = diffPtr + size_t(y) * size_t(w);
+        int *cRow = countPtr + size_t(y / cell) * size_t(gw);
         for (int x = 0; x < w; ++x) {
-            if (diff[size_t(y) * w + x]) ++count[size_t(y / cell) * gw + x / cell];
+            if (row[x]) ++cRow[x / cell];
         }
     }
     std::vector<int> label(size_t(gw) * gh, -1);
+    int *labelPtr = label.data();
     QList<Cluster> out;
     std::vector<int> stack;
     constexpr int kReach = 2;
     for (int start = 0; start < gw * gh; ++start) {
-        if (count[size_t(start)] == 0 || label[size_t(start)] >= 0) continue;
+        if (countPtr[start] == 0 || labelPtr[start] >= 0) continue;
         const int id = out.size();
         out.append(Cluster{});
-        label[size_t(start)] = id;
+        labelPtr[start] = id;
         stack.assign(1, start);
         while (!stack.empty()) {
             const int c = stack.back();
@@ -427,18 +495,21 @@ QList<Cluster> clusterChanges(const std::vector<quint8> &diff, int w, int h, dou
                     const int nx = cx + dx, ny = cy + dy;
                     if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
                     const int k = ny * gw + nx;
-                    if (count[size_t(k)] == 0 || label[size_t(k)] >= 0) continue;
-                    label[size_t(k)] = id;
+                    if (countPtr[k] == 0 || labelPtr[k] >= 0) continue;
+                    labelPtr[k] = id;
                     stack.push_back(k);
                 }
             }
         }
     }
     for (int y = 0; y < h; ++y) {
+        if ((y & 127) == 0 && AiToolCancellation::isCancelled()) return {};
+        const quint8 *row = diffPtr + size_t(y) * size_t(w);
+        const int *lRow = labelPtr + size_t(y / cell) * size_t(gw);
         for (int x = 0; x < w; ++x) {
-            const quint8 d = diff[size_t(y) * w + x];
+            const quint8 d = row[x];
             if (!d) continue;
-            Cluster &c = out[label[size_t(y / cell) * gw + x / cell]];
+            Cluster &c = out[lRow[x / cell]];
             c.box = c.box.isNull() ? QRect(x, y, 1, 1) : c.box.united(QRect(x, y, 1, 1));
             if (d != 2) ++c.added;
             if (d != 1) ++c.removed;
@@ -502,18 +573,21 @@ bool comparePixels(QPdfDocument &oldPdf, int oldPage, QPdfDocument &newPdf, int 
         sx = profileShift(ca, cb, maxShift);
         sy = profileShift(ra, rb, maxShift);
     }
-    constexpr double finePerMm = PageCompare::kDpi / 25.4;
+    const double cmpDpi = PageCompare::effectiveDpi(oldPdf.pagePointSize(oldPage), newPdf.pagePointSize(newPage));
+    const double finePerMm = cmpDpi / 25.4;
     QPoint fine;
     if (sx || sy) {
         const double up = finePerMm / pxPerMm;
-        fine = PageCompare::fineShift(oldPdf, oldPage, PageCompare::sizeOf(oldPdf, oldPage), newPdf, newPage,
-                                      PageCompare::sizeOf(newPdf, newPage), QPoint(qRound(sx * up), qRound(sy * up)));
+        fine = PageCompare::fineShift(oldPdf, oldPage, PageCompare::sizeOf(oldPdf, oldPage, cmpDpi), newPdf, newPage,
+                                      PageCompare::sizeOf(newPdf, newPage, cmpDpi), QPoint(qRound(sx * up), qRound(sy * up)));
+        if (AiToolCancellation::isCancelled()) return false;
     }
     pd.shiftXmm = fine.x() / finePerMm;
     pd.shiftYmm = fine.y() / finePerMm;
     PageCompare cmp;
-    if (!cmp.run(oldPdf, oldPage, newPdf, newPage, fine)) return false;
+    if (!cmp.run(oldPdf, oldPage, newPdf, newPage, fine, cmpDpi)) return false;
     const QList<Cluster> clusters = clusterChanges(cmp.diff, cmp.w, cmp.h, finePerMm);
+    if (AiToolCancellation::isCancelled()) return false;
     pd.regionsTotal = clusters.size();
     pd.changedPixelRatio = clusters.isEmpty() ? 0.0 : double(cmp.changed) / double(qMax<qint64>(1, cmp.ink));
     if (clusters.isEmpty()) return true;

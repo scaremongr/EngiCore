@@ -27,6 +27,8 @@
 namespace {
 
 constexpr auto kEnabledKey = "standalone/quality_enabled";
+constexpr auto kAllowDetailsKey = "standalone/quality_allow_details";
+constexpr auto kShowPromptKey = "standalone/quality_show_prompt";
 constexpr auto kDirKey = "standalone/quality_dir";
 constexpr auto kRetentionKey = "standalone/quality_retention_days";
 constexpr int kMaxSeenIds = 512;
@@ -90,7 +92,37 @@ const QSet<QString> &allowedOptionalDims()
         QStringLiteral("runner_type"),
         QStringLiteral("operation_class"),
         QStringLiteral("provider_type"),
-        QStringLiteral("verification_status")
+        QStringLiteral("verification_status"),
+        QStringLiteral("model_tag"),
+        QStringLiteral("execution_mode"),
+        QStringLiteral("reasoning_effort"),
+        QStringLiteral("outcome_signal")
+    };
+    return s;
+}
+
+const QSet<QString> &allowedOutcomeSignals()
+{
+    static const QSet<QString> s = {
+        QStringLiteral("none"),
+        QStringLiteral("plan_staged"),
+        QStringLiteral("plan_approved"),
+        QStringLiteral("plan_discarded"),
+        QStringLiteral("plan_abandoned"),
+        QStringLiteral("artifact_opened"),
+        QStringLiteral("turn_undone")
+    };
+    return s;
+}
+
+const QSet<QString> &allowedOptionalIntMetrics()
+{
+    static const QSet<QString> s = {
+        QStringLiteral("turn_ms"),
+        QStringLiteral("ttft_ms"),
+        QStringLiteral("tool_calls"),
+        QStringLiteral("tool_errors"),
+        QStringLiteral("max_gui_stall_ms")
     };
     return s;
 }
@@ -250,6 +282,9 @@ void AiStandaloneQualityMonitor::loadConfig()
 {
     QSettings st = hostQualitySettings();
     mEnabled = st.value(QLatin1String(kEnabledKey), false).toBool();
+    mAllowDetails = st.value(QLatin1String(kAllowDetailsKey), true).toBool();
+    mCaptureAllTurns = st.value(QStringLiteral("quality/capture_all_turns"), false).toBool();
+    mShowInteractivePrompt = st.value(QLatin1String(kShowPromptKey), true).toBool();
     const QString savedDir = st.value(QLatin1String(kDirKey)).toString().trimmed();
     mDirectory = savedDir.isEmpty() ? defaultDirectory() : QDir::cleanPath(savedDir);
     mRetentionDays = qBound(7, st.value(QLatin1String(kRetentionKey), 90).toInt(), 365);
@@ -268,6 +303,9 @@ void AiStandaloneQualityMonitor::saveConfig() const
 {
     QSettings st = hostQualitySettings();
     st.setValue(QLatin1String(kEnabledKey), mEnabled);
+    st.setValue(QLatin1String(kAllowDetailsKey), mAllowDetails);
+    st.setValue(QStringLiteral("quality/capture_all_turns"), mCaptureAllTurns);
+    st.setValue(QLatin1String(kShowPromptKey), mShowInteractivePrompt);
     st.setValue(QLatin1String(kDirKey), mDirectory);
     st.setValue(QLatin1String(kRetentionKey), mRetentionDays);
     st.sync();
@@ -426,6 +464,30 @@ void AiStandaloneQualityMonitor::setEnabled(bool enabled)
     configure(enabled, mDirectory, mRetentionDays, true);
 }
 
+void AiStandaloneQualityMonitor::setAllowDetails(bool allow)
+{
+    if (mAllowDetails == allow) return;
+    mAllowDetails = allow;
+    saveConfig();
+    emit configChanged();
+}
+
+void AiStandaloneQualityMonitor::setCaptureAllTurns(bool allow)
+{
+    if (mCaptureAllTurns == allow) return;
+    mCaptureAllTurns = allow;
+    saveConfig();
+    emit configChanged();
+}
+
+void AiStandaloneQualityMonitor::setShowInteractivePrompt(bool show)
+{
+    if (mShowInteractivePrompt == show) return;
+    mShowInteractivePrompt = show;
+    saveConfig();
+    emit configChanged();
+}
+
 void AiStandaloneQualityMonitor::setDirectory(const QString &dirPath)
 {
     configure(mEnabled, dirPath, mRetentionDays, true);
@@ -453,7 +515,9 @@ void AiStandaloneQualityMonitor::flushTimerTick()
 bool AiStandaloneQualityMonitor::validateSnapshot(const QJsonObject &item, QString *errOut) const
 {
     for (auto it = item.constBegin(); it != item.constEnd(); ++it) {
-        if (!allowedSnapshotKeys().contains(it.key()) && !allowedOptionalDims().contains(it.key())) {
+        if (!allowedSnapshotKeys().contains(it.key())
+            && !allowedOptionalDims().contains(it.key())
+            && !allowedOptionalIntMetrics().contains(it.key())) {
             if (errOut) *errOut = QStringLiteral("unexpected_field");
             return false;
         }
@@ -520,6 +584,24 @@ bool AiStandaloneQualityMonitor::validateSnapshot(const QJsonObject &item, QStri
             if (errOut) *errOut = k;
             return false;
         }
+        if (k == QLatin1String("outcome_signal") && !allowedOutcomeSignals().contains(val)) {
+            if (errOut) *errOut = k;
+            return false;
+        }
+    }
+    for (const QString &k : allowedOptionalIntMetrics()) {
+        if (!item.contains(k)) continue;
+        const QJsonValue v = item.value(k);
+        if (!v.isDouble()) {
+            if (errOut) *errOut = k;
+            return false;
+        }
+        const qint64 iv = v.toInteger(-1);
+        const double dv = v.toDouble(-1.0);
+        if (double(iv) != dv || iv < 0 || iv > 86400000) {
+            if (errOut) *errOut = k;
+            return false;
+        }
     }
     return true;
 }
@@ -539,7 +621,17 @@ void AiStandaloneQualityMonitor::submit(const QJsonObject &item)
         finish(false);
         return;
     }
-    if (!validateSnapshot(item, nullptr)) {
+    const bool hasIncidentDetails = item.contains(QStringLiteral("incident_details"))
+        && item.value(QStringLiteral("incident_details")).isObject();
+    const QJsonObject incidentDetails = hasIncidentDetails
+        ? item.value(QStringLiteral("incident_details")).toObject()
+        : QJsonObject{};
+    QJsonObject tier1Item = item;
+    tier1Item.remove(QStringLiteral("incident_details"));
+    if (!tier1Item.contains(QStringLiteral("outcome_signal"))) {
+        tier1Item.insert(QStringLiteral("outcome_signal"), QStringLiteral("none"));
+    }
+    if (!validateSnapshot(tier1Item, nullptr)) {
         QMutexLocker lk(&mMutex);
         mStats.invalid += 1;
         finish(false);
@@ -551,9 +643,9 @@ void AiStandaloneQualityMonitor::submit(const QJsonObject &item)
     const bool hasExisting = readJsonObjectFile(filePath, &existing);
     if (hasExisting) {
         const bool sameIdentity =
-            existing.value(QStringLiteral("day")).toString() == item.value(QStringLiteral("day")).toString() &&
-            existing.value(QStringLiteral("build_id")).toString() == item.value(QStringLiteral("build_id")).toString() &&
-            existing.value(QStringLiteral("delivery")).toString() == item.value(QStringLiteral("delivery")).toString();
+            existing.value(QStringLiteral("day")).toString() == tier1Item.value(QStringLiteral("day")).toString() &&
+            existing.value(QStringLiteral("build_id")).toString() == tier1Item.value(QStringLiteral("build_id")).toString() &&
+            existing.value(QStringLiteral("delivery")).toString() == tier1Item.value(QStringLiteral("delivery")).toString();
         if (!sameIdentity) {
             QMutexLocker lk(&mMutex);
             mStats.conflicts += 1;
@@ -569,8 +661,10 @@ void AiStandaloneQualityMonitor::submit(const QJsonObject &item)
         }
         if (oldRev == rev) {
             const bool sameOutcome =
-                existing.value(QStringLiteral("rating")).toString() == item.value(QStringLiteral("rating")).toString() &&
-                existing.value(QStringLiteral("reason")).toString() == item.value(QStringLiteral("reason")).toString();
+                existing.value(QStringLiteral("rating")).toString() == tier1Item.value(QStringLiteral("rating")).toString() &&
+                existing.value(QStringLiteral("reason")).toString() == tier1Item.value(QStringLiteral("reason")).toString() &&
+                existing.value(QStringLiteral("outcome_signal")).toString(QStringLiteral("none")) ==
+                    tier1Item.value(QStringLiteral("outcome_signal")).toString(QStringLiteral("none"));
             QMutexLocker lk(&mMutex);
             if (sameOutcome) {
                 mStats.duplicates += 1;
@@ -580,6 +674,19 @@ void AiStandaloneQualityMonitor::submit(const QJsonObject &item)
                 finish(false);
             }
             return;
+        }
+        // Preserve initial turn dimensions & non-zero W7 metrics across revision updates (matching fn_ai_quality_feedback_v1)
+        for (const QString &dimKey : allowedOptionalDims()) {
+            if (dimKey == QLatin1String("outcome_signal")) continue;
+            const QString curVal = tier1Item.value(dimKey).toString();
+            if ((curVal.isEmpty() || curVal == QLatin1String("unknown")) && existing.contains(dimKey)) {
+                tier1Item.insert(dimKey, existing.value(dimKey));
+            }
+        }
+        for (const QString &metKey : allowedOptionalIntMetrics()) {
+            if (tier1Item.value(metKey).toInteger(0) <= 0 && existing.value(metKey).toInteger(0) > 0) {
+                tier1Item.insert(metKey, existing.value(metKey));
+            }
         }
     }
 
@@ -598,11 +705,55 @@ void AiStandaloneQualityMonitor::submit(const QJsonObject &item)
         }
     }
 
-    if (!writeJsonObjectAtomic(filePath, item, true)) {
+    if (!writeJsonObjectAtomic(filePath, tier1Item, true)) {
         QMutexLocker lk(&mMutex);
         mStats.ioErrors += 1;
         finish(false);
         return;
+    }
+    const QString incDir = QDir(mDirectory).filePath(QStringLiteral("incidents"));
+    const QString incPath = QDir(incDir).filePath(aid + QStringLiteral(".json"));
+    const QString curRating = tier1Item.value(QStringLiteral("rating")).toString();
+    if (mAllowDetails &&
+        (curRating == QLatin1String("negative") ||
+         (curRating == QLatin1String("unrated") && (hasIncidentDetails || QFileInfo::exists(incPath))))) {
+        if (hasIncidentDetails && !incidentDetails.isEmpty()) {
+            QJsonObject incObj = incidentDetails;
+            incObj.insert(QStringLiteral("answer_id"), aid);
+            incObj.insert(QStringLiteral("day"), tier1Item.value(QStringLiteral("day")));
+            incObj.insert(QStringLiteral("received_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+            incObj.insert(QStringLiteral("revision"), rev);
+            incObj.insert(QStringLiteral("build_id"), tier1Item.value(QStringLiteral("build_id")));
+            incObj.insert(QStringLiteral("aicore_build_id"), tier1Item.value(QStringLiteral("aicore_build_id")));
+            incObj.insert(QStringLiteral("operation_class"), tier1Item.value(QStringLiteral("operation_class")));
+            incObj.insert(QStringLiteral("provider_type"), tier1Item.value(QStringLiteral("provider_type")));
+            incObj.insert(QStringLiteral("runner_type"), tier1Item.value(QStringLiteral("runner_type")));
+            incObj.insert(QStringLiteral("delivery"), tier1Item.value(QStringLiteral("delivery")));
+            incObj.insert(QStringLiteral("verification_status"), tier1Item.value(QStringLiteral("verification_status")));
+            incObj.insert(QStringLiteral("rating"), tier1Item.value(QStringLiteral("rating")));
+            incObj.insert(QStringLiteral("reason"), tier1Item.value(QStringLiteral("reason")));
+            incObj.insert(QStringLiteral("model_tag"), tier1Item.value(QStringLiteral("model_tag")));
+            incObj.insert(QStringLiteral("outcome_signal"), tier1Item.value(QStringLiteral("outcome_signal")));
+            if (incObj.value(QStringLiteral("turn_ms")).toInt(0) <= 0 && tier1Item.contains(QStringLiteral("turn_ms"))) {
+                incObj.insert(QStringLiteral("turn_ms"), tier1Item.value(QStringLiteral("turn_ms")));
+            }
+            if (incObj.value(QStringLiteral("ttft_ms")).toInt(0) <= 0 && tier1Item.contains(QStringLiteral("ttft_ms"))) {
+                incObj.insert(QStringLiteral("ttft_ms"), tier1Item.value(QStringLiteral("ttft_ms")));
+            }
+            if (incObj.value(QStringLiteral("max_gui_stall_ms")).toInt(0) <= 0 && tier1Item.contains(QStringLiteral("max_gui_stall_ms"))) {
+                incObj.insert(QStringLiteral("max_gui_stall_ms"), tier1Item.value(QStringLiteral("max_gui_stall_ms")));
+            }
+            writeJsonObjectAtomic(incPath, incObj, false);
+        } else if (QFileInfo::exists(incPath)) {
+            QJsonObject existingInc;
+            if (readJsonObjectFile(incPath, &existingInc)) {
+                existingInc.insert(QStringLiteral("revision"), rev);
+                existingInc.insert(QStringLiteral("outcome_signal"), tier1Item.value(QStringLiteral("outcome_signal")));
+                writeJsonObjectAtomic(incPath, existingInc, false);
+            }
+        }
+    } else if (QFileInfo::exists(incPath)) {
+        QFile::remove(incPath);
     }
     {
         QMutexLocker lk(&mMutex);
@@ -753,13 +904,16 @@ AiStandaloneQualityDashboard AiStandaloneQualityMonitor::queryDashboard(const Ai
     const QString fBuildA = filter.buildA.trimmed();
     const QString fBuildB = filter.buildB.trimmed();
     const QString fOp = filter.operationClass.trimmed();
+    const QString fModel = filter.modelTag.trimmed();
     const QString fReason = filter.reason.trimmed();
 
     QSet<QString> buildsSet;
     QSet<QString> opsSet;
+    QSet<QString> modelsSet;
     QMap<QString, qint64> opNegAfterSuccess;
-    struct BuildAgg { qint64 total = 0, pos = 0, neg = 0, unrated = 0, negAfter = 0; };
-    QMap<QString, BuildAgg> byBuild;
+    QMap<QString, AiQualityBuildSummary> byBuild;
+    QMap<QString, AiQualityModelSummary> byModel;
+    QMap<QString, AiQualityDailyPoint> dailyMap;
     QMap<QString, qint64> compMap;
     QMap<QString, AiStandaloneComplaintRow> compMeta;
 
@@ -780,27 +934,94 @@ AiStandaloneQualityDashboard AiStandaloneQualityMonitor::queryDashboard(const Ai
         const QString reason = obj.value(QStringLiteral("reason")).toString(QStringLiteral("none"));
         const QString op = obj.value(QStringLiteral("operation_class")).toString(QStringLiteral("unknown"));
         const QString verif = obj.value(QStringLiteral("verification_status")).toString(QStringLiteral("not_applicable"));
+        const QString modelTag = obj.value(QStringLiteral("model_tag")).toString(QStringLiteral("unknown")).trimmed().isEmpty()
+            ? QStringLiteral("unknown")
+            : obj.value(QStringLiteral("model_tag")).toString(QStringLiteral("unknown")).trimmed();
+        const QString provType = obj.value(QStringLiteral("provider_type")).toString(QStringLiteral("unknown"));
+        const QString outcomeSig = obj.value(QStringLiteral("outcome_signal")).toString(QStringLiteral("none"));
+        const qint64 turnMs = obj.value(QStringLiteral("turn_ms")).toInteger(0);
+        const qint64 ttftMs = obj.value(QStringLiteral("ttft_ms")).toInteger(0);
+        const qint64 toolCalls = obj.value(QStringLiteral("tool_calls")).toInteger(0);
+        const qint64 toolErrors = obj.value(QStringLiteral("tool_errors")).toInteger(0);
+        const qint64 maxStallMs = obj.value(QStringLiteral("max_gui_stall_ms")).toInteger(0);
 
         buildsSet.insert(build);
         if (!op.isEmpty()) opsSet.insert(op);
+        if (!modelTag.isEmpty()) modelsSet.insert(modelTag);
+
+        if (!fModel.isEmpty() && modelTag != fModel) continue;
 
         if (verif == QLatin1String("verified")) res.verifiedCount += 1;
         else if (verif == QLatin1String("unverified")) res.unverifiedCount += 1;
         else if (verif == QLatin1String("failed")) res.verificationFailedCount += 1;
 
-        BuildAgg &ba = byBuild[build];
-        ba.total += 1;
-        if (rating == QLatin1String("positive")) ba.pos += 1;
-        else if (rating == QLatin1String("negative")) ba.neg += 1;
-        else ba.unrated += 1;
-        if (rating == QLatin1String("negative") &&
-            (delivery == QLatin1String("answer") || delivery == QLatin1String("verified_delivery"))) {
-            ba.negAfter += 1;
+        const bool isSuccess = (delivery == QLatin1String("answer") || delivery == QLatin1String("verified_delivery"));
+        const bool isFileOp = (!op.isEmpty() && op != QLatin1String("chat_only") && op != QLatin1String("unknown"));
+        AiQualityBuildSummary &ba = byBuild[build];
+        ba.buildId = build;
+        ba.totalAnswers += 1;
+        if (isFileOp) {
+            ba.fileDeliveries += 1;
+            if (verif == QLatin1String("verified") || delivery == QLatin1String("verified_delivery")) {
+                ba.verifiedDeliveries += 1;
+            }
+        }
+        if (rating == QLatin1String("positive")) {
+            ba.positiveAnswers += 1;
+            ba.ratedAnswers += 1;
+        } else if (rating == QLatin1String("negative")) {
+            ba.negativeAnswers += 1;
+            ba.ratedAnswers += 1;
+            if (isSuccess) ba.negativeAfterSuccess += 1;
+        } else {
+            ba.unratedAnswers += 1;
         }
 
         if (!fBuildA.isEmpty() && build != fBuildA) continue;
         if (!fOp.isEmpty() && op != fOp) continue;
         if (!fReason.isEmpty() && reason != fReason) continue;
+
+        AiQualityModelSummary &ms = byModel[modelTag];
+        ms.modelTag = modelTag;
+        if (ms.providerType.isEmpty() || ms.providerType == QLatin1String("unknown")) {
+            ms.providerType = provType;
+        }
+        ms.totalAnswers += 1;
+        if (rating == QLatin1String("positive")) {
+            ms.positiveAnswers += 1;
+            ms.ratedAnswers += 1;
+        } else if (rating == QLatin1String("negative")) {
+            ms.negativeAnswers += 1;
+            ms.ratedAnswers += 1;
+            if (isSuccess) ms.negativeAfterSuccess += 1;
+        } else {
+            ms.unratedAnswers += 1;
+        }
+        if (verif == QLatin1String("verified") || delivery == QLatin1String("verified_delivery")) {
+            ms.verifiedAnswers += 1;
+        }
+        if (outcomeSig == QLatin1String("plan_staged")
+            || outcomeSig == QLatin1String("plan_approved")
+            || outcomeSig == QLatin1String("plan_discarded")
+            || outcomeSig == QLatin1String("plan_abandoned")) {
+            ms.plansStaged += 1;
+        }
+        if (outcomeSig == QLatin1String("plan_approved")) ms.plansApproved += 1;
+        else if (outcomeSig == QLatin1String("plan_discarded")) ms.plansDiscarded += 1;
+        else if (outcomeSig == QLatin1String("plan_abandoned")) ms.plansAbandoned += 1;
+        else if (outcomeSig == QLatin1String("artifact_opened")) ms.artifactsOpened += 1;
+        else if (outcomeSig == QLatin1String("turn_undone")) ms.turnsUndone += 1;
+        if (turnMs > 0) {
+            ms.timedAnswers += 1;
+            ms.sumTurnMs += turnMs;
+        }
+        if (ttftMs > 0) {
+            ms.ttftAnswers += 1;
+            ms.sumTtftMs += ttftMs;
+        }
+        ms.toolCalls += toolCalls;
+        ms.toolErrors += toolErrors;
+        ms.peakGuiStallMs = qMax(ms.peakGuiStallMs, maxStallMs);
 
         res.totalAnswers += 1;
         if (delivery == QLatin1String("error")) res.deliveryErrors += 1;
@@ -808,14 +1029,24 @@ AiStandaloneQualityDashboard AiStandaloneQualityMonitor::queryDashboard(const Ai
         else if (rating == QLatin1String("negative")) res.negativeAnswers += 1;
         else res.unratedAnswers += 1;
 
-        const bool isSuccess = (delivery == QLatin1String("answer") || delivery == QLatin1String("verified_delivery"));
+        const QString dayKey = day.toString(Qt::ISODate);
+        AiQualityDailyPoint &dp = dailyMap[dayKey];
+        dp.dayUtc = dayKey;
+        if (rating == QLatin1String("positive")) dp.positive += 1;
+        else if (rating == QLatin1String("negative")) {
+            if (isSuccess) dp.negativeAfterSuccess += 1;
+            else dp.negativeOther += 1;
+        } else {
+            dp.unrated += 1;
+        }
+
         if (rating == QLatin1String("negative") && isSuccess) {
             res.negativeAfterSuccess += 1;
             opNegAfterSuccess[op] += 1;
-            const QString ckey = QStringList{day.toString(Qt::ISODate), build, delivery, op, verif, reason}.join(QLatin1Char('|'));
+            const QString ckey = QStringList{dayKey, build, delivery, op, verif, reason}.join(QLatin1Char('|'));
             compMap[ckey] += 1;
             AiStandaloneComplaintRow row;
-            row.dayUtc = day.toString(Qt::ISODate);
+            row.dayUtc = dayKey;
             row.buildId = build;
             row.delivery = delivery;
             row.operationClass = op;
@@ -832,6 +1063,14 @@ AiStandaloneQualityDashboard AiStandaloneQualityMonitor::queryDashboard(const Ai
     res.observedBuilds.sort();
     res.observedOperations = opsSet.values();
     res.observedOperations.sort();
+    res.observedModels = modelsSet.values();
+    res.observedModels.sort();
+    res.modelRows = byModel.values();
+    std::sort(res.modelRows.begin(), res.modelRows.end(),
+              [](const AiQualityModelSummary &a, const AiQualityModelSummary &b) {
+                  if (a.totalAnswers != b.totalAnswers) return a.totalAnswers > b.totalAnswers;
+                  return a.modelTag < b.modelTag;
+              });
     if (maxSeenDay.isValid()) {
         res.lastEventUtc = maxSeenDay.toString(Qt::ISODate);
     }
@@ -876,6 +1115,14 @@ AiStandaloneQualityDashboard AiStandaloneQualityMonitor::queryDashboard(const Ai
             }
             if (unit == QLatin1String("turn") || unit == QLatin1String("model_request") || unit == QLatin1String("tool_attempt")) {
                 res.technicalFailed += failed;
+                byBuild[build].technicalErrors += failed;
+            }
+            if (stalls > 0) {
+                const QString dayKey = bday.toString(Qt::ISODate);
+                AiQualityDailyPoint &dp = dailyMap[dayKey];
+                dp.dayUtc = dayKey;
+                dp.guiStalls += stalls;
+                byBuild[build].guiStalls += stalls;
             }
 
             AiStandaloneRuntimeRow r;
@@ -962,17 +1209,101 @@ AiStandaloneQualityDashboard AiStandaloneQualityMonitor::queryDashboard(const Ai
         }
     }
 
-    if (!fBuildA.isEmpty() && !fBuildB.isEmpty()) {
-        const BuildAgg a = byBuild.value(fBuildA);
-        const BuildAgg b = byBuild.value(fBuildB);
-        res.qComparison = tr("%1: %2 · %3: %4.")
-                              .arg(fBuildA, pctOrUnknown(a.neg, a.pos + a.neg),
-                                   fBuildB, pctOrUnknown(b.neg, b.pos + b.neg))
-                          + ((a.pos + a.neg < 10 || b.pos + b.neg < 10) ? tr(" (малая выборка)") : QString());
+    res.dailyPoints = dailyMap.values();
+
+    // Load Tier-2 local incidents (separate folder: mDirectory/incidents/*.json)
+    const QDir incDir(dir.filePath(QStringLiteral("incidents")));
+    if (incDir.exists()) {
+        for (const QFileInfo &fi : incDir.entryInfoList(QStringList{QStringLiteral("*.json")}, QDir::Files)) {
+            if (fi.size() > 524288) continue;
+            QJsonObject o;
+            if (!readJsonObjectFile(fi.absoluteFilePath(), &o)) continue;
+            const QDate day = QDate::fromString(o.value(QStringLiteral("day")).toString(), Qt::ISODate);
+            if (!day.isValid() || day < fromUtc || day > todayUtc) continue;
+            const QString build = o.value(QStringLiteral("build_id")).toString();
+            const QString op = o.value(QStringLiteral("operation_class")).toString();
+            const QString reason = o.value(QStringLiteral("reason")).toString();
+            QString incModelTag = o.value(QStringLiteral("model_tag")).toString().trimmed();
+            if (incModelTag.isEmpty()) {
+                incModelTag = AiQualityReportUtils::sanitizeModelTag(o.value(QStringLiteral("model_id")).toString());
+            }
+            if (!fBuildA.isEmpty() && build != fBuildA) continue;
+            if (!fOp.isEmpty() && op != fOp) continue;
+            if (!fModel.isEmpty() && incModelTag != fModel) continue;
+            if (!fReason.isEmpty() && reason != fReason) continue;
+
+            AiQualityIncidentItem it;
+            it.answerId = o.value(QStringLiteral("answer_id")).toString();
+            it.dayUtc = o.value(QStringLiteral("day")).toString();
+            it.receivedAtUtc = o.value(QStringLiteral("received_at")).toString();
+            it.revision = o.value(QStringLiteral("revision")).toInt(1);
+            it.buildId = build;
+            it.aicoreBuildId = o.value(QStringLiteral("aicore_build_id")).toString();
+            it.operationClass = op;
+            it.providerType = o.value(QStringLiteral("provider_type")).toString();
+            it.runnerType = o.value(QStringLiteral("runner_type")).toString();
+            it.delivery = o.value(QStringLiteral("delivery")).toString();
+            it.verificationStatus = o.value(QStringLiteral("verification_status")).toString();
+            it.rating = o.value(QStringLiteral("rating")).toString();
+            it.reason = reason;
+            it.modelTag = incModelTag;
+            it.outcomeSignal = o.value(QStringLiteral("outcome_signal")).toString(QStringLiteral("none"));
+            it.modelId = o.value(QStringLiteral("model_id")).toString();
+            it.executionMode = o.value(QStringLiteral("execution_mode")).toString();
+            it.reasoningEffort = o.value(QStringLiteral("reasoning_effort")).toString();
+            it.projectId = o.value(QStringLiteral("project_id")).toInt(0);
+            it.plotId = o.value(QStringLiteral("plot_id")).toInt(0);
+            it.fileName = o.value(QStringLiteral("file_name")).toString();
+            it.sessionId = o.value(QStringLiteral("session_id")).toString();
+            it.dlpRedacted = o.value(QStringLiteral("dlp_redacted")).toBool(false);
+            it.userComment = o.value(QStringLiteral("comment")).toString();
+            it.promptExcerpt = o.value(QStringLiteral("prompt_excerpt")).toString();
+            it.answerExcerpt = o.value(QStringLiteral("answer_excerpt")).toString();
+            it.toolTrace = o.value(QStringLiteral("tool_trace")).toArray();
+            it.w7RunId = o.value(QStringLiteral("w7_run_id")).toString();
+            it.turnMs = o.value(QStringLiteral("turn_ms")).toInt(0);
+            it.ttftMs = o.value(QStringLiteral("ttft_ms")).toInt(0);
+            it.promptTokens = o.value(QStringLiteral("prompt_tokens")).toInt(0);
+            it.completionTokens = o.value(QStringLiteral("completion_tokens")).toInt(0);
+            it.compactionCount = o.value(QStringLiteral("compaction_count")).toInt(0);
+            it.maxGuiStallMs = o.value(QStringLiteral("max_gui_stall_ms")).toInt(0);
+            it.diagnosticJson = o.value(QStringLiteral("diagnostic_json")).toObject();
+            res.incidents.append(it);
+        }
+        std::sort(res.incidents.begin(), res.incidents.end(),
+                  [](const AiQualityIncidentItem &a, const AiQualityIncidentItem &b) {
+                      return a.receivedAtUtc > b.receivedAtUtc;
+                  });
+    }
+
+    if (!fBuildB.isEmpty()) {
+        AiQualityBuildSummary sumA = !fBuildA.isEmpty() ? byBuild.value(fBuildA) : AiQualityBuildSummary{};
+        if (fBuildA.isEmpty()) {
+            sumA.buildId = QStringLiteral("Все сборки");
+            for (const auto &v : byBuild) {
+                sumA.totalAnswers += v.totalAnswers;
+                sumA.ratedAnswers += v.ratedAnswers;
+                sumA.positiveAnswers += v.positiveAnswers;
+                sumA.negativeAnswers += v.negativeAnswers;
+                sumA.unratedAnswers += v.unratedAnswers;
+                sumA.negativeAfterSuccess += v.negativeAfterSuccess;
+                sumA.fileDeliveries += v.fileDeliveries;
+                sumA.verifiedDeliveries += v.verifiedDeliveries;
+                sumA.guiStalls += v.guiStalls;
+                sumA.technicalErrors += v.technicalErrors;
+            }
+        }
+        AiQualityBuildSummary sumB = byBuild.value(fBuildB);
+        sumB.buildId = fBuildB;
+        res.buildASummary = sumA;
+        res.buildBSummary = sumB;
+        res.comparisonSummary = AiQualityReportUtils::formatBuildComparison(
+            sumA, sumB, true, &res.comparisonCalloutKind);
+        res.qComparison = res.comparisonSummary;
     } else if (byBuild.size() >= 2) {
         QStringList parts;
         for (auto it = byBuild.cbegin(); it != byBuild.cend(); ++it) {
-            parts << QStringLiteral("%1: %2").arg(it.key(), pctOrUnknown(it.value().neg, it.value().pos + it.value().neg));
+            parts << QStringLiteral("%1: %2").arg(it.key(), pctOrUnknown(it.value().negativeAnswers, it.value().ratedAnswers));
         }
         res.qComparison = tr("По сборкам за %1 дн.: %2.").arg(period).arg(parts.join(QStringLiteral(" · ")));
     } else {
@@ -1006,7 +1337,10 @@ int AiStandaloneQualityMonitor::purgeExpired()
         if (!readJsonObjectFile(fi.absoluteFilePath(), &obj)) continue;
         const QDate day = QDate::fromString(obj.value(QStringLiteral("day")).toString(), Qt::ISODate);
         if (day.isValid() && day < cutoff) {
-            if (QFile::remove(fi.absoluteFilePath())) removed += 1;
+            if (QFile::remove(fi.absoluteFilePath())) {
+                removed += 1;
+                QFile::remove(dir.filePath(QStringLiteral("incidents/") + fi.fileName()));
+            }
         }
     }
 
@@ -1115,6 +1449,26 @@ bool AiStandaloneQualityMonitor::exportReport(const AiStandaloneQualityFilter &f
                 {QStringLiteral("is_anomaly"), r.isAnomaly}
             });
         }
+        QJsonArray models;
+        for (const auto &m : d.modelRows) {
+            models.append(QJsonObject{
+                {QStringLiteral("model_tag"), m.modelTag},
+                {QStringLiteral("provider_type"), m.providerType},
+                {QStringLiteral("total_answers"), m.totalAnswers},
+                {QStringLiteral("positive_answers"), m.positiveAnswers},
+                {QStringLiteral("negative_answers"), m.negativeAnswers},
+                {QStringLiteral("unrated_answers"), m.unratedAnswers},
+                {QStringLiteral("plans_staged"), m.plansStaged},
+                {QStringLiteral("plans_approved"), m.plansApproved},
+                {QStringLiteral("plans_discarded"), m.plansDiscarded},
+                {QStringLiteral("plans_abandoned"), m.plansAbandoned},
+                {QStringLiteral("avg_turn_ms"), m.avgTurnMs()},
+                {QStringLiteral("avg_ttft_ms"), m.avgTtftMs()},
+                {QStringLiteral("tool_calls"), m.toolCalls},
+                {QStringLiteral("tool_errors"), m.toolErrors},
+                {QStringLiteral("peak_gui_stall_ms"), m.peakGuiStallMs}
+            });
+        }
         const QJsonObject root{
             {QStringLiteral("schema_version"), 1},
             {QStringLiteral("mode"), QStringLiteral("standalone_redacted")},
@@ -1137,11 +1491,100 @@ bool AiStandaloneQualityMonitor::exportReport(const AiStandaloneQualityFilter &f
                 {QStringLiteral("dropped"), d.droppedCount},
                 {QStringLiteral("anomalies"), d.anomalyCount}
             }},
+            {QStringLiteral("models"), models},
             {QStringLiteral("complaints"), complaints},
             {QStringLiteral("runtime_rows"), runtime}
         };
         const bool ok = writeJsonObjectAtomic(targetPath, root, false);
         if (!ok && errorOut) *errorOut = tr("Не удалось записать JSON-файл.");
+        return ok;
+    }
+
+    if (format == ExportFormat::HtmlFullIncidents) {
+        AiQualityHtmlReportInput in;
+        in.title = tr("Полный отчёт качества ИИ (AiEngineer Standalone)");
+        in.subtitle = QDir::toNativeSeparators(d.directory);
+        in.generatedUtc = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyy-MM-dd HH:mm UTC"));
+        in.periodDays = filter.periodDays > 0 ? filter.periodDays : 7;
+        in.totalAnswers = d.totalAnswers;
+        in.ratedAnswers = d.ratedAnswers;
+        in.positiveAnswers = d.positiveAnswers;
+        in.negativeAnswers = d.negativeAnswers;
+        in.unratedAnswers = d.unratedAnswers;
+        in.negativeAfterSuccess = d.negativeAfterSuccess;
+        in.smallSample = d.smallSample;
+        in.includeRuntime = true;
+        in.turns = d.turns;
+        in.modelRequests = d.modelRequests;
+        in.toolAttempts = d.toolAttempts;
+        in.technicalFailed = d.technicalFailed;
+        in.guiStalls = d.guiStalls;
+        in.observedGuiMs = d.observedGuiMs;
+        in.anomalyCount = d.anomalyCount;
+        in.comparisonText = d.comparisonSummary;
+        in.dailyPoints = d.dailyPoints;
+        in.models = d.modelRows;
+        for (const auto &r : d.complaintRows) {
+            in.complaints.append({r.dayUtc, r.buildId, r.operationClass, r.delivery,
+                                  r.verificationStatus, r.reason, r.count});
+        }
+        in.includeIncidents = true;
+        in.incidents = d.incidents;
+        QSaveFile f(targetPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            if (errorOut) *errorOut = f.errorString();
+            return false;
+        }
+        const QByteArray bytes = AiQualityReportUtils::buildSelfContainedHtmlReport(in).toUtf8();
+        const bool ok = f.write(bytes) == bytes.size() && f.commit();
+        if (!ok && errorOut) *errorOut = f.errorString();
+        return ok;
+    }
+
+    if (format == ExportFormat::JsonFullIncidents) {
+        QJsonArray arr;
+        for (const auto &it : d.incidents) {
+            arr.append(QJsonObject{
+                {QStringLiteral("answer_id"), it.answerId},
+                {QStringLiteral("day"), it.dayUtc},
+                {QStringLiteral("received_at"), it.receivedAtUtc},
+                {QStringLiteral("revision"), it.revision},
+                {QStringLiteral("build_id"), it.buildId},
+                {QStringLiteral("operation_class"), it.operationClass},
+                {QStringLiteral("delivery"), it.delivery},
+                {QStringLiteral("verification_status"), it.verificationStatus},
+                {QStringLiteral("reason"), it.reason},
+                {QStringLiteral("model_tag"), it.modelTag},
+                {QStringLiteral("outcome_signal"), it.outcomeSignal},
+                {QStringLiteral("model_id"), it.modelId},
+                {QStringLiteral("execution_mode"), it.executionMode},
+                {QStringLiteral("reasoning_effort"), it.reasoningEffort},
+                {QStringLiteral("project_id"), it.projectId},
+                {QStringLiteral("plot_id"), it.plotId},
+                {QStringLiteral("file_name"), it.fileName},
+                {QStringLiteral("dlp_redacted"), it.dlpRedacted},
+                {QStringLiteral("comment"), it.userComment},
+                {QStringLiteral("prompt_excerpt"), it.promptExcerpt},
+                {QStringLiteral("answer_excerpt"), it.answerExcerpt},
+                {QStringLiteral("tool_trace"), it.toolTrace},
+                {QStringLiteral("w7_run_id"), it.w7RunId},
+                {QStringLiteral("turn_ms"), it.turnMs},
+                {QStringLiteral("ttft_ms"), it.ttftMs},
+                {QStringLiteral("prompt_tokens"), it.promptTokens},
+                {QStringLiteral("completion_tokens"), it.completionTokens},
+                {QStringLiteral("compaction_count"), it.compactionCount},
+                {QStringLiteral("max_gui_stall_ms"), it.maxGuiStallMs},
+                {QStringLiteral("diagnostic_json"), it.diagnosticJson}
+            });
+        }
+        const QJsonObject root{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("mode"), QStringLiteral("standalone_full_incidents")},
+            {QStringLiteral("generated_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+            {QStringLiteral("incidents"), arr}
+        };
+        const bool ok = writeJsonObjectAtomic(targetPath, root, false);
+        if (!ok && errorOut) *errorOut = tr("Не удалось записать JSON-файл инцидентов.");
         return ok;
     }
 

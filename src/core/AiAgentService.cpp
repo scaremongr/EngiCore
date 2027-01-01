@@ -349,7 +349,6 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("edit_dwg_attributes"), QStringLiteral("replace_dwg_text"),
             QStringLiteral("fix_dwg_layers"), QStringLiteral("audit_purge_dwg"),
             QStringLiteral("manage_dwg_layer_state"), QStringLiteral("write_workspace_file"),
-            QStringLiteral("run_autocad_script"),
             QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
             QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
             QStringLiteral("wblock_export_dwg"), QStringLiteral("inspect_cad_pattern"),
@@ -382,7 +381,6 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("search_workspace_files"),
             QStringLiteral("manage_project_knowledge"),
             QStringLiteral("write_workspace_file"),
-            QStringLiteral("run_autocad_script"),
             QStringLiteral("manage_dwg_layer_state"),
             QStringLiteral("manage_dwg_plot_style"), QStringLiteral("package_dwg_etransmit"),
             QStringLiteral("manage_dwg_tables"), QStringLiteral("extract_dwg_data"),
@@ -3544,7 +3542,7 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     }
     if (hasAny({"ctb", "stb", "стил печат", "стиль печати", "перья", "перо ", "plot style", "etransmit", "этрансмит",
                 "wblock", "extract_dwg_data", "извлечь данн", "извлечение данн", "data extraction", "штрихов", "pattern",
-                ".lin", ".pat", ".las", ".scr", " scr ", "scr-", "autocad script", "скрипт autocad", "lisp", "таблиц стил", "linetype", "тип линий",
+                ".lin", ".pat", ".las", ".scr", " scr ", "scr-", "autocad script", "скрипт autocad", "autocad", "автокад", "accoreconsole", "core console", "run_autocad_script", ".lsp", "lisp", "таблиц стил", "linetype", "тип линий",
                 "purge", "аудит-очист", "таблицы dwg"})) {
         groups.insert(QStringLiteral("cad_utilities"));
     }

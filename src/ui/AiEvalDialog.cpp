@@ -2220,8 +2220,47 @@ void AiEvalDialog::refreshComparisonView()
         return false;
     };
 
+    struct CandOnlyRow {
+        QString caseId;
+        QString title;
+        QString category;
+        bool skipped = false;
+        bool passed = false;
+        double checkPct = 0.0;
+        qint64 elapsedMs = 0;
+        int steps = 0;
+        qint64 tokens = 0;
+    };
+    QSet<QString> commonCaseIds;
+    for (const auto &d : mLastComparison.caseDeltas) {
+        commonCaseIds.insert(d.caseId);
+    }
+    QList<CandOnlyRow> candOnlyRows;
+    QSet<QString> seenCandOnly;
+    for (const auto &c : candRep.cases) {
+        if (commonCaseIds.contains(c.caseId) || seenCandOnly.contains(c.caseId)) continue;
+        seenCandOnly.insert(c.caseId);
+        CandOnlyRow row;
+        row.caseId = c.caseId;
+        row.title = c.title.isEmpty() ? c.caseId : c.title;
+        row.category = c.category;
+        row.skipped = c.skipped;
+        row.passed = c.passed;
+        row.checkPct = c.checksTotal > 0 ? (100.0 * c.checksPassed / c.checksTotal) : (c.passed ? 100.0 : 0.0);
+        row.elapsedMs = c.elapsedMs;
+        row.steps = c.stepsCount;
+        row.tokens = qint64(c.promptTokens) + qint64(c.completionTokens);
+        candOnlyRows.append(row);
+    }
+    if (mLastComparison.commonCasesCount == 0 && !candOnlyRows.isEmpty()) {
+        mCompareSummaryLabel->setText(
+            mCompareSummaryLabel->text() +
+            tr(" <i>(нет общих кейсов с выбранной базой — показаны все %1 кейсов выбранного прогона)</i>")
+                .arg(candOnlyRows.size()));
+    }
+
     const QSignalBlocker blk(mCompareTable);
-    mCompareTable->setRowCount(mLastComparison.caseDeltas.size());
+    mCompareTable->setRowCount(mLastComparison.caseDeltas.size() + candOnlyRows.size());
     int initialVisualRow = -1;
     for (int i = 0; i < mLastComparison.caseDeltas.size(); ++i) {
         const auto &d = mLastComparison.caseDeltas[i];
@@ -2253,6 +2292,35 @@ void AiEvalDialog::refreshComparisonView()
         if (initialVisualRow < 0 &&
             (hasPngArtifactForCase(candRep, d.caseId) || hasPngArtifactForCase(baseRep, d.caseId))) {
             initialVisualRow = i;
+        }
+    }
+    const int baseOffset = mLastComparison.caseDeltas.size();
+    for (int j = 0; j < candOnlyRows.size(); ++j) {
+        const int row = baseOffset + j;
+        const auto &r = candOnlyRows[j];
+        const QString statusStr = r.skipped
+            ? tr("SKIP")
+            : QStringLiteral("%1 (%2%)").arg(r.passed ? tr("PASS") : tr("FAIL"))
+                                        .arg(QString::number(r.checkPct, 'f', 0));
+        const QString deltaStr = r.skipped
+            ? tr("⏭ SKIP")
+            : (r.passed ? tr("🆕 нет в базе · ✅") : tr("🆕 нет в базе · ❌"));
+
+        auto *caseItem = new QTableWidgetItem(r.title);
+        caseItem->setData(Qt::UserRole, r.caseId);
+        caseItem->setToolTip(r.caseId);
+        mCompareTable->setItem(row, 0, caseItem);
+        mCompareTable->setItem(row, 1, new QTableWidgetItem(r.category));
+        mCompareTable->setItem(row, 2, new QTableWidgetItem(statusStr));
+        mCompareTable->setItem(row, 3, new QTableWidgetItem(QStringLiteral("—")));
+        mCompareTable->setItem(row, 4, new QTableWidgetItem(deltaStr));
+        mCompareTable->setItem(row, 5, new QTableWidgetItem(QStringLiteral("%1 / —").arg(formatDurationSec(r.elapsedMs))));
+        mCompareTable->setItem(row, 6, new QTableWidgetItem(QStringLiteral("—")));
+        mCompareTable->setItem(row, 7, new QTableWidgetItem(QStringLiteral("%1 / —").arg(r.steps)));
+        mCompareTable->setItem(row, 8, new QTableWidgetItem(QStringLiteral("%1 / —").arg(r.tokens)));
+
+        if (initialVisualRow < 0 && hasPngArtifactForCase(candRep, r.caseId)) {
+            initialVisualRow = row;
         }
     }
     if (mCompareTable->rowCount() > 0) {

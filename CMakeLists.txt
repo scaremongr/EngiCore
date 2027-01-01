@@ -191,6 +191,7 @@ set(AICORE_CORE_HEADERS
     src/core/AiPrivacyShield.h
     src/core/AiReconciliationEngine.h
     src/core/AiSchedulerManager.h
+    src/core/AiQualityReportUtils.h
     src/core/AiRuntimeTelemetry.h
     src/core/AiSessionDeliverables.h
     src/core/AiSessionStore.h
@@ -333,6 +334,7 @@ set(AICORE_CORE_SOURCES
     src/core/AiPrivacyShield.cpp
     src/core/AiReconciliationEngine.cpp
     src/core/AiSchedulerManager.cpp
+    src/core/AiQualityReportUtils.cpp
     src/core/AiRuntimeTelemetry.cpp
     src/core/AiSessionDeliverables.cpp
     src/core/AiSessionStore.cpp
@@ -395,6 +397,8 @@ if(AICORE_BUILD_UI)
         src/ui/AiCoreUi_global.h
         src/ui/AiAgentTelemetryBar.h
         src/ui/AiQualityBar.h
+        src/ui/AiQualityObserver.h
+        src/ui/AiQualityTrendChartWidget.h
         src/ui/AiArtifactPreviewPane.h
         src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
@@ -422,6 +426,8 @@ if(AICORE_BUILD_UI)
     set(AICORE_UI_SOURCES
         src/ui/AiAgentTelemetryBar.cpp
         src/ui/AiQualityBar.cpp
+        src/ui/AiQualityObserver.cpp
+        src/ui/AiQualityTrendChartWidget.cpp
         src/ui/AiArtifactPreviewPane.cpp
         src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp

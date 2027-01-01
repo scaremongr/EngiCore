@@ -89,6 +89,15 @@ public:
                            qint64 checkedAtUtcMs = 0);
     void registerDependency(const QString &derivedTargetKey,
                             const QString &upstreamTargetKey);
+    void clearDependenciesFor(const QString &derivedTargetKey);
+    /// Classifies tool inputs for a newly written target:
+    /// - Single-source same-format copy-on-write evolution (e.g. A.dwg -> A_geom_1.dwg) records lineage
+    ///   supersession and heals any prior non-destructive failed mutation attempt on A.dwg.
+    /// - Cross-format projection or multi-source assembly (e.g. A.dwg -> A.pdf, [p1.pdf, p2.pdf] -> booklet.pdf)
+    ///   replaces A.pdf's current-revision dependencies so rebuilding A.pdf drops obsolete upstream bindings.
+    void recordArtifactInputs(const QString &targetKey,
+                              const QStringList &inputTargetKeys,
+                              bool isMultiSourceAssembly = false);
     void markStale(const QString &targetKey, const QString &reason);
     void refreshStaleness();
 
@@ -123,10 +132,15 @@ public:
 
 private:
     QMap<QString, AiTargetVerificationRecord> mByTarget;
+    QMap<QString, AiTargetVerificationRecord> mLastVerifiedByTarget;
     QList<AiTargetVerificationRecord> mSupersededFailures;
     QMap<QString, QStringList> mDependencies;
     QMap<QString, QString> mUpstreamShaAtBind;
     QMap<QString, qint64> mDerivedMtimeAtBind;
+    QMap<QString, qint64> mDerivedBindSeq;
+    QMap<QString, QString> mSupersededBySuccessor;
+    QMap<QString, qint64> mSuccessorCreatedSeq;
+    qint64 mMutationSeq = 0;
 };
 
 /// Mandatory post-edit verification gate enforcing real SHA-256 and domain inspection
@@ -156,7 +170,8 @@ public:
                                             const QJsonObject &rawToolResult);
 
     static QStringList extractUpstreamDependencyPaths(const QString &targetKey,
-                                                      const QJsonObject &normArgs);
+                                                      const QJsonObject &normArgs,
+                                                      bool *isCollectionAssemblyOut = nullptr);
 
     /// Unified per-target/revision delivery assessment shared by UI, Core, and Eval.
     /// Separates file existence & hash, effective edit confirmation, domain validation, and publication.

@@ -60,7 +60,10 @@ enum class AiIcon {
     Minus,
     Cube,
     Columns,
-    Diff
+    Diff,
+    MoreHorizontal,
+    Settings,
+    Paperclip
 };
 
 struct AiDialogPalette {

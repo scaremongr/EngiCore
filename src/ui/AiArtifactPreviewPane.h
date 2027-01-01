@@ -16,11 +16,14 @@
 #include <QTemporaryDir>
 #include <QWidget>
 
+class AiChatDockWidget;
 class AiIfc3dViewerWidget;
+class QCloseEvent;
 class QComboBox;
 class QFileSystemWatcher;
 class QLabel;
 class QLineEdit;
+class QShortcut;
 class QSpinBox;
 class QStackedWidget;
 class QTabBar;
@@ -56,6 +59,7 @@ public:
     static bool canPreview(const QString &filePath);
 
     void showFile(const QString &filePath);
+    void clearPreview();
     void refreshNow();
     QString currentFilePath() const { return mPath; }
     Kind currentKind() const { return mKind; }
@@ -164,6 +168,48 @@ private:
     PreviewCanvas *mCanvas = nullptr;
     QTextBrowser *mBrowser = nullptr;
     AiIfc3dViewerWidget *mViewer = nullptr;
+};
+
+/// Separate non-modal top-level window hosting AiArtifactPreviewPane beside the chat window.
+/// Never resizes or shifts the chat window when artifacts open, update, or close, and cleanly
+/// clears & hides itself when switching to a new/empty session.
+class AICOREUI_EXPORT AiArtifactPreviewWindow : public QWidget
+{
+    Q_OBJECT
+public:
+    explicit AiArtifactPreviewWindow(QWidget *anchorChatWindow,
+                                     AiChatDockWidget *dock,
+                                     QWidget *parent = nullptr);
+    ~AiArtifactPreviewWindow() override;
+
+    AiArtifactPreviewPane *previewPane() const { return mPane; }
+    AiArtifactPreviewPane *ensurePreviewPane();
+
+    void setPreviewVisible(bool visible, bool activate = true);
+    void allowRealCloseAndClose();
+    void saveWindowGeometry() const;
+    void applyTheme(bool dark);
+
+protected:
+    void closeEvent(QCloseEvent *ev) override;
+    void showEvent(QShowEvent *ev) override;
+
+private:
+    void restoreOrPlaceInitialGeometry();
+    void ensureOnScreen();
+    void updateWindowTitle();
+
+    QPointer<QWidget> mAnchorWindow;
+    QPointer<AiChatDockWidget> mDock;
+    QPointer<AiArtifactPreviewPane> mPane;
+    QShortcut *mShortcutOnAnchor = nullptr;
+    QShortcut *mShortcutOnSelf = nullptr;
+    QList<QPair<QString, QString>> mLastPreviewableFiles;
+    QString mTrackedSessionId;
+    bool mPreviewDismissed = false;
+    bool mAllowRealClose = false;
+    bool mHasSavedGeometry = false;
+    bool mEverShown = false;
 };
 
 #endif // AIARTIFACTPREVIEWPANE_H

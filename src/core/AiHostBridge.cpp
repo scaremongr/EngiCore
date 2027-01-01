@@ -700,10 +700,22 @@ void IAiHostBridge::incrementSharedPromptUsage(qint64 promptId) const
 
 // ── AiHostRegistry ─────────────────────────────────────────────────────────
 
+namespace {
+StandaloneDefaultHost *defaultStandaloneHost()
+{
+    static StandaloneDefaultHost sDefaultHost;
+    return &sDefaultHost;
+}
+} // namespace
+
 void AiHostRegistry::setHost(IAiHostBridge *host)
 {
+    IAiHostBridge *normalized = (host == defaultStandaloneHost()) ? nullptr : host;
     QWriteLocker wl(&registryLock());
-    gExplicitHost = host;
+    if (gExplicitHost == normalized) {
+        return;
+    }
+    gExplicitHost = normalized;
     bumpGeneration();
 }
 
@@ -723,8 +735,7 @@ IAiHostBridge *AiHostRegistry::host()
             return gExplicitHost;
         }
         if (!gDefaultHostFactory) {
-            static StandaloneDefaultHost sDefaultHost;
-            return &sDefaultHost;
+            return defaultStandaloneHost();
         }
         if (gFactoryHostInstance) {
             return gFactoryHostInstance;
@@ -743,8 +754,7 @@ IAiHostBridge *AiHostRegistry::host()
             return gFactoryHostInstance;
         }
     }
-    static StandaloneDefaultHost sDefaultHost;
-    return &sDefaultHost;
+    return defaultStandaloneHost();
 }
 
 bool AiHostRegistry::hasCustomHost()

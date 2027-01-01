@@ -10,8 +10,10 @@
 
 #include <QBuffer>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -1646,6 +1648,8 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
             "  (if (not (vl-string-search \"%1\" sp)) (vla-put-SupportPath files (strcat \"%1;\" sp)))\n"
             "  (setq ps (vla-get-PrinterStyleSheetPath files))\n"
             "  (if (not (vl-string-search \"%1\" ps)) (vla-put-PrinterStyleSheetPath files (strcat \"%1;\" ps)))\n"
+            "  (setq pc (vla-get-PrinterConfigPath files))\n"
+            "  (if (not (vl-string-search \"%1\" pc)) (vla-put-PrinterConfigPath files (strcat \"%1;\" pc)))\n"
             "))\n").arg(supEsc) + lispCode;
         if (!inputDwg.isEmpty() && QFileInfo::exists(inputDwg)) {
             const QString candCopy = QDir(supportDir).filePath(
@@ -4281,6 +4285,45 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         return makeError(QStringLiteral("Операция остановлена пользователем."));
     }
 
+    if (args.value(QStringLiteral("auto_sheet")).toBool(false)) {
+        const QString stageSheetPath = tempDir + QStringLiteral("dwg_mod_sheet_%1.%2").arg(uid, ext);
+        QJsonObject sheetReq{
+            {QStringLiteral("op"), QStringLiteral("auto_dimension_drawing")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(stagePath)},
+            {QStringLiteral("output_path"), QDir::toNativeSeparators(stageSheetPath)},
+            {QStringLiteral("auto_sheet"), true},
+            {QStringLiteral("add_dimensions"), false}
+        };
+        for (const QString &k : {QStringLiteral("scale"), QStringLiteral("sheet"), QStringLiteral("format"),
+                                 QStringLiteral("orientation"), QStringLiteral("allow_proxy_save")}) {
+            if (args.contains(k)) sheetReq.insert(k, args.value(k));
+        }
+        forwardBoundaryArgsToDwgCore(args, sheetReq);
+        const QJsonObject sheetResp = runDwgCore(sheetReq, 75000);
+        if (sheetResp.value(QStringLiteral("ok")).toBool(false) &&
+            QFileInfo::exists(stageSheetPath) && QFileInfo(stageSheetPath).size() > 0) {
+            QFile::remove(stagePath);
+            if (QFile::rename(stageSheetPath, stagePath) ||
+                (QFile::copy(stageSheetPath, stagePath) && QFile::remove(stageSheetPath))) {
+                const QJsonObject sRes = sheetResp.value(QStringLiteral("result")).toObject();
+                finalResult.insert(QStringLiteral("auto_sheet_applied"), true);
+                for (const QString &k : {QStringLiteral("auto_sheet_created"), QStringLiteral("sheet_layout"),
+                                         QStringLiteral("viewport_scale")}) {
+                    if (sRes.contains(k)) finalResult.insert(k, sRes.value(k));
+                }
+            } else {
+                QFile::remove(stageSheetPath);
+                finalResult.insert(QStringLiteral("auto_sheet_warning"),
+                                   QStringLiteral("Не удалось заменить временный DWG результатом auto_sheet."));
+            }
+        } else {
+            QFile::remove(stageSheetPath);
+            finalResult.insert(QStringLiteral("auto_sheet_warning"),
+                               sheetResp.value(QStringLiteral("error")).toString(
+                                   QStringLiteral("auto_sheet завершился без обновления листа.")));
+        }
+    }
+
     QString resolvedPreviewLayout = args.value(QStringLiteral("preview_layout")).toString().trimmed();
     if (resolvedPreviewLayout.isEmpty()) {
         resolvedPreviewLayout = finalResult.value(QStringLiteral("changed_layout")).toString().trimmed();
@@ -5547,6 +5590,386 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     }
     const QString contactPng = outDir + QStringLiteral("/album_contact.png");
 
+    // Optional AutoCAD Core Console PDF plotting path (explicit use_autocad_plot=true)
+    if (args.value(QStringLiteral("use_autocad_plot")).toBool(false)) {
+        const QString acExe = findAcCoreConsole(args.value(QStringLiteral("autocad_console_path")).toString().trimmed());
+        if (acExe.isEmpty()) {
+            cleanupTemps();
+            return makeError(QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК. "
+                                            "Отключите use_autocad_plot для печати встроенным ядром AiDwgCore."));
+        }
+        if (resolvedDrawings.isEmpty() && !inputDir.isEmpty() && QDir(inputDir).exists()) {
+            const bool recursive = args.value(QStringLiteral("recursive")).toBool(false);
+            QStringList readRoots;
+            for (const QJsonValue &rv : args.value(QStringLiteral("_allowed_folders")).toArray()) {
+                const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(rv.toString(), false);
+                if (!c.isEmpty()) readRoots.append(c);
+            }
+            const QString accessMode = args.value(QStringLiteral("_access_mode")).toString();
+            const bool enforceRoots = accessMode.startsWith(QLatin1String("Interactive")) && !readRoots.isEmpty();
+            QDirIterator it(inputDir, {QStringLiteral("*.dwg"), QStringLiteral("*.dxf")},
+                            QDir::Files, recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
+            while (it.hasNext()) {
+                const QString fp = it.next();
+                if (enforceRoots) {
+                    const QString c = AiFileBoundaryPolicy::resolveCanonicalPath(fp, false);
+                    if (c.isEmpty() || !AiFileBoundaryPolicy::isCanonicalPathInsideRoots(c, readRoots)) continue;
+                }
+                resolvedDrawings.append(QJsonObject{{QStringLiteral("file_path"), QDir::toNativeSeparators(fp)}});
+            }
+        }
+        if (resolvedDrawings.isEmpty()) {
+            cleanupTemps();
+            return makeError(QStringLiteral("Не найдено ни одного DWG/DXF для печати через AutoCAD Core Console."));
+        }
+
+        QString primarySupportDir;
+        for (const QJsonValue &sv : albumSupportDirs) {
+            const QString sd = sv.toString().trimmed();
+            if (!sd.isEmpty() && QDir(sd).exists()) {
+                primarySupportDir = sd;
+                break;
+            }
+        }
+
+        struct PaperPair { QString en; QString ru; };
+        auto mapPaperSize = [](const QString &fmt) -> PaperPair {
+            const QString f = fmt.trimmed().toUpper();
+            if (f.startsWith(QLatin1String("A4"))) {
+                return {QStringLiteral("ISO full bleed A4 (297.00 x 210.00 MM)"),
+                        QStringLiteral("ISO без полей A4 (297.00 x 210.00 мм)")};
+            }
+            if (f.startsWith(QLatin1String("A2"))) {
+                return {QStringLiteral("ISO full bleed A2 (594.00 x 420.00 MM)"),
+                        QStringLiteral("ISO без полей A2 (594.00 x 420.00 мм)")};
+            }
+            if (f.startsWith(QLatin1String("A1"))) {
+                return {QStringLiteral("ISO full bleed A1 (841.00 x 594.00 MM)"),
+                        QStringLiteral("ISO без полей A1 (841.00 x 594.00 мм)")};
+            }
+            if (f.startsWith(QLatin1String("A0"))) {
+                return {QStringLiteral("ISO full bleed A0 (1189.00 x 841.00 MM)"),
+                        QStringLiteral("ISO без полей A0 (1189.00 x 841.00 мм)")};
+            }
+            return {QStringLiteral("ISO full bleed A3 (420.00 x 297.00 MM)"),
+                    QStringLiteral("ISO без полей A3 (420.00 x 297.00 мм)")};
+        };
+        const PaperPair defaultPaper = mapPaperSize(args.value(QStringLiteral("paper_format")).toString());
+        const bool skipEmptyLayouts = args.value(QStringLiteral("skip_empty_layouts")).toBool(true);
+        QString defaultCtb = QStringLiteral(".");
+        const QString plotStylePath = args.contains(QStringLiteral("plot_style_path"))
+            ? resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")).trimmed()
+            : QString();
+        const QString plotStyleName = args.value(QStringLiteral("plot_style")).toString().trimmed().toLower();
+        if (!plotStylePath.isEmpty() && QFileInfo::exists(plotStylePath)) {
+            defaultCtb = QDir::fromNativeSeparators(QFileInfo(plotStylePath).absoluteFilePath());
+        } else if (plotStyleName == QLatin1String("monochrome") || plotStyleName == QLatin1String("mono")) {
+            defaultCtb = QStringLiteral("monochrome.ctb");
+        } else if (plotStyleName == QLatin1String("color") || plotStyleName == QLatin1String("none")) {
+            defaultCtb = QStringLiteral(".");
+        }
+
+        QStringList topLayouts;
+        for (const QJsonValue &lv : args.value(QStringLiteral("layouts")).toArray()) {
+            const QString ln = lv.toString().trimmed();
+            if (!ln.isEmpty()) topLayouts.append(ln);
+        }
+
+        QJsonArray plottedPdfs;
+        QString lastAcLog, lastAcErr;
+        for (int di = 0; di < resolvedDrawings.size(); ++di) {
+            const QJsonObject d = resolvedDrawings.at(di).toObject();
+            const QString srcPath = d.value(QStringLiteral("file_path")).toString().trimmed();
+            if (srcPath.isEmpty() || !QFileInfo::exists(srcPath)) continue;
+
+            const PaperPair paper = d.value(QStringLiteral("paper_format")).toString().trimmed().isEmpty()
+                ? defaultPaper
+                : mapPaperSize(d.value(QStringLiteral("paper_format")).toString());
+            QString ctb = defaultCtb;
+            const QString dCtbPath = d.value(QStringLiteral("plot_style_path")).toString().trimmed();
+            if (!dCtbPath.isEmpty() && QFileInfo::exists(dCtbPath)) {
+                ctb = QDir::fromNativeSeparators(QFileInfo(dCtbPath).absoluteFilePath());
+            } else if (d.value(QStringLiteral("plot_style")).toString().trimmed().compare(QLatin1String("monochrome"), Qt::CaseInsensitive) == 0) {
+                ctb = QStringLiteral("monochrome.ctb");
+            }
+
+            QStringList reqLayouts = topLayouts;
+            const QString dLay = d.value(QStringLiteral("layout")).toString().trimmed();
+            if (!dLay.isEmpty()) {
+                reqLayouts = QStringList{dLay};
+            }
+            QString reqLayoutsLisp = QStringLiteral("nil");
+            if (!reqLayouts.isEmpty()) {
+                QStringList quoted;
+                for (const QString &ln : reqLayouts) {
+                    quoted.append(QStringLiteral("\"%1\"").arg(lispEscape(ln)));
+                }
+                reqLayoutsLisp = QStringLiteral("(list %1)").arg(quoted.join(QLatin1Char(' ')));
+            }
+
+            const QString manifestPath = QDir::fromNativeSeparators(
+                QDir(outDir).filePath(QStringLiteral("acad_manifest_%1.txt").arg(di)));
+            QFile::remove(manifestPath);
+            const QString pdfPrefix = QDir::fromNativeSeparators(
+                QDir(outDir).filePath(QStringLiteral("acad_d%1_").arg(di)));
+
+            const QString plotLisp = QStringLiteral(
+                "(defun vp_run_plot_cmd (outpdf paper ctb)\n"
+                "  (if (= (getvar \"TILEMODE\") 1)\n"
+                "    (vl-catch-all-apply (function (lambda () (command \"_.-PLOT\" \"_Yes\" \"\" \"DWG To PDF.pc3\" paper \"_Millimeters\" \"_Landscape\" \"_No\" \"_Extents\" \"_Fit\" \"_Center\" \"_Yes\" ctb \"_Yes\" \"\" outpdf \"_No\" \"_Yes\"))) nil)\n"
+                "    (vl-catch-all-apply (function (lambda () (command \"_.-PLOT\" \"_Yes\" \"\" \"DWG To PDF.pc3\" paper \"_Millimeters\" \"_Landscape\" \"_No\" \"_Extents\" \"_Fit\" \"_Center\" \"_Yes\" ctb \"_Yes\" \"_No\" \"_No\" \"_No\" outpdf \"_No\" \"_Yes\"))) nil))\n"
+                "  (if (> (getvar \"CMDACTIVE\") 0) (command))\n"
+                ")\n"
+                "(defun vp_plot_one (lay outpdf paper_en paper_ru ctb manifest / mf paper)\n"
+                "  (if (and outpdf (> (strlen outpdf) 0))\n"
+                "    (progn\n"
+                "      (if (findfile outpdf) (vl-file-delete outpdf))\n"
+                "      (if (= (strcase lay) \"MODEL\")\n"
+                "        (vl-catch-all-apply 'setvar (list \"TILEMODE\" 1))\n"
+                "        (vl-catch-all-apply 'setvar (list \"CTAB\" lay)))\n"
+                "      (setq paper (if (wcmatch (strcase (getvar \"LOCALE\")) \"RU*\") paper_ru paper_en))\n"
+                "      (vp_run_plot_cmd outpdf paper ctb)\n"
+                "      (if (not (findfile outpdf))\n"
+                "        (vp_run_plot_cmd outpdf \"\" ctb))\n"
+                "      (if (findfile outpdf)\n"
+                "        (progn\n"
+                "          (setq mf (open manifest \"a\"))\n"
+                "          (if mf (progn (write-line (strcat lay \"\\t\" outpdf) mf) (close mf)))))\n"
+                "    )\n"
+                "  )\n"
+                ")\n"
+                "(defun vp_get_layouts (/ dict out item ename name)\n"
+                "  (setq dict (dictsearch (namedobjdict) \"ACAD_LAYOUT\") out '())\n"
+                "  (if dict\n"
+                "    (foreach item dict\n"
+                "      (if (= (car item) 3)\n"
+                "        (progn\n"
+                "          (setq name (cdr item))\n"
+                "          (if (and name (/= (strcase name) \"MODEL\"))\n"
+                "            (setq out (append out (list name))))))))\n"
+                "  out\n"
+                ")\n"
+                "(defun vp_plot_album_main (req_lays pdf_prefix paper_en paper_ru ctb manifest skip_empty / lays target idx lay ss outpdf)\n"
+                "  (setvar \"CMDECHO\" 0)\n"
+                "  (setvar \"FILEDIA\" 0)\n"
+                "  (setvar \"CMDDIA\" 0)\n"
+                "  (setvar \"BACKGROUNDPLOT\" 0)\n"
+                "  (setq target '())\n"
+                "  (if req_lays\n"
+                "    (setq target req_lays)\n"
+                "    (progn\n"
+                "      (setq lays (vp_get_layouts))\n"
+                "      (foreach lay lays\n"
+                "        (if (= skip_empty 1)\n"
+                "          (progn (setq ss (ssget \"_X\" (list (cons 410 lay)))) (if (and ss (> (sslength ss) 0)) (setq target (append target (list lay)))))\n"
+                "          (setq target (append target (list lay)))))\n"
+                "      (if (null target) (setq target (list \"Model\")))\n"
+                "    ))\n"
+                "  (setq idx 0)\n"
+                "  (foreach lay target\n"
+                "    (setq idx (1+ idx))\n"
+                "    (setq outpdf (strcat pdf_prefix \"p\" (itoa idx) \".pdf\"))\n"
+                "    (vp_plot_one lay outpdf paper_en paper_ru ctb manifest))\n"
+                ")\n"
+                "(vp_plot_album_main %1 \"%2\" \"%3\" \"%4\" \"%5\" \"%6\" %7)\n")
+                .arg(reqLayoutsLisp,
+                     lispEscape(pdfPrefix),
+                     lispEscape(paper.en),
+                     lispEscape(paper.ru),
+                     lispEscape(ctb),
+                     lispEscape(manifestPath))
+                .arg(skipEmptyLayouts ? 1 : 0);
+
+            QString acLog, acErr;
+            (void)runAcCoreScript(acExe, srcPath, plotLisp, QString(), 120000, &acLog, &acErr, true, primarySupportDir);
+            if (!acLog.trimmed().isEmpty()) lastAcLog = acLog;
+            if (!acErr.trimmed().isEmpty()) lastAcErr = acErr;
+
+            QFile mf(manifestPath);
+            if (mf.open(QIODevice::ReadOnly)) {
+                const QByteArray raw = mf.readAll();
+                mf.close();
+                QString txt = QString::fromUtf8(raw);
+                if (txt.contains(QChar(0xFFFD))) txt = QString::fromLocal8Bit(raw);
+                const QString drawLabel = !d.value(QStringLiteral("name")).toString().trimmed().isEmpty()
+                    ? d.value(QStringLiteral("name")).toString().trimmed()
+                    : QFileInfo(srcPath).baseName();
+                for (const QString &line : txt.split(QLatin1Char('\n'))) {
+                    const QString t = line.trimmed();
+                    if (t.isEmpty()) continue;
+                    const int tab = t.indexOf(QLatin1Char('\t'));
+                    const QString layName = (tab >= 0) ? t.left(tab).trimmed() : QStringLiteral("Model");
+                    const QString pdfPath = (tab >= 0) ? t.mid(tab + 1).trimmed() : t;
+                    if (!pdfPath.isEmpty() && QFileInfo::exists(pdfPath) && QFileInfo(pdfPath).size() > 200) {
+                        plottedPdfs.append(QJsonObject{
+                            {QStringLiteral("layout"), layName},
+                            {QStringLiteral("file_path"), QDir::toNativeSeparators(pdfPath)},
+                            {QStringLiteral("label"), QStringLiteral("%1 — %2").arg(drawLabel, layName)}
+                        });
+                    }
+                }
+            }
+            QFile::remove(manifestPath);
+        }
+
+        if (plottedPdfs.isEmpty()) {
+            QStringList tail;
+            for (const QString &ln : lastAcLog.split(QLatin1Char('\n'))) {
+                const QString tl = ln.trimmed();
+                if (!tl.isEmpty()) tail.append(tl.left(200));
+            }
+            while (tail.size() > 8) tail.removeFirst();
+            cleanupTemps();
+            return makeError(QStringLiteral("AutoCAD Core Console не создал PDF-файлы. %1%2")
+                                 .arg(lastAcErr.trimmed().isEmpty() ? QString() : (lastAcErr.trimmed() + QStringLiteral(" ")),
+                                      tail.isEmpty() ? QString() : (QStringLiteral("Вывод консоли:\n") + tail.join(QLatin1Char('\n')))));
+        }
+
+        QString savedPdf;
+        int totalPages = plottedPdfs.size();
+        if (outputMode != QLatin1String("per_layout") && !outPdf.isEmpty()) {
+            QDir().mkpath(QFileInfo(outPdf).absolutePath());
+            if (plottedPdfs.size() == 1) {
+                const QString singleSrc = plottedPdfs.first().toObject().value(QStringLiteral("file_path")).toString();
+                if (QFileInfo(singleSrc).absoluteFilePath().compare(QFileInfo(outPdf).absoluteFilePath(), Qt::CaseInsensitive) == 0) {
+                    savedPdf = outPdf;
+                } else {
+                    QFile inF(singleSrc);
+                    QSaveFile outF(outPdf);
+                    if (inF.open(QIODevice::ReadOnly) && outF.open(QIODevice::WriteOnly)) {
+                        outF.write(inF.readAll());
+                        inF.close();
+                        if (AiFileBoundaryPolicy::commitChecked(outF)) {
+                            savedPdf = outPdf;
+                        }
+                    }
+                }
+            } else {
+                QJsonArray mergeSources;
+                for (const QJsonValue &pv : plottedPdfs) {
+                    const QJsonObject po = pv.toObject();
+                    mergeSources.append(QJsonObject{
+                        {QStringLiteral("file_path"), po.value(QStringLiteral("file_path")).toString()},
+                        {QStringLiteral("label"), po.value(QStringLiteral("label")).toString()}
+                    });
+                }
+                const QJsonObject merged = AiPdfMerger::merge(QJsonObject{
+                    {QStringLiteral("sources"), mergeSources},
+                    {QStringLiteral("output_path"), outPdf},
+                    {QStringLiteral("title"), args.value(QStringLiteral("album_title")).toString(QStringLiteral("Альбом PDF (AutoCAD)"))},
+                    {QStringLiteral("add_bookmarks"), true}
+                });
+                if (merged.value(QStringLiteral("ok")).toBool(false)) {
+                    const QJsonObject mr = merged.value(QStringLiteral("result")).toObject();
+                    savedPdf = mr.value(QStringLiteral("output_path")).toString(outPdf);
+                    totalPages = mr.value(QStringLiteral("total_pages")).toInt(totalPages);
+                }
+            }
+        }
+
+        // Optional visual contact sheet PNG via Qt6Pdf
+        QJsonArray visionImages;
+        QString savedContact;
+        const bool renderContact = args.value(QStringLiteral("render_contact_sheet")).toBool(true);
+        const QString pdfForPreview = !savedPdf.isEmpty()
+            ? savedPdf
+            : plottedPdfs.first().toObject().value(QStringLiteral("file_path")).toString();
+        if (renderContact && !pdfForPreview.isEmpty() && QFileInfo::exists(pdfForPreview)) {
+#ifdef _DEBUG
+            const QString pdfDll = QStringLiteral("Qt6Pdfd");
+#else
+            const QString pdfDll = QStringLiteral("Qt6Pdf");
+#endif
+            QLibrary pdfLib(pdfDll);
+            if (pdfLib.load()) {
+                QPdfDocument pdf;
+                if (pdf.load(pdfForPreview) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
+                    totalPages = pdf.pageCount();
+                    const int showPages = qMin(pdf.pageCount(), 4);
+                    if (showPages == 1) {
+                        QSizeF pt = pdf.pagePointSize(0);
+                        if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
+                        const double sc = 1600.0 / qMax(pt.width(), pt.height());
+                        const QImage img = compositeWhite(pdf.render(0, QSize(qMax(120, int(pt.width() * sc)),
+                                                                              qMax(120, int(pt.height() * sc)))));
+                        if (!img.isNull() && img.save(contactPng, "PNG")) savedContact = contactPng;
+                    } else {
+                        const int cols = 2;
+                        const int rows = (showPages + 1) / 2;
+                        const int cellW = 820, cellH = 580, pad = 16;
+                        QImage sheet(cols * cellW + (cols + 1) * pad, rows * cellH + (rows + 1) * pad, QImage::Format_RGB32);
+                        sheet.fill(Qt::white);
+                        QPainter p(&sheet);
+                        for (int i = 0; i < showPages; ++i) {
+                            QSizeF pt = pdf.pagePointSize(i);
+                            if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
+                            const double sc = qMin(double(cellW - 8) / pt.width(), double(cellH - 8) / pt.height());
+                            const QImage img = compositeWhite(pdf.render(i, QSize(qMax(80, int(pt.width() * sc)),
+                                                                                  qMax(80, int(pt.height() * sc)))));
+                            const int col = i % cols, row = i / cols;
+                            const int x = pad + col * (cellW + pad) + (cellW - img.width()) / 2;
+                            const int y = pad + row * (cellH + pad) + (cellH - img.height()) / 2;
+                            p.setPen(QColor(210, 214, 220));
+                            p.drawRect(pad + col * (cellW + pad), pad + row * (cellH + pad), cellW, cellH);
+                            p.drawImage(x, y, img);
+                        }
+                        p.end();
+                        if (sheet.save(contactPng, "PNG")) savedContact = contactPng;
+                    }
+                    if (!savedContact.isEmpty() && QFileInfo::exists(savedContact)) {
+                        const QString dataUrl = encodeFileToJpegDataUrl(savedContact, 1800, 86);
+                        if (!dataUrl.isEmpty()) {
+                            visionImages.append(QJsonObject{
+                                {QStringLiteral("label"), QStringLiteral("Контактный лист PDF (AutoCAD, %1 стр.)").arg(totalPages)},
+                                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                                {QStringLiteral("data_url"), dataUrl}
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        QStringList tailLines;
+        for (const QString &ln : lastAcLog.split(QLatin1Char('\n'))) {
+            const QString tl = ln.trimmed();
+            if (!tl.isEmpty()) tailLines.append(tl.left(240));
+        }
+        while (tailLines.size() > 20) tailLines.removeFirst();
+
+        QJsonObject resObj{
+            {QStringLiteral("engine"), QStringLiteral("AutoCAD Core Console (accoreconsole.exe)")},
+            {QStringLiteral("acad_console"), acExe},
+            {QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir)},
+            {QStringLiteral("per_layout_pdfs"), plottedPdfs},
+            {QStringLiteral("total_pages"), totalPages},
+            {QStringLiteral("console_tail"), tailLines.join(QLatin1Char('\n'))}
+        };
+        if (!savedPdf.isEmpty()) {
+            resObj.insert(QStringLiteral("output_pdf"), QDir::toNativeSeparators(savedPdf));
+            resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(savedPdf));
+        }
+        if (!savedContact.isEmpty()) {
+            resObj.insert(QStringLiteral("contact_sheet_png"), QDir::toNativeSeparators(savedContact));
+        }
+        if (!visionImages.isEmpty()) {
+            resObj.insert(QStringLiteral("_vision_images"), visionImages);
+        }
+        if (!savedPdf.isEmpty() && QFileInfo::exists(savedPdf)) {
+            QJsonObject upArgs = args;
+            if (upArgs.value(QStringLiteral("target_project_id")).toInt(0) <= 0 && projectId > 0 &&
+                args.value(QStringLiteral("upload_to_project")).toBool(false)) {
+                upArgs.insert(QStringLiteral("target_project_id"), projectId);
+            }
+            const QJsonObject up = applyOptionalUpload(savedPdf, 0, upArgs);
+            for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+                resObj.insert(it.key(), it.value());
+            }
+        }
+        cleanupTemps();
+        return makeOk(resObj);
+    }
+
     QJsonObject req = args;
     if (!albumSupportDirs.isEmpty()) req.insert(QStringLiteral("support_dirs"), albumSupportDirs);
     if (args.contains(QStringLiteral("plot_style_path"))) req.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
@@ -5802,6 +6225,9 @@ QJsonObject AiDwgEngine::manageDwgLayerState(const QJsonObject &args)
         o.insert(QStringLiteral("ok"), false);
         o.insert(QStringLiteral("error"), message);
         o.insert(QStringLiteral("error_code"), code);
+        if (!extra.isEmpty()) {
+            o.insert(QStringLiteral("result"), extra);
+        }
         return o;
     };
 
@@ -6019,6 +6445,9 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         o.insert(QStringLiteral("ok"), false);
         o.insert(QStringLiteral("error"), message);
         o.insert(QStringLiteral("error_code"), code);
+        if (!extra.isEmpty()) {
+            o.insert(QStringLiteral("result"), extra);
+        }
         return o;
     };
     auto failWithHint = [&](const QString &message, const QJsonObject &extra) {
@@ -6129,7 +6558,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         return failWithHint(QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК (или путь autocad_console_path не существует)."), QJsonObject{});
     }
 
-    const int timeoutSec = qBound(1, args.value(QStringLiteral("timeout_sec")).toInt(120), 600);
+    const int timeoutSec = qBound(1, args.value(QStringLiteral("timeout_sec")).toInt(90), 600);
     const bool keepWorkDir = args.value(QStringLiteral("keep_work_dir")).toBool(false);
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
     const QString workDir = QDir(defaultTempDir()).filePath(QStringLiteral("autocad_script_%1").arg(uid));
@@ -6147,6 +6576,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
 
     // 1. Isolated copy of the input DWG (or template).
     QString inputCopy;
+    QByteArray inputHashBefore;
     const QString inSource = !inAbs.isEmpty() ? inAbs : templateAbs;
     if (!inSource.isEmpty()) {
         QString ext = QFileInfo(inSource).suffix().toLower();
@@ -6154,6 +6584,12 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         inputCopy = QDir(workDir).filePath(QStringLiteral("input_%1.%2").arg(uid, ext));
         if (!QFile::copy(inSource, inputCopy)) {
             return fail(QStringLiteral("input_copy_failed"), QStringLiteral("Не удалось скопировать входной чертёж в изолированную песочницу."));
+        }
+        QFile hf(inputCopy);
+        if (hf.open(QIODevice::ReadOnly)) {
+            QCryptographicHash h(QCryptographicHash::Sha256);
+            h.addData(&hf);
+            inputHashBefore = h.result();
         }
     }
 
@@ -6182,14 +6618,62 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     if (script.trimmed().isEmpty() && !lispPath.isEmpty()) {
         script = QStringLiteral("(load \"{{LISP_FILE}}\")\n");
     }
+    script.replace(QStringLiteral("{{WORK_DIR}}\\"), QStringLiteral("{{WORK_DIR}}/"));
+    if (inSource.isEmpty() && outExt == QLatin1String("dwg")) {
+        const QRegularExpression qsaveCmdRe(QStringLiteral("(?i)\\(\\s*command\\s+\"?_?\\.?QSAVE\"?\\s*\\)"));
+        script.replace(qsaveCmdRe, QStringLiteral("(command \"_.SAVEAS\" \"2018\" \"{{OUTPUT_DWG}}\")"));
+        const QRegularExpression qsaveBareRe(QStringLiteral("(?im)^[ \\t]*_?\\.?QSAVE[ \\t]*$"));
+        script.replace(qsaveBareRe, QStringLiteral("(command \"_.SAVEAS\" \"2018\" \"{{OUTPUT_DWG}}\")"));
+    }
     script.replace(QStringLiteral("{{INPUT_DWG}}"), acadPath(inputCopy));
     script.replace(QStringLiteral("{{INPUT_FILE}}"), acadPath(inputCopy));
     script.replace(QStringLiteral("{{INPUT_PATH}}"), acadPath(inputCopy));
     script.replace(QStringLiteral("{{OUTPUT_DWG}}"), acadPath(workOut));
     script.replace(QStringLiteral("{{OUTPUT_FILE}}"), acadPath(workOut));
+    // Collect companion support directories (fonts, .pc3, .ctb, .fmp) staged by host bridge.
+    QStringList supportDirs;
+    auto addSupportDir = [&](const QString &raw) {
+        const QString s = raw.trimmed();
+        if (s.isEmpty() || !QDir(s).exists()) return;
+        const QString native = QDir::toNativeSeparators(QDir(s).absolutePath());
+        for (const QString &ex : std::as_const(supportDirs)) {
+            if (ex.compare(native, Qt::CaseInsensitive) == 0) return;
+        }
+        supportDirs.append(native);
+    };
+    for (const QJsonValue &sv : args.value(QStringLiteral("support_dirs")).toArray()) {
+        addSupportDir(sv.toString());
+    }
+    addSupportDir(args.value(QStringLiteral("support_dir")).toString());
+
     script.replace(QStringLiteral("{{OUTPUT_PATH}}"), acadPath(workOut));
     script.replace(QStringLiteral("{{WORK_DIR}}"), acadPath(workDir));
+    script.replace(QStringLiteral("{{SUPPORT_DIR}}"), supportDirs.isEmpty() ? QString() : acadPath(supportDirs.first()));
     script.replace(QStringLiteral("{{LISP_FILE}}"), acadPath(lispPath));
+    QString supportLisp;
+    if (!supportDirs.isEmpty()) {
+        QStringList body;
+        for (const QString &sd : std::as_const(supportDirs)) {
+            const QString sdEsc = lispEscape(sd);
+            body.append(QStringLiteral(
+                "  (if (not (vl-string-search \"%1\" sp)) (setq sp (strcat \"%1;\" sp)))\n"
+                "  (if (not (vl-string-search \"%1\" ps)) (setq ps (strcat \"%1;\" ps)))\n"
+                "  (if (not (vl-string-search \"%1\" pc)) (setq pc (strcat \"%1;\" pc)))\n").arg(sdEsc));
+        }
+        supportLisp = QStringLiteral(
+            "(vl-load-com)\n"
+            "(vl-catch-all-apply '(lambda ( / prefs files sp ps pc )\n"
+            "  (setq prefs (vla-get-Preferences (vlax-get-acad-object)))\n"
+            "  (setq files (vla-get-Files prefs))\n"
+            "  (setq sp (vla-get-SupportPath files))\n"
+            "  (setq ps (vla-get-PrinterStyleSheetPath files))\n"
+            "  (setq pc (vla-get-PrinterConfigPath files))\n"
+            "%1"
+            "  (vla-put-SupportPath files sp)\n"
+            "  (vla-put-PrinterStyleSheetPath files ps)\n"
+            "  (vla-put-PrinterConfigPath files pc)\n"
+            "))\n").arg(body.join(QString()));
+    }
     QStringList safeHeader;
     auto addSysVarIfMissing = [&](const QString &name, const QString &line) {
         const QRegularExpression re(QStringLiteral("(?im)\\b%1\\b").arg(QRegularExpression::escape(name)));
@@ -6204,15 +6688,25 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     addSysVarIfMissing(QStringLiteral("ATTREQ"), QStringLiteral("ATTREQ 0"));
     addSysVarIfMissing(QStringLiteral("SECURELOAD"), QStringLiteral("SECURELOAD 0"));
     addSysVarIfMissing(QStringLiteral("BACKGROUNDPLOT"), QStringLiteral("BACKGROUNDPLOT 0"));
+    if (!supportLisp.isEmpty()) {
+        script.prepend(supportLisp);
+    }
     if (!safeHeader.isEmpty()) {
         script.prepend(safeHeader.join(QLatin1Char('\n')) + QLatin1Char('\n'));
     }
     {
         const QRegularExpression quitRe(QStringLiteral("(?im)^\\s*_?(?:QUIT|EXIT)\\b|\\(command[^\\n]*QUIT"));
         if (!quitRe.match(script).hasMatch()) {
+            if (outExt == QLatin1String("dwg")) {
+                script += QStringLiteral("\n\n(if (and (not (findfile \"%1\")) (> (getvar \"DBMOD\") 0)) (command \"_.SAVEAS\" \"2018\" \"%1\"))")
+                              .arg(acadPath(workOut));
+            }
             script += QStringLiteral("\n(if (> (getvar \"DBMOD\") 0) (command \"_.QUIT\" \"_Y\") (command \"_.QUIT\"))\n");
         }
     }
+    script.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    script.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    script.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
     const QString scrPath = QDir(workDir).filePath(QStringLiteral("script_%1.scr").arg(uid));
     {
         QFile sf(scrPath);
@@ -6244,11 +6738,23 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     }
 
     QProcess proc;
+    if (!supportDirs.isEmpty()) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        const QString prevAcad = env.value(QStringLiteral("ACAD"));
+        const QString joined = supportDirs.join(QLatin1Char(';'));
+        env.insert(QStringLiteral("ACAD"),
+                   prevAcad.isEmpty() ? joined : (joined + QLatin1Char(';') + prevAcad));
+        proc.setProcessEnvironment(env);
+    }
     if (!inAbs.isEmpty()) {
         const QString srcDir = QFileInfo(inAbs).absolutePath();
         if (!srcDir.isEmpty() && QDir(srcDir).exists()) {
             proc.setWorkingDirectory(srcDir);
+        } else {
+            proc.setWorkingDirectory(workDir);
         }
+    } else {
+        proc.setWorkingDirectory(workDir);
     }
     proc.start(acExe, procArgs);
     if (!proc.waitForStarted(15000)) {
@@ -6259,11 +6765,14 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
                     QStringLiteral("Не удалось запустить accoreconsole.exe: %1").arg(proc.errorString()), extra);
     }
 
-    const int rawIdleSec = args.value(QStringLiteral("idle_timeout_sec")).toInt(20);
+    const int rawIdleSec = args.value(QStringLiteral("idle_timeout_sec")).toInt(12);
     const int idleSec = qBound(1, rawIdleSec, qMax(1, timeoutSec));
     AiStreamingProcessOptions streamOpts;
     streamOpts.timeoutMs = timeoutSec * 1000;
-    streamOpts.idlePromptTimeoutMs = (rawIdleSec > 0 && idleSec < timeoutSec) ? (idleSec * 1000) : qMin(20000, qMax(1000, timeoutSec * 500));
+    streamOpts.idlePromptTimeoutMs = (rawIdleSec > 0 && args.contains(QStringLiteral("idle_timeout_sec")))
+        ? qBound(1000, idleSec * 1000, timeoutSec * 1000)
+        : qBound(5000, idleSec * 1000, timeoutSec * 1000);
+    streamOpts.idleSilentTimeoutMs = qBound(15000, qMax(idleSec * 2, 30) * 1000, timeoutSec * 1000);
     streamOpts.closeStdinImmediately = true;
     streamOpts.autoDecodeConsoleText = true;
     streamOpts.progressPrefix = QStringLiteral("AutoCAD Core Console");
@@ -6299,6 +6808,11 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
             {QStringLiteral("work_dir"), keepWorkDir ? QDir::toNativeSeparators(workDir) : QString()},
             {QStringLiteral("work_dir_cleaned"), !keepWorkDir}
         };
+        if (!supportDirs.isEmpty()) {
+            QJsonArray sdArr;
+            for (const QString &sd : std::as_const(supportDirs)) sdArr.append(sd);
+            obj.insert(QStringLiteral("support_dirs"), sdArr);
+        }
         if (streamRes.promptStalled) {
             obj.insert(QStringLiteral("prompt_stalled"), true);
             obj.insert(QStringLiteral("last_prompt_line"), streamRes.lastPromptLine);
@@ -6330,15 +6844,21 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         QJsonObject extra = baseResult();
         extra.insert(QStringLiteral("cancelled"), false);
         extra.insert(QStringLiteral("timed_out"), true);
+        const bool emptyConsole = consoleOut.trimmed().isEmpty() && consoleErr.trimmed().isEmpty();
+        const QString emptyNote = emptyConsole
+            ? QStringLiteral(" (вывод консоли пуст — возможно, AutoCAD ожидает скрытый диалог или лицензию/инициализацию)")
+            : QString();
         extra.insert(QStringLiteral("remediation_hint"),
-                     QStringLiteral("Превышено время ожидания (%1 с). Последняя строка консоли: «%2». "
+                     QStringLiteral("Превышено время ожидания (%1 с).%2 Последняя строка консоли: «%3». "
                                     "Проверьте, не зациклился ли AutoLISP/скрипт и не запрашивает ли команда ввод; "
                                     "либо используйте нативные инструменты AiDwgCore.")
                          .arg(timeoutSec)
+                         .arg(emptyNote)
                          .arg(streamRes.lastMeaningfulLine));
         return fail(QStringLiteral("autocad_script_timeout"),
-                    QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с). Последний вывод: %2")
+                    QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с).%2 Последний вывод: %3")
                         .arg(timeoutSec)
+                        .arg(emptyNote)
                         .arg(streamRes.lastMeaningfulLine),
                     extra);
     }
@@ -6399,6 +6919,20 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
             else if (firstOther.isEmpty()) firstOther = fi.absoluteFilePath();
         }
         produced = !firstPdf.isEmpty() ? firstPdf : (!firstDwg.isEmpty() ? firstDwg : firstOther);
+    }
+    if (produced.isEmpty() && !inputCopy.isEmpty() && QFileInfo::exists(inputCopy) &&
+        !inputHashBefore.isEmpty() &&
+        QFileInfo(inputCopy).suffix().compare(outExt, Qt::CaseInsensitive) == 0) {
+        QByteArray inputHashAfter;
+        QFile hf(inputCopy);
+        if (hf.open(QIODevice::ReadOnly)) {
+            QCryptographicHash h(QCryptographicHash::Sha256);
+            h.addData(&hf);
+            inputHashAfter = h.result();
+        }
+        if (!inputHashAfter.isEmpty() && inputHashAfter != inputHashBefore) {
+            produced = inputCopy;
+        }
     }
     if (produced.isEmpty() && !rawOut.isEmpty()) {
         QJsonObject extra = baseResult();

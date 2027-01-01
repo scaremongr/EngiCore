@@ -17,6 +17,13 @@ QString normCleanPath(const QString &p)
     return QDir::cleanPath(t).toLower();
 }
 
+bool hasDistinctPlotTargetKey(const QString &tk)
+{
+    return tk.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive) ||
+           tk.startsWith(QLatin1String("album:plot:"), Qt::CaseInsensitive) ||
+           tk.startsWith(QLatin1String("boq:plot:"), Qt::CaseInsensitive);
+}
+
 QString normParentDir(const QString &p)
 {
     const QString clean = normCleanPath(p);
@@ -87,6 +94,40 @@ bool extractTrailingSeries(const QString &filePath, QString &prefixOut, int &num
     return true;
 }
 
+bool isPreviewSlot(const AiDeliverableSlot &s)
+{
+    const QString k = s.kind.trimmed().toLower();
+    if (k != QLatin1String("pdf") && k != QLatin1String("png")) return false;
+    const QString tool = s.current.sourceTool.trimmed().toLower();
+    if (tool == QLatin1String("render_dwg_preview") ||
+        tool == QLatin1String("render_dwg_region") ||
+        tool == QLatin1String("render_ifc_views") ||
+        tool == QLatin1String("convert_to_pdf")) {
+        return true;
+    }
+    const QString fn = QFileInfo(s.current.filePath).fileName().toLower();
+    const QString lbl = s.current.label.trimmed().toLower();
+    return fn.contains(QLatin1String("preview")) ||
+           fn.contains(QStringLiteral("превью")) ||
+           lbl.contains(QLatin1String("preview")) ||
+           lbl.contains(QStringLiteral("превью"));
+}
+
+QString previewGroupKeyForSlot(const AiDeliverableSlot &s)
+{
+    const QString srcIn = normCleanPath(s.current.sourceInputPath);
+    if (!srcIn.isEmpty()) return s.kind.toLower() + QStringLiteral("|src:") + srcIn;
+    if (s.lastUpdatedTurn > 0) {
+        return s.kind.toLower() + QStringLiteral("|turn:") + QString::number(s.lastUpdatedTurn);
+    }
+    QString stem = AiSessionDeliverables::normalizeDeliverableStem(s.current.filePath);
+    static const QRegularExpression rePreviewTail(
+        QStringLiteral(R"([_\-\s]*(?:preview|превью)(?:[_\-\s]*\d+)?$)"));
+    stem.remove(rePreviewTail);
+    stem = stem.trimmed();
+    return s.kind.toLower() + QStringLiteral("|stem:") + stem;
+}
+
 } // namespace
 
 void AiSessionDeliverables::clear()
@@ -146,6 +187,23 @@ bool AiSessionDeliverables::areIndependentLocalRoots(const QString &pathA,
     const QString dirB = !localDirB.isEmpty() ? localDirB : normParentDir(pathB);
     if (!dirA.isEmpty() && !dirB.isEmpty()) {
         return dirA != dirB;
+    }
+    return false;
+}
+
+bool AiSessionDeliverables::areDistinctSpecificTargets(const QString &targetKeyA, const QString &targetKeyB)
+{
+    const QString a = normKeyStr(targetKeyA);
+    const QString b = normKeyStr(targetKeyB);
+    if (a.isEmpty() || b.isEmpty() || a == b) return false;
+    if (a.startsWith(QLatin1String("plot:")) && b.startsWith(QLatin1String("plot:"))) return true;
+    if (a.startsWith(QLatin1String("album:")) && b.startsWith(QLatin1String("album:")) &&
+        a != QLatin1String("album:default") && b != QLatin1String("album:default")) {
+        return true;
+    }
+    if (a.startsWith(QLatin1String("boq:")) && b.startsWith(QLatin1String("boq:")) &&
+        a != QLatin1String("boq:default") && b != QLatin1String("boq:default")) {
+        return true;
     }
     return false;
 }
@@ -318,10 +376,12 @@ int AiSessionDeliverables::findMatchingSlotIndex(const AiDeliverablePublishInput
             if (!s.current.filePath.isEmpty() && candidateKeys.contains(normCleanPath(s.current.filePath))) {
                 return i;
             }
-            if (sTk.startsWith(QLatin1String("album:")) && effectiveTargetKey.startsWith(QLatin1String("album:"))) {
+            if (sTk.startsWith(QLatin1String("album:")) && effectiveTargetKey.startsWith(QLatin1String("album:")) &&
+                (sTk == QLatin1String("album:default") || effectiveTargetKey == QLatin1String("album:default"))) {
                 return i;
             }
-            if (sTk.startsWith(QLatin1String("boq:")) && effectiveTargetKey.startsWith(QLatin1String("boq:"))) {
+            if (sTk.startsWith(QLatin1String("boq:")) && effectiveTargetKey.startsWith(QLatin1String("boq:")) &&
+                (sTk == QLatin1String("boq:default") || effectiveTargetKey == QLatin1String("boq:default"))) {
                 return i;
             }
         }
@@ -334,10 +394,9 @@ int AiSessionDeliverables::findMatchingSlotIndex(const AiDeliverablePublishInput
         for (int i = mSlots.size() - 1; i >= 0; --i) {
             const auto &s = mSlots.at(i);
             if (!kindCompatible(s)) continue;
-            // Never merge distinct plot_ids even if they happen to share a generic name
+            // Never merge distinct specific plot/album/boq targets even if they share a generic name
             const QString sTk = normKeyStr(s.targetKey);
-            if (sTk.startsWith(QLatin1String("plot:")) && effectiveTargetKey.startsWith(QLatin1String("plot:")) &&
-                sTk != effectiveTargetKey) {
+            if (areDistinctSpecificTargets(sTk, effectiveTargetKey)) {
                 continue;
             }
             if (areIndependentLocalRoots(s.current.filePath, sTk, in.filePath, effectiveTargetKey)) {
@@ -359,8 +418,7 @@ int AiSessionDeliverables::findMatchingSlotIndex(const AiDeliverablePublishInput
             if (!kindCompatible(s)) continue;
             if (areDistinctNumberedSiblings(s.current.filePath, in.filePath)) continue;
             const QString sTk = normKeyStr(s.targetKey);
-            if (sTk.startsWith(QLatin1String("plot:")) && effectiveTargetKey.startsWith(QLatin1String("plot:")) &&
-                sTk != effectiveTargetKey) {
+            if (areDistinctSpecificTargets(sTk, effectiveTargetKey)) {
                 continue;
             }
             if (areIndependentLocalRoots(s.current.filePath, sTk, in.filePath, effectiveTargetKey)) {
@@ -560,7 +618,7 @@ QStringList AiSessionDeliverables::detectAnomalies() const
         int nonPlotSlots = 0;
         QStringList names;
         for (const auto &s : it.value()) {
-            if (!s.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
+            if (!hasDistinctPlotTargetKey(s.targetKey)) {
                 ++nonPlotSlots;
                 names << QStringLiteral("%1=%2(tool=%3)").arg(
                     s.slotId, QFileInfo(s.current.filePath).fileName(), s.current.sourceTool);
@@ -569,6 +627,24 @@ QStringList AiSessionDeliverables::detectAnomalies() const
         if (nonPlotSlots > 3) {
             warnings << QStringLiteral("Active '%1' slots without distinct plot_id = %2: %3")
                             .arg(it.key()).arg(nonPlotSlots).arg(names.join(QStringLiteral(", ")));
+        }
+    }
+
+    QHash<QString, QList<AiDeliverableSlot>> previewGroups;
+    for (const auto &s : activeSlots(false)) {
+        if (hasDistinctPlotTargetKey(s.targetKey)) continue;
+        if (!isPreviewSlot(s)) continue;
+        previewGroups[previewGroupKeyForSlot(s)].append(s);
+    }
+    for (auto it = previewGroups.cbegin(); it != previewGroups.cend(); ++it) {
+        if (it.value().size() >= 2) {
+            QStringList names;
+            for (const auto &s : it.value()) {
+                names << QStringLiteral("%1=%2(tool=%3)").arg(
+                    s.slotId, QFileInfo(s.current.filePath).fileName(), s.current.sourceTool);
+            }
+            warnings << QStringLiteral("Duplicate preview artifacts (%1) in group '%2': %3")
+                            .arg(it.value().size()).arg(it.key(), names.join(QStringLiteral(", ")));
         }
     }
     return warnings;
@@ -602,7 +678,7 @@ QList<QJsonObject> AiSessionDeliverables::detectStructuredAnomalies(bool checkDi
         int nonPlotSlots = 0;
         QString sourceTool;
         for (const auto &s : it.value()) {
-            if (!s.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
+            if (!hasDistinctPlotTargetKey(s.targetKey)) {
                 ++nonPlotSlots;
                 if (sourceTool.isEmpty()) sourceTool = s.current.sourceTool;
             }
@@ -627,6 +703,26 @@ QList<QJsonObject> AiSessionDeliverables::detectStructuredAnomalies(bool checkDi
                 {QStringLiteral("format"), ext.isEmpty() ? QStringLiteral("other") : ext},
                 {QStringLiteral("expected_count"), 1},
                 {QStringLiteral("actual_count"), qMin(it.value(), 65535)}
+            });
+        }
+    }
+
+    // Duplicate preview artifacts (PDF/PNG) generated for the same source/turn without distinct plot_id
+    QHash<QString, QList<AiDeliverableSlot>> previewGroups;
+    for (const auto &s : activeSlots(false)) {
+        if (hasDistinctPlotTargetKey(s.targetKey)) continue;
+        if (!isPreviewSlot(s)) continue;
+        previewGroups[previewGroupKeyForSlot(s)].append(s);
+    }
+    for (auto it = previewGroups.cbegin(); it != previewGroups.cend(); ++it) {
+        if (it.value().size() >= 2) {
+            const auto &first = it.value().first();
+            out.append(QJsonObject{
+                {QStringLiteral("reason"), QStringLiteral("duplicate")},
+                {QStringLiteral("format"), first.kind.isEmpty() ? QStringLiteral("pdf") : first.kind},
+                {QStringLiteral("tool_name"), first.current.sourceTool},
+                {QStringLiteral("expected_count"), 1},
+                {QStringLiteral("actual_count"), qMin(it.value().size(), 65535)}
             });
         }
     }

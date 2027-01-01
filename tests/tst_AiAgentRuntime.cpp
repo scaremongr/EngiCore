@@ -2239,6 +2239,174 @@ void tst_AiAgentRuntime::testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLi
         QCOMPARE(rZero.currentStep(), 3);
         QCOMPARE(rZero.deliveryStatus(), AiRunDeliveryStatus::Answer);
     }
+
+    // 7a. Universal copy-on-write lineage, non-destructive failed edit healing & rebuilt projection ("сделай скворечник" regression)
+    {
+        auto writeBytes = [](const QString &p, const QByteArray &data) {
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            return f.write(data) == data.size();
+        };
+        const QString dwg0 = tmp.filePath(QStringLiteral("birdhouse.dwg"));
+        const QString dwg1 = tmp.filePath(QStringLiteral("birdhouse_geom_1.dwg"));
+        const QString dwg2 = tmp.filePath(QStringLiteral("birdhouse_geom_2.dwg"));
+        const QString pdf  = tmp.filePath(QStringLiteral("birdhouse.pdf"));
+        QVERIFY(writeBytes(dwg0, QByteArray("DWG_BIRDHOUSE_V0")));
+
+        AiTargetVerificationLedger ledger;
+        auto markVerified = [&](const QString &path, const QString &tool) {
+            AiEditVerificationOutcome ok;
+            ok.passed = true;
+            ok.status = QStringLiteral("verified");
+            ok.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(path);
+            ledger.recordVerification(path, ok.afterSha256, tool, ok);
+        };
+
+        // Step 1: initial DWG built & verified
+        markVerified(dwg0, QStringLiteral("build_dwg_drawing"));
+        QVERIFY(!ledger.hasAnyFailure());
+        QVERIFY(!ledger.hasAnyStale());
+
+        // Step 2: modify_dwg_geometry fails with schema error WITHOUT corrupting dwg0 on disk
+        ledger.recordToolFailure(dwg0, QStringLiteral("modify_dwg_geometry"),
+                                 QStringLiteral("schema_error"), QStringLiteral("unknown primitive op"));
+        QVERIFY(ledger.hasAnyFailure());
+
+        // Step 3: corrected modify_dwg_geometry produces copy-on-write dwg1 from dwg0 -> heals dwg0 & links lineage!
+        QVERIFY(writeBytes(dwg1, QByteArray("DWG_BIRDHOUSE_V1")));
+        markVerified(dwg1, QStringLiteral("modify_dwg_geometry"));
+        bool isCol = false;
+        ledger.recordArtifactInputs(
+            dwg1,
+            AiEditSelfVerificationGate::extractUpstreamDependencyPaths(
+                dwg1, QJsonObject{{QStringLiteral("file_path"), dwg0}}, &isCol),
+            isCol);
+        QVERIFY(!isCol);
+        QVERIFY2(!ledger.hasAnyFailure(), "Non-destructive failed edit on dwg0 must heal when successor dwg1 succeeds");
+        QVERIFY(ledger.findLatest(dwg0) && ledger.findLatest(dwg0)->outcome.passed);
+        ledger.refreshStaleness();
+        QVERIFY2(!ledger.hasAnyStale(), "Copy-on-write successor dwg1 must NOT become stale from dwg0's earlier rejected call");
+
+        // Step 4: export PDF v1 from dwg_path=dwg1 (tests canonical dwg_path extraction)
+        QVERIFY(writeBytes(pdf, QByteArray("PDF_BIRDHOUSE_V1")));
+        markVerified(pdf, QStringLiteral("export_dwg_pdf"));
+        ledger.recordArtifactInputs(
+            pdf,
+            AiEditSelfVerificationGate::extractUpstreamDependencyPaths(
+                pdf, QJsonObject{{QStringLiteral("dwg_path"), dwg1}, {QStringLiteral("output_path"), pdf}}, &isCol),
+            isCol);
+        ledger.refreshStaleness();
+        QVERIFY(!ledger.hasAnyStale());
+
+        // Step 5: second copy-on-write evolution dwg1 -> dwg2 makes PDF v1 genuinely stale (upstream_superseded_by)
+        QVERIFY(writeBytes(dwg2, QByteArray("DWG_BIRDHOUSE_V2")));
+        markVerified(dwg2, QStringLiteral("modify_dwg_geometry"));
+        ledger.recordArtifactInputs(
+            dwg2,
+            AiEditSelfVerificationGate::extractUpstreamDependencyPaths(
+                dwg2, QJsonObject{{QStringLiteral("file_path"), dwg1}}, &isCol),
+            isCol);
+        ledger.refreshStaleness();
+        QVERIFY2(ledger.hasAnyStale(), "PDF v1 must be flagged stale when upstream dwg1 is superseded by dwg2");
+        QVERIFY(ledger.findLatest(pdf)->staleReason.contains(QStringLiteral("upstream_superseded_by:")));
+
+        // Step 6: rebuilding PDF v2 from dwg2 replaces old dwg1 dependency and clears staleness!
+        QVERIFY(writeBytes(pdf, QByteArray("PDF_BIRDHOUSE_V2_FRESH")));
+        markVerified(pdf, QStringLiteral("export_dwg_pdf"));
+        ledger.recordArtifactInputs(
+            pdf,
+            AiEditSelfVerificationGate::extractUpstreamDependencyPaths(
+                pdf, QJsonObject{{QStringLiteral("dwg_path"), dwg2}, {QStringLiteral("output_path"), pdf}}, &isCol),
+            isCol);
+        ledger.refreshStaleness();
+        QVERIFY2(!ledger.hasAnyStale(), "Rebuilt PDF v2 bound to dwg2 must NOT remain stale from superseded dwg1");
+        QVERIFY(!ledger.hasAnyFailure());
+        QCOMPARE(AiTargetVerificationLedger::classifyDeliveryStatus(ledger, true, false, false, true, false),
+                 AiRunDeliveryStatus::VerifiedDelivery);
+
+        // Step 6b: full-rebuild recovery (build_dwg_drawing -> new file without file_path) after failed edit on dwg2
+        const QString dwg3 = tmp.filePath(QStringLiteral("birdhouse_rebuilt_v3.dwg"));
+        ledger.recordToolFailure(dwg2, QStringLiteral("modify_dwg_geometry"),
+                                 QStringLiteral("tool_failed"), QStringLiteral("unsupported hatch"));
+        QVERIFY(ledger.hasAnyFailure());
+        QVERIFY(writeBytes(dwg3, QByteArray("DWG_BIRDHOUSE_V3_REBUILT")));
+        markVerified(dwg3, QStringLiteral("build_dwg_drawing"));
+        ledger.healWrongPathFailures(QStringLiteral("build_dwg_drawing"), dwg3, QStringLiteral("сделай скворечник"));
+        QVERIFY2(!ledger.hasAnyFailure(), "Full rebuild to dwg3 must heal non-destructive failed edit on agent-created dwg2");
+        ledger.refreshStaleness();
+        QVERIFY2(ledger.hasAnyStale(), "PDF v2 must now detect staleness because dwg2 was superseded by rebuilt dwg3");
+    }
+
+    // 7b. Stale corrective turn self-healing in AiAgentRunner: model gets 1 corrective turn to rebuild stale artifact
+    {
+        auto writeBytes = [](const QString &p, const QByteArray &data) {
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            return f.write(data) == data.size();
+        };
+        const QString srcDwg = tmp.filePath(QStringLiteral("src_selfheal.dwg"));
+        const QString derivedDoc = tmp.filePath(QStringLiteral("derived_selfheal.docx"));
+        const QString mutTriggerDoc = tmp.filePath(QStringLiteral("mut_trigger.docx"));
+        QVERIFY(writeBytes(srcDwg, QByteArray("DWG_SELFHEAL_V1")));
+        QString shErr;
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     derivedDoc, QStringLiteral("Derived"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Rev 1")}}},
+                     &shErr), qPrintable(shErr));
+        QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                     mutTriggerDoc, QStringLiteral("Trigger"),
+                     QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Mutate upstream")}}},
+                     &shErr), qPrintable(shErr));
+
+        AiAgentRunner *healRunnerPtr = nullptr;
+        int derivedVerifyCount = 0;
+        AiAgentRunnerDeps healDeps;
+        healDeps.toolService = &svc;
+        healDeps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            toolTurn(QStringLiteral("sh_1"), {AiToolCall{QStringLiteral("shc1"), QStringLiteral("inspect_word_structure"),
+                                                         QJsonObject{{QStringLiteral("file_path"), derivedDoc}}, false, QString()}}),
+            toolTurn(QStringLiteral("sh_2"), {AiToolCall{QStringLiteral("shc2"), QStringLiteral("inspect_word_structure"),
+                                                         QJsonObject{{QStringLiteral("file_path"), mutTriggerDoc}}, false, QString()}}),
+            textTurn(QStringLiteral("sh_3"), QStringLiteral("Готово! (до пересборки устаревшего отчёта)")),
+            toolTurn(QStringLiteral("sh_4"), {AiToolCall{QStringLiteral("shc3"), QStringLiteral("inspect_word_structure"),
+                                                         QJsonObject{{QStringLiteral("file_path"), derivedDoc}}, false, QString()}}),
+            textTurn(QStringLiteral("sh_5"), QStringLiteral("Производный отчёт пересобран и актуален!"))
+        });
+        healDeps.editVerificationGate = [&](const QString &, const QJsonObject &args, const QJsonObject &) {
+            AiEditVerificationOutcome out;
+            out.passed = true;
+            out.status = QStringLiteral("verified");
+            const QString fp = args.value(QStringLiteral("file_path")).toString();
+            if (fp == derivedDoc) {
+                ++derivedVerifyCount;
+                if (derivedVerifyCount == 2) {
+                    QString rebuildErr;
+                    AiTestFixtures::buildDocxFromBlocks(
+                        derivedDoc, QStringLiteral("Derived v2"),
+                        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                               {QStringLiteral("text"), QStringLiteral("Rev 2 fresh")}}},
+                        &rebuildErr);
+                }
+                out.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(fp);
+                if (healRunnerPtr) healRunnerPtr->registerArtifactDependency(derivedDoc, srcDwg);
+            } else {
+                out.afterSha256 = AiEditSelfVerificationGate::computeFileSha256Hex(fp);
+                writeBytes(srcDwg, QByteArray("DWG_SELFHEAL_V2_MODIFIED"));
+            }
+            return out;
+        };
+        AiAgentRunner rSelfHeal(makeCtx(), AiAgentRunnerConfig{}, healDeps);
+        healRunnerPtr = &rSelfHeal;
+        rSelfHeal.start(0, QStringLiteral("Сделай скворечник и обнови производный отчёт"));
+        QCOMPARE(rSelfHeal.state(), AiAgentRunState::Completed);
+        QCOMPARE(rSelfHeal.deliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+        QVERIFY(rSelfHeal.toReplayRecord().decisions.contains(QStringLiteral("stale_corrective_turn")));
+        QCOMPARE(rSelfHeal.verificationCorrectiveTurnCount(), 1);
+        QVERIFY(!rSelfHeal.verificationLedger().hasAnyStale());
+        QCOMPARE(rSelfHeal.finalAnswer(), QStringLiteral("Производный отчёт пересобран и актуален!"));
+    }
 }
 
 void tst_AiAgentRuntime::testDegenerateResponseCleanAutoRetry()

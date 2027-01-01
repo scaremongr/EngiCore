@@ -37,6 +37,7 @@ class QDropEvent;
 class QComboBox;
 class QFrame;
 class AiQualityBar;
+class AiQualityObserver;
 class QGridLayout;
 class QHBoxLayout;
 class QLabel;
@@ -140,6 +141,12 @@ public:
     AiIfc3dViewerWidget *openEmbeddedIfc3dViewerDialog(const QString &filePath, const QString &caption = QString());
     AiIfc3dViewerWidget *embeddedIfc3dViewer() const;
     void activateChatLink(const QUrl &url) { onAnchorClicked(url); }
+    static QDialog *createToolLogDialog(
+        const AiToolLogEntry &entry,
+        bool darkTheme,
+        QWidget *parent = nullptr,
+        std::function<void(const QString &, const QString &)> onOpenArtifact = {},
+        std::function<void(const QString &)> onRevealArtifact = {});
     void openArtifactContextually(const QString &filePath,
                                   const QString &caption = QString(),
                                   bool forceSystemApp = false);
@@ -234,6 +241,7 @@ signals:
                             AiToolScope scope,
                             bool economyMode);
     void fontSizeDeltaRequested(int delta);
+    void qualityBarVisibilityChanged(bool visible);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -421,6 +429,8 @@ private:
     void resetStreamingCursorState();
     void applyStatusLabelStyle(int contextPercent = 0);
     void updateIdleStatusLabel();
+    void updateTuningButtonSummary();
+    void onToggleTuningPopup();
     void applyCorporateProfileUsageDefaults(const AiProviderProfile &p, bool showNote);
     int estimateContextChars() const;
     bool compactConversation(bool userInitiated);
@@ -489,6 +499,8 @@ private:
     QWidget *mTopToolbar = nullptr;
     QFrame *mComposerCard = nullptr;
     QWidget *mModeBar = nullptr;
+    QPushButton *mTuningBtn = nullptr;
+    QFrame *mTuningPopup = nullptr;
     QMenu *mWorkflowsMenu = nullptr;
     QMenu *mSessionsMenu = nullptr;
     QComboBox *mProfileCombo = nullptr;
@@ -540,6 +552,7 @@ private:
     QDateTime mCurrentSessionCreatedAt;
     int mCurrentSessionProjectId = 0;
     QSet<int> mInjectedKnowledgeProjects;
+    QSet<QString> mShownCapabilityNotices;
     QSet<int> mAnnouncedAttachedPlots;
     QSet<QString> mAnnouncedAttachedFiles;
     QSet<QString> mAnnouncedAttachedFolders;
@@ -590,6 +603,8 @@ private:
     // Staging / Plan review bar
     QFrame *mDeliverablesBar = nullptr;
     AiQualityBar *mQualityBar = nullptr;
+    AiQualityObserver *mQualityObserver = nullptr;
+    bool mShowQualityFeedbackBar = true;
     QVBoxLayout *mDeliverablesLayout = nullptr;
     QFrame *mStagingBar = nullptr;
     QLabel *mStagingLabel = nullptr;
@@ -616,6 +631,8 @@ private:
     QMap<QString, QString> mTurnPreToolTargetSha;
     AiRunDeliveryStatus mLastDeliveryStatus = AiRunDeliveryStatus::Answer;
     QString mLastDeliveryReason;
+    QString mLastTerminalState;
+    QString mLastTerminalError;
     bool mTurnHadMutationAttempt = false;
     int mConsecutiveChoiceErrors = 0;
     QString mLastToolCallSig;

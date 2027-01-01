@@ -2,6 +2,7 @@
 #include "AiChatDockWidget.h"
 #include "AiChatSessionPane.h"
 #include "AiDwgEngine.h"
+#include "AiEvalEngine.h"
 #include "AiFirstRunWizard.h"
 #include "AiHostBridge.h"
 #include "AiIfc3dViewerWidget.h"
@@ -1139,53 +1140,156 @@ void tst_AiWorkbenchUi::testW8StandaloneQualityMonitoringUserJourneyAndVisualAud
         };
 
         // 3. Six-turn stateful workflow + W7 runtime telemetry events
-        // Turn 1: positive (dwg, verified_delivery)
+        // Turn 1: positive (dwg, verified_delivery) + plan_staged -> plan_approved preserving turn timings
         bar->notifyTurnStarted();
         bar->beginAnswer(QStringLiteral("verified_delivery"),
                          QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
                                      {QStringLiteral("operation_class"), QStringLiteral("dwg")},
+                                     {QStringLiteral("provider_type"), QStringLiteral("ollama")},
+                                     {QStringLiteral("model_tag"), QStringLiteral("qwen3-32b")},
+                                     {QStringLiteral("execution_mode"), QStringLiteral("plan_staging")},
+                                     {QStringLiteral("reasoning_effort"), QStringLiteral("medium")},
+                                     {QStringLiteral("outcome_signal"), QStringLiteral("plan_staged")},
+                                     {QStringLiteral("turn_ms"), 1850},
+                                     {QStringLiteral("ttft_ms"), 320},
+                                     {QStringLiteral("tool_calls"), 2},
+                                     {QStringLiteral("tool_errors"), 0},
                                      {QStringLiteral("verification_status"), QStringLiteral("verified")}});
         QTest::qWait(25);
         QVERIFY(bar->isVisible());
         QTest::mouseClick(goodBtn, Qt::LeftButton);
+        QTest::qWait(20);
+        bar->updateOutcomeSignal(QStringLiteral("plan_approved"));
         QTest::qWait(25);
 
-        // Turn 2: negative 'incorrect' after success (pdf)
+        // Turn 2: negative 'incorrect' after success WITH Tier-2 comment, W7 run correlation & turn context details (pdf)
+        AiQualityTurnContext pdfCtx;
+        pdfCtx.modelId = QStringLiteral("qwen3:32b");
+        pdfCtx.executionMode = QStringLiteral("autonomous");
+        pdfCtx.reasoningEffort = QStringLiteral("medium");
+        pdfCtx.fileName = QStringLiteral("album_p1.pdf");
+        pdfCtx.promptExcerpt = QStringLiteral("Сформируй спецификацию в PDF");
+        pdfCtx.answerExcerpt = QStringLiteral("Готово, файл сохранён");
+        pdfCtx.w7RunId = QStringLiteral("run-w7-pdf-01");
+        pdfCtx.turnMs = 4200;
+        pdfCtx.ttftMs = 610;
+        pdfCtx.promptTokens = 1400;
+        pdfCtx.completionTokens = 380;
+        pdfCtx.compactionCount = 1;
+        pdfCtx.maxGuiStallMs = 45;
+        pdfCtx.toolTrace = QJsonArray{QJsonObject{
+            {QStringLiteral("tool"), QStringLiteral("merge_pdf_booklet")},
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("ms"), 142},
+            {QStringLiteral("input_args"), QJsonObject{{QStringLiteral("pdf_files"), QJsonArray{QStringLiteral("sheet1.pdf")}},
+                                                       {QStringLiteral("output_path"), QStringLiteral("album_p1.pdf")}}},
+            {QStringLiteral("output_result"), QJsonObject{{QStringLiteral("pages"), 1}, {QStringLiteral("output_path"), QStringLiteral("album_p1.pdf")}}}
+        }};
+        pdfCtx.diagnosticJson = QJsonObject{
+            {QStringLiteral("schema"), QStringLiteral("ai_turn_blackbox_v1")},
+            {QStringLiteral("capture_trigger"), QStringLiteral("user_negative_feedback")},
+            {QStringLiteral("terminal_state"), QStringLiteral("completed")},
+            {QStringLiteral("messages"), QJsonArray{
+                QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                            {QStringLiteral("content"), QStringLiteral("Сформируй спецификацию в PDF")}},
+                QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                            {QStringLiteral("content"), QStringLiteral("Готово, файл сохранён")}}
+            }}
+        };
+        QString lastRecoveryAction;
+        QObject::connect(bar, &AiQualityBar::recoveryActionRequested, bar,
+                         [&lastRecoveryAction](const QString &act, const QString &) { lastRecoveryAction = act; });
         bar->notifyTurnStarted();
         bar->beginAnswer(QStringLiteral("answer"),
                          QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
                                      {QStringLiteral("operation_class"), QStringLiteral("pdf")},
-                                     {QStringLiteral("verification_status"), QStringLiteral("unverified")}});
+                                     {QStringLiteral("provider_type"), QStringLiteral("ollama")},
+                                     {QStringLiteral("model_tag"), QStringLiteral("qwen3-32b")},
+                                     {QStringLiteral("turn_ms"), 4200},
+                                     {QStringLiteral("ttft_ms"), 610},
+                                     {QStringLiteral("tool_calls"), 1},
+                                     {QStringLiteral("tool_errors"), 0},
+                                     {QStringLiteral("verification_status"), QStringLiteral("unverified")}},
+                         pdfCtx);
         QTest::qWait(25);
-        pickReason(QStringLiteral("incorrect"));
+        badBtn->click();
+        if (auto *cmt = bar->findChild<QLineEdit *>(QStringLiteral("aiQualityComment"))) {
+            cmt->setText(QStringLiteral("Неверный масштаб на листе 1"));
+        }
+        {
+            const int idx = reasonCombo->findData(QStringLiteral("incorrect"));
+            QVERIFY(idx > 0);
+            reasonCombo->setCurrentIndex(idx);
+            emit reasonCombo->activated(idx);
+            QTest::qWait(25);
+        }
+        if (auto *recBtn = bar->findChild<QPushButton *>(QStringLiteral("aiQualityRecoveryBtn"))) {
+            QVERIFY(recBtn->isVisible());
+            recBtn->click();
+            QCOMPARE(lastRecoveryAction, QStringLiteral("refine_prompt"));
+        }
 
-        // Turn 3: negative 'missing_files' then revise to positive (word)
+        // Turn 3: negative 'missing_files' then revise to positive (word, qwen3-32b)
         bar->notifyTurnStarted();
         bar->beginAnswer(QStringLiteral("answer"),
                          QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
                                      {QStringLiteral("operation_class"), QStringLiteral("word")},
+                                     {QStringLiteral("provider_type"), QStringLiteral("ollama")},
+                                     {QStringLiteral("model_tag"), QStringLiteral("qwen3-32b")},
+                                     {QStringLiteral("turn_ms"), 2150},
                                      {QStringLiteral("verification_status"), QStringLiteral("verified")}});
         QTest::qWait(25);
         pickReason(QStringLiteral("missing_files"));
         QTest::mouseClick(goodBtn, Qt::LeftButton);
         QTest::qWait(25);
 
-        // Turn 4: negative 'slow' (excel)
+        // Turn 4: negative 'slow' (excel, deepseek-v3)
         bar->notifyTurnStarted();
         bar->beginAnswer(QStringLiteral("answer"),
                          QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("legacy_chat")},
                                      {QStringLiteral("operation_class"), QStringLiteral("excel")},
+                                     {QStringLiteral("provider_type"), QStringLiteral("openrouter")},
+                                     {QStringLiteral("model_tag"), QStringLiteral("deepseek-v3")},
+                                     {QStringLiteral("turn_ms"), 8400},
+                                     {QStringLiteral("ttft_ms"), 1200},
+                                     {QStringLiteral("tool_calls"), 3},
+                                     {QStringLiteral("tool_errors"), 1},
                                      {QStringLiteral("verification_status"), QStringLiteral("not_applicable")}});
         QTest::qWait(25);
         pickReason(QStringLiteral("slow"));
 
-        // Turn 5: unrated (chat_only)
+        // Turn 5: silent background mode (no thumbs prompt shown!) + staged plan abandoned
+        auto *showPromptCheck = dlg->findChild<QCheckBox *>(QStringLiteral("standaloneQualityShowPromptCheck"));
+        QVERIFY(showPromptCheck && showPromptCheck->isChecked());
+        showPromptCheck->setChecked(false);
+        QTest::qWait(20);
+        QVERIFY(!win.qualityMonitor()->allowsInteractivePrompt());
+
         bar->notifyTurnStarted();
         bar->beginAnswer(QStringLiteral("answer"),
                          QJsonObject{{QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
                                      {QStringLiteral("operation_class"), QStringLiteral("chat_only")},
+                                     {QStringLiteral("provider_type"), QStringLiteral("openrouter")},
+                                     {QStringLiteral("model_tag"), QStringLiteral("deepseek-v3")},
+                                     {QStringLiteral("outcome_signal"), QStringLiteral("plan_staged")},
+                                     {QStringLiteral("turn_ms"), 3600},
                                      {QStringLiteral("verification_status"), QStringLiteral("not_applicable")}});
         QTest::qWait(25);
+        QVERIFY2(bar->isHidden(), "In silent mode AiQualityBar must never pop up in chat");
+        bar->updateOutcomeSignal(QStringLiteral("plan_abandoned"));
+        QTest::qWait(25);
+        QVERIFY(bar->isHidden());
+
+        // Restore monitor prompt policy, then test engineer's personal mute toggle ("Больше не показывать")
+        showPromptCheck->setChecked(true);
+        QTest::qWait(20);
+        QVERIFY(win.qualityMonitor()->allowsInteractivePrompt());
+        QVERIFY(bar->isUserPromptVisible());
+        emit bar->mutePromptBarRequested();
+        QTest::qWait(20);
+        QVERIFY(!bar->isUserPromptVisible());
+        auto *toggleBarAct = win.chatDock()->findChild<QAction *>(QStringLiteral("aiActionToggleQualityFeedbackBar"));
+        QVERIFY(toggleBarAct && !toggleBarAct->isChecked());
 
         // Turn 6: W7 tool failure + metrics deltas + GUI stall + forced flush
         AiRuntimeTelemetry::instance().recordToolExecution(
@@ -1219,6 +1323,98 @@ void tst_AiWorkbenchUi::testW8StandaloneQualityMonitoringUserJourneyAndVisualAud
         QVERIFY(d.guiStalls >= 1);
         QVERIFY(d.anomalyCount >= 1);
         QCOMPARE(d.complaintRows.size(), 2);
+        QVERIFY2(d.incidents.size() >= 1, "Expected Tier-2 incident detail stored for Turn 2");
+        bool foundPdfIncident = false;
+        int pdfIncIdx = -1;
+        for (int ii = 0; ii < d.incidents.size(); ++ii) {
+            const auto &it = d.incidents.at(ii);
+            if (it.userComment.contains(QStringLiteral("Неверный масштаб"))) {
+                foundPdfIncident = (it.modelId == QLatin1String("qwen3:32b")
+                                    && it.w7RunId == QLatin1String("run-w7-pdf-01")
+                                    && it.turnMs == 4200
+                                    && !it.toolTrace.isEmpty());
+                if (foundPdfIncident) pdfIncIdx = ii;
+            }
+        }
+        QVERIFY2(foundPdfIncident && pdfIncIdx >= 0, "Tier-2 incident must preserve comment, modelId, w7RunId, turnMs, and toolTrace");
+
+        // Verify per-model comparison summary & plan fate tracking (qwen3-32b vs deepseek-v3)
+        QCOMPARE(d.modelRows.size(), 2);
+        bool sawQwen = false;
+        bool sawDeepSeek = false;
+        for (const auto &ms : d.modelRows) {
+            if (ms.modelTag == QLatin1String("qwen3-32b")) {
+                sawQwen = true;
+                QCOMPARE(ms.totalAnswers, 3LL);
+                QCOMPARE(ms.positiveAnswers, 2LL);
+                QCOMPARE(ms.negativeAnswers, 1LL);
+                QCOMPARE(ms.plansApproved, 1LL);
+                QVERIFY(ms.avgTurnMs() > 1500);
+            } else if (ms.modelTag == QLatin1String("deepseek-v3")) {
+                sawDeepSeek = true;
+                QCOMPARE(ms.totalAnswers, 2LL);
+                QCOMPARE(ms.negativeAnswers, 1LL);
+                QCOMPARE(ms.unratedAnswers, 1LL);
+                QCOMPARE(ms.plansAbandoned, 1LL);
+                QCOMPARE(ms.toolErrors, 1LL);
+            }
+        }
+        QVERIFY(sawQwen && sawDeepSeek);
+        auto *modelsTbl = widget->findChild<QTableWidget *>(QStringLiteral("standaloneQualityModelsTable"));
+        QVERIFY(modelsTbl && modelsTbl->rowCount() == 2);
+
+        // Verify model filter ("deepseek-v3")
+        AiStandaloneQualityFilter dsFlt;
+        dsFlt.modelTag = QStringLiteral("deepseek-v3");
+        const AiStandaloneQualityDashboard dsDash = win.qualityMonitor()->queryDashboard(dsFlt);
+        QCOMPARE(dsDash.totalAnswers, 2LL);
+        QCOMPARE(dsDash.negativeAnswers, 1LL);
+
+        // Verify 1-click Incident -> Regression Eval Case (.json) round-trip into AiEvalCustomCaseSpec
+        const QString evalCasePath = tmp.filePath(QStringLiteral("incident_eval_case.json"));
+        QString evalErr;
+        QVERIFY2(widget->exportIncidentToEvalFile(pdfIncIdx, evalCasePath, &evalErr), qPrintable(evalErr));
+        QFile ef(evalCasePath);
+        QVERIFY(ef.open(QIODevice::ReadOnly));
+        const QJsonObject evalObj = QJsonDocument::fromJson(ef.readAll()).object();
+        AiEvalCustomCaseSpec parsedEval;
+        QVERIFY2(AiEvalCustomCaseSpec::fromJson(evalObj, parsedEval, &evalErr), qPrintable(evalErr));
+        QVERIFY(parsedEval.expectPdf);
+        QVERIFY(parsedEval.requiredTools.contains(QStringLiteral("merge_pdf_booklet")));
+        QVERIFY(!parsedEval.prompts.isEmpty());
+
+        // Verify 1-click Full Diagnostic Package (.json) export & Pilot captureAllTurns checkbox persistence
+        const QString diagPkgPath = tmp.filePath(QStringLiteral("incident_diag_pkg.json"));
+        QString diagPkgErr;
+        QVERIFY2(widget->exportIncidentToDiagnosticFile(pdfIncIdx, diagPkgPath, &diagPkgErr), qPrintable(diagPkgErr));
+        QFile dpf(diagPkgPath);
+        QVERIFY(dpf.open(QIODevice::ReadOnly));
+        const QJsonObject diagPkgObj = QJsonDocument::fromJson(dpf.readAll()).object();
+        QCOMPARE(diagPkgObj.value(QStringLiteral("schema")).toString(),
+                 QStringLiteral("ai_incident_diagnostic_package_v1"));
+        QCOMPARE(diagPkgObj.value(QStringLiteral("diagnostic_blackbox")).toObject()
+                     .value(QStringLiteral("terminal_state")).toString(),
+                 QStringLiteral("completed"));
+
+        auto *capAllChk = widget->findChild<QCheckBox *>(QStringLiteral("standaloneQualityCaptureAllCheck"));
+        QVERIFY(capAllChk != nullptr && !capAllChk->isChecked());
+        capAllChk->setChecked(true);
+        QVERIFY(win.qualityMonitor()->captureAllTurns());
+        capAllChk->setChecked(false);
+        QVERIFY(!win.qualityMonitor()->captureAllTurns());
+
+        // Export full HTML & JSON incidents and confirm details are present only there
+        const QString fullHtmlPath = tmp.filePath(QStringLiteral("full_incidents.html"));
+        const QString fullJsonPath = tmp.filePath(QStringLiteral("full_incidents.json"));
+        QString fullErr;
+        QVERIFY2(win.qualityMonitor()->exportReport({}, fullHtmlPath, AiStandaloneQualityMonitor::ExportFormat::HtmlFullIncidents, &fullErr), qPrintable(fullErr));
+        QVERIFY2(win.qualityMonitor()->exportReport({}, fullJsonPath, AiStandaloneQualityMonitor::ExportFormat::JsonFullIncidents, &fullErr), qPrintable(fullErr));
+        QFile fh(fullHtmlPath);
+        QVERIFY(fh.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(fh.readAll()).contains(QStringLiteral("Неверный масштаб")));
+        QFile fj(fullJsonPath);
+        QVERIFY(fj.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(fj.readAll()).contains(QStringLiteral("merge_pdf_booklet")));
 
         // Verify expanding combo policies across entire standalone quality widget
         for (QComboBox *cb : widget->findChildren<QComboBox *>()) {
@@ -1309,9 +1505,33 @@ void tst_AiWorkbenchUi::testW8StandaloneQualityMonitoringUserJourneyAndVisualAud
                 QVERIFY2(lint.ok, qPrintable(lint.summary()));
                 AiUiScreenshotRecorder::capture(dlg, name, lint);
             }
+            if (auto *tabs = dlg->findChild<QTabWidget *>(QStringLiteral("standaloneQualityTabs"))) {
+                tabs->setCurrentIndex(2); // Детали инцидентов (W8)
+                dlg->resize(1080, 740);
+                QTest::qWait(35);
+                const QString incName = QStringLiteral("standalone_w8_incidents_1080x740_%1")
+                                            .arg(dark ? QStringLiteral("dark") : QStringLiteral("light"));
+                const AiUiLintReport incLint = AiUiGeometryLinter::auditWidget(dlg, incName);
+                QVERIFY2(incLint.ok, qPrintable(incLint.summary()));
+                AiUiScreenshotRecorder::capture(dlg, incName, incLint);
+
+                tabs->setCurrentIndex(3); // Модели (W8)
+                QTest::qWait(35);
+                const QString modName = QStringLiteral("standalone_w8_models_1080x740_%1")
+                                            .arg(dark ? QStringLiteral("dark") : QStringLiteral("light"));
+                const AiUiLintReport modLint = AiUiGeometryLinter::auditWidget(dlg, modName);
+                QVERIFY2(modLint.ok, qPrintable(modLint.summary()));
+                AiUiScreenshotRecorder::capture(dlg, modName, modLint);
+                tabs->setCurrentIndex(0);
+            }
         }
         AiStandaloneHostBridge::instance().setThemeMode(AiStandaloneHostBridge::LightTheme);
 
+        // Clear recovery-inserted starter draft so win.close() does not open modal confirm dialog in headless test
+        if (auto *inp = pane->findChild<QPlainTextEdit *>(QStringLiteral("aiComposerInput"))) {
+            QVERIFY(!inp->toPlainText().trimmed().isEmpty());
+            inp->clear();
+        }
         // Dismiss dialog & close window (test restart persistence next)
         dlg->close();
         win.close();
@@ -1334,10 +1554,18 @@ void tst_AiWorkbenchUi::testW8StandaloneQualityMonitoringUserJourneyAndVisualAud
         QTest::qWait(30);
         QVERIFY(win2.qualityMonitorDialog() && win2.qualityMonitorDialog()->isVisible());
 
-        // Mid-turn disable drops bar and increments contextDropped
+        // Mid-turn disable drops bar and increments contextDropped; personal mute also survived restart
         AiChatSessionPane *pane2 = win2.chatDock()->activeSessionPane();
         auto *bar2 = static_cast<AiQualityBar *>(pane2->findChild<QFrame *>(QStringLiteral("aiQualityBar")));
         QVERIFY(bar2 != nullptr);
+        QVERIFY2(!bar2->isUserPromptVisible(), "Engineer's personal mute of rating bar must survive restart");
+        if (auto *toggleAct2 = win2.chatDock()->findChild<QAction *>(QStringLiteral("aiActionToggleQualityFeedbackBar"))) {
+            QVERIFY(!toggleAct2->isChecked());
+            toggleAct2->trigger();
+            QTest::qWait(20);
+            QVERIFY(toggleAct2->isChecked());
+            QVERIFY(bar2->isUserPromptVisible());
+        }
         bar2->notifyTurnStarted();
         win2.qualityMonitor()->setEnabled(false);
         QTest::qWait(20);

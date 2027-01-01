@@ -271,7 +271,7 @@ AiJournalAppendResult AiSecurityAuditCenter::recordEvent(const AiSecurityAuditEv
     const qint64 curJMtime = activeFiBefore.exists() ? activeFiBefore.lastModified().toMSecsSinceEpoch() : -1;
     if (!mCachedJournal || mCachedJournalDir != decisionsDir ||
         mCachedActiveJournalSize != curJSize || mCachedActiveJournalMtimeMs != curJMtime) {
-        mCachedJournal = std::make_unique<AiSecurityDecisionJournal>(decisionsDir, 500);
+        mCachedJournal = AiSecurityDecisionJournal::openForFastAppend(decisionsDir, 500);
         mCachedJournalDir = decisionsDir;
     }
     const QString basisLine = ev.decisionCode.isEmpty()

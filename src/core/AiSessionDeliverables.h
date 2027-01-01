@@ -126,6 +126,11 @@ public:
                                          const QString &pathB,
                                          const QString &targetKeyB);
 
+    /// True if two target keys denote distinct specific plot/album/boq targets
+    /// (e.g. plot:1 vs plot:2, album:plot:1 vs album:plot:2, boq:plot:1 vs boq:plot:2)
+    /// that must never be merged by prefix, filename, or normalized stem fallback.
+    static bool areDistinctSpecificTargets(const QString &targetKeyA, const QString &targetKeyB);
+
     /// Extracts an existing slot's file path if a script/command text (e.g. Python or AutoCAD script)
     /// explicitly references one of the session's tracked deliverables.
     QString detectReferencedSlotFile(const QString &scriptOrCommandText) const;

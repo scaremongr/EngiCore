@@ -1,5 +1,7 @@
 #include "AiArtifactPreviewPane.h"
+#include "AiChatDockWidget.h"
 #include "AiDialogTheme.h"
+#include "AiHostBridge.h"
 
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
@@ -9,7 +11,9 @@
 #include "documents/AiRasterToCadVectorizer.h"
 #include "documents/AiWordDocumentModel.h"
 
+#include <QApplication>
 #include <QBuffer>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -17,10 +21,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLibrary>
 #include <QLineEdit>
@@ -28,6 +34,10 @@
 #include <QPainter>
 #include <QPdfDocument>
 #include <QPushButton>
+#include <QScreen>
+#include <QSettings>
+#include <QShortcut>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -606,6 +616,42 @@ void AiArtifactPreviewPane::showFile(const QString &filePath)
     startLoad(false);
 }
 
+void AiArtifactPreviewPane::clearPreview()
+{
+    ++mGeneration;
+    ++mRegionToken;
+    mPath.clear();
+    mKind = Kind::None;
+    mPage = 1;
+    mPageCount = 0;
+    mPagePointSize = QSizeF();
+    mLayout.clear();
+    mScene = AiDrawingScene();
+    mLoadedStamp.clear();
+    mPreviewText.clear();
+    mLoading = false;
+    mReloadPending = false;
+    mLabels.clear();
+    mSessionStamps.clear();
+    if (mBadge) mBadge->hide();
+    if (mRegionBtn) mRegionBtn->setChecked(false);
+    if (mCanvas) mCanvas->setImage(QImage(), false);
+    if (mBrowser) mBrowser->clear();
+    if (mFileCombo) {
+        const QSignalBlocker blk(mFileCombo);
+        mFileCombo->clear();
+        mFileCombo->hide();
+    }
+    if (mTitle) {
+        mTitle->setText(tr("Предпросмотр"));
+        mTitle->setVisible(true);
+    }
+    rebuildLayoutTabs();
+    rewatch();
+    updateChrome();
+    setStatus(tr("В текущем диалоге пока нет документов для предпросмотра."));
+}
+
 void AiArtifactPreviewPane::refreshNow()
 {
     if (mPath.isEmpty()) return;
@@ -638,6 +684,11 @@ QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QStrin
     }
     mSessionStamps = stamps;
 
+    if (trackedOrdered.isEmpty()) {
+        clearPreview();
+        return {};
+    }
+
     if (mFileCombo) {
         const QSignalBlocker blk(mFileCombo);
         mFileCombo->clear();
@@ -647,6 +698,11 @@ QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QStrin
         const bool showCombo = mFileCombo->count() >= 2;
         mFileCombo->setVisible(showCombo);
         if (mTitle) mTitle->setVisible(!showCombo);
+    }
+
+    if (newest.isEmpty() && !mPath.isEmpty() && !stamps.contains(mPath)) {
+        // Active file belonged to a previous session: switch to the current session's latest artifact
+        newest = trackedOrdered.last().first;
     }
 
     if (newest.isEmpty()) {
@@ -1079,4 +1135,337 @@ void AiArtifactPreviewPane::applyTheme(bool dark)
     if (mRegionBtn) mRegionBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, dark, false, 12));
     if (mViewer) mViewer->applyTheme(dark);
     if (mKind == Kind::Html && !mPath.isEmpty() && !mLoadedStamp.isEmpty()) startLoad(false);
+}
+
+// ============================================================================
+// AiArtifactPreviewWindow — separate non-modal document preview window
+// ============================================================================
+
+AiArtifactPreviewWindow::AiArtifactPreviewWindow(QWidget *anchorChatWindow,
+                                                 AiChatDockWidget *dock,
+                                                 QWidget *parent)
+    : QWidget(parent,
+              Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
+                  Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint |
+                  Qt::WindowCloseButtonHint)
+    , mAnchorWindow(anchorChatWindow)
+    , mDock(dock)
+{
+    setObjectName(QStringLiteral("AiArtifactPreviewWindow"));
+    setWindowModality(Qt::NonModal);
+    setAttribute(Qt::WA_QuitOnClose, false);
+    setMinimumSize(420, 440);
+    if (anchorChatWindow && !anchorChatWindow->windowIcon().isNull()) {
+        setWindowIcon(anchorChatWindow->windowIcon());
+    }
+    updateWindowTitle();
+
+    auto *lay = new QVBoxLayout(this);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(0);
+
+    auto toggleFromShortcut = [this]() {
+        const bool wantVisible = !isVisible();
+        mPreviewDismissed = !wantVisible;
+        if (wantVisible) {
+            AiArtifactPreviewPane *pane = ensurePreviewPane();
+            if (pane->currentFilePath().isEmpty() && !mLastPreviewableFiles.isEmpty()) {
+                pane->showFile(mLastPreviewableFiles.last().first);
+            }
+        }
+        setPreviewVisible(wantVisible, true);
+    };
+
+    const QList<QKeySequence> toggleKeys{
+        QKeySequence(QStringLiteral("Ctrl+Shift+P")),
+        QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key(0x0417)), // Cyrillic 'З'
+        QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key(0x0437)), // Cyrillic 'з'
+    };
+    mShortcutOnSelf = new QShortcut(this);
+    mShortcutOnSelf->setKeys(toggleKeys);
+    mShortcutOnSelf->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(mShortcutOnSelf, &QShortcut::activated, this, toggleFromShortcut);
+
+    if (mAnchorWindow) {
+        mShortcutOnAnchor = new QShortcut(mAnchorWindow);
+        mShortcutOnAnchor->setKeys(toggleKeys);
+        mShortcutOnAnchor->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(mShortcutOnAnchor, &QShortcut::activated, this, toggleFromShortcut);
+    }
+
+    if (mDock) {
+        mDock->setPreviewPaneAvailable(true);
+        mDock->setPreviewPaneVisibleState(false, 0);
+        mTrackedSessionId = mDock->activeSessionId();
+
+        connect(mDock, &AiChatDockWidget::previewToggleRequested, this, [this](bool visible) {
+            mPreviewDismissed = !visible;
+            if (visible) {
+                AiArtifactPreviewPane *pane = ensurePreviewPane();
+                if (pane->currentFilePath().isEmpty() && !mLastPreviewableFiles.isEmpty()) {
+                    pane->showFile(mLastPreviewableFiles.last().first);
+                }
+            }
+            setPreviewVisible(visible, true);
+        });
+
+        connect(mDock, &AiChatDockWidget::previewFileInSidePaneRequested, this, [this](const QString &path) {
+            if (path.trimmed().isEmpty() || !QFileInfo::exists(path)) return;
+            mPreviewDismissed = false;
+            AiArtifactPreviewPane *pane = ensurePreviewPane();
+            pane->showFile(path);
+            updateWindowTitle();
+            setPreviewVisible(true, true);
+        });
+
+        connect(mDock, &AiChatDockWidget::activeSessionFilesChanged,
+                this, [this](const QStringList &, const QList<QPair<QString, QString>> &generated) {
+            const QString curSessionId = mDock ? mDock->activeSessionId() : QString();
+            const bool sessionSwitched = (curSessionId != mTrackedSessionId);
+            mTrackedSessionId = curSessionId;
+            mLastPreviewableFiles.clear();
+            for (const auto &g : generated) {
+                if (QFileInfo(g.first).isFile() && AiArtifactPreviewPane::canPreview(g.first)) {
+                    mLastPreviewableFiles.append(g);
+                }
+            }
+            if (mLastPreviewableFiles.isEmpty()) {
+                mPreviewDismissed = false;
+                if (mPane) {
+                    mPane->clearPreview();
+                }
+                updateWindowTitle();
+                if (isVisible()) {
+                    setPreviewVisible(false, false);
+                } else if (mDock) {
+                    mDock->setPreviewPaneVisibleState(false, 0);
+                }
+                return;
+            }
+
+            AiArtifactPreviewPane *pane = ensurePreviewPane();
+            const QString changed = pane->setSessionFiles(mLastPreviewableFiles);
+            updateWindowTitle();
+            if (!changed.isEmpty() && !mPreviewDismissed && !sessionSwitched) {
+                setPreviewVisible(true, false);
+            } else if (mDock) {
+                mDock->setPreviewPaneVisibleState(isVisible(), mLastPreviewableFiles.size());
+            }
+        });
+    }
+
+    AiHostRegistry::host()->connectThemeChanged(this, [this]() {
+        applyTheme(AiDialogTheme::isDark(this));
+    });
+}
+
+AiArtifactPreviewWindow::~AiArtifactPreviewWindow()
+{
+    saveWindowGeometry();
+}
+
+AiArtifactPreviewPane *AiArtifactPreviewWindow::ensurePreviewPane()
+{
+    if (mPane) return mPane;
+    mPane = new AiArtifactPreviewPane(this);
+    mPane->applyTheme(AiDialogTheme::isDark(this));
+    layout()->addWidget(mPane);
+    connect(mPane, &AiArtifactPreviewPane::previewLoaded, this, [this](const QString &, bool) {
+        updateWindowTitle();
+    });
+    connect(mPane, &AiArtifactPreviewPane::hideRequested, this, [this]() {
+        mPreviewDismissed = true;
+        setPreviewVisible(false, false);
+    });
+    connect(mPane, &AiArtifactPreviewPane::promptRequested,
+            this, [this](const QStringList &files, const QString &prompt) {
+        if (mDock) mDock->sendPromptWithAttachments(files, prompt, true);
+    });
+    connect(mPane, &AiArtifactPreviewPane::drawingMarkupRequested, this, [this](const QString &path) {
+        if (mDock) mDock->openDrawingMarkupForFile(path);
+    });
+    connect(mPane, &AiArtifactPreviewPane::openExternallyRequested, this, [this](const QString &path) {
+        if (mDock) mDock->openDeliverableFile(path);
+    });
+    return mPane;
+}
+
+void AiArtifactPreviewWindow::updateWindowTitle()
+{
+    const QString appName = AiHostRegistry::host()->appIdentity().displayName;
+    const QString curPath = mPane ? mPane->currentFilePath() : QString();
+    if (!curPath.isEmpty()) {
+        setWindowTitle(tr("Предпросмотр — %1 · %2").arg(QFileInfo(curPath).fileName(), appName));
+    } else {
+        setWindowTitle(tr("Предпросмотр документов · %1").arg(appName));
+    }
+}
+
+void AiArtifactPreviewWindow::setPreviewVisible(bool visible, bool activate)
+{
+    if (visible) {
+        ensurePreviewPane();
+        updateWindowTitle();
+        if (!mEverShown) {
+            restoreOrPlaceInitialGeometry();
+        }
+        if (isMinimized()) {
+            showNormal();
+        }
+        if (!isVisible()) {
+            show();
+        }
+        ensureOnScreen();
+        if (activate) {
+            raise();
+            activateWindow();
+        }
+    } else {
+        if (isVisible()) {
+            saveWindowGeometry();
+            hide();
+        }
+    }
+    if (mDock) {
+        mDock->setPreviewPaneVisibleState(visible && isVisible(), mLastPreviewableFiles.size());
+    }
+}
+
+void AiArtifactPreviewWindow::applyTheme(bool dark)
+{
+    if (mPane) mPane->applyTheme(dark);
+}
+
+void AiArtifactPreviewWindow::restoreOrPlaceInitialGeometry()
+{
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
+    const QByteArray saved = s.value(QStringLiteral("previewWindowGeometry")).toByteArray();
+    if (!saved.isEmpty() && restoreGeometry(saved)) {
+        mHasSavedGeometry = true;
+        ensureOnScreen();
+        return;
+    }
+
+    QScreen *scr = nullptr;
+    if (mAnchorWindow && mAnchorWindow->isVisible()) {
+        scr = QGuiApplication::screenAt(mAnchorWindow->frameGeometry().center());
+        if (!scr) scr = mAnchorWindow->screen();
+    }
+    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (!scr) {
+        resize(640, 800);
+        return;
+    }
+
+    const QRect avail = scr->availableGeometry();
+    const int sideFrame = 16;
+    const int topBotFrame = 42;
+    const int targetW = qBound(420, qMin(640, avail.width() * 44 / 100), qMax(420, avail.width() - sideFrame - 24));
+    const int anchorH = (mAnchorWindow && mAnchorWindow->height() >= 480) ? mAnchorWindow->height() : 800;
+    const int targetH = qBound(440, anchorH, qMax(440, avail.height() - topBotFrame - 24));
+    resize(targetW, targetH);
+
+    if (mAnchorWindow && mAnchorWindow->isVisible()) {
+        const QRect cg = mAnchorWindow->frameGeometry();
+        const int gap = 10;
+        const int spaceLeft = cg.left() - avail.left() - gap;
+        const int spaceRight = avail.right() - cg.right() - gap;
+        int x = avail.left() + (avail.width() - targetW) / 2;
+        if (spaceLeft >= targetW + sideFrame) {
+            x = cg.left() - gap - targetW - sideFrame;
+        } else if (spaceRight >= targetW + sideFrame) {
+            x = cg.right() + gap;
+        } else if (spaceLeft >= spaceRight && spaceLeft >= 420) {
+            const int fitW = qBound(420, spaceLeft - sideFrame, targetW);
+            resize(fitW, targetH);
+            x = qMax(avail.left() + 4, cg.left() - gap - fitW - sideFrame);
+        } else if (spaceRight >= 420) {
+            const int fitW = qBound(420, spaceRight - sideFrame, targetW);
+            resize(fitW, targetH);
+            x = cg.right() + gap;
+        }
+        const int y = qBound(avail.top() + 8, cg.top(), qMax(avail.top() + 8, avail.bottom() - targetH - topBotFrame - 8));
+        move(x, y);
+    } else {
+        move(avail.left() + qMax(12, (avail.width() - targetW) / 2),
+             avail.top() + qMax(12, (avail.height() - targetH) / 2));
+    }
+}
+
+void AiArtifactPreviewWindow::saveWindowGeometry() const
+{
+    if (!mEverShown && !mHasSavedGeometry) return;
+    if (isMaximized() || isMinimized()) return;
+    const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope, id.settingsOrg, id.settingsApp);
+    s.setValue(QStringLiteral("previewWindowGeometry"), saveGeometry());
+}
+
+void AiArtifactPreviewWindow::ensureOnScreen()
+{
+    QScreen *scr = QGuiApplication::screenAt(frameGeometry().center());
+    if (!scr) scr = screen();
+    if (!scr && mAnchorWindow) scr = mAnchorWindow->screen();
+    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (!scr || isMaximized()) return;
+
+    const QRect avail = scr->availableGeometry();
+    if (!avail.isValid() || avail.width() < 200 || avail.height() < 200) return;
+
+    const QRect fg = frameGeometry();
+    const QRect cg = geometry();
+    const int topFrame = (fg.isValid() && cg.isValid() && cg.top() > fg.top()) ? (cg.top() - fg.top()) : 34;
+    const int bottomFrame = (fg.isValid() && cg.isValid() && fg.bottom() > cg.bottom()) ? (fg.bottom() - cg.bottom()) : 8;
+    const int sideFrame = (fg.isValid() && cg.isValid() && fg.width() > cg.width()) ? (fg.width() - cg.width()) : 16;
+
+    const int maxW = qMax(420, avail.width() - sideFrame - 16);
+    const int maxH = qMax(440, avail.height() - topFrame - bottomFrame - 16);
+    const int newW = qMin(width(), maxW);
+    const int newH = qMin(height(), maxH);
+    if (newW != width() || newH != height()) resize(newW, newH);
+
+    const int minX = avail.left() + 4;
+    const int maxX = qMax(minX, avail.right() - (newW + sideFrame) - 4);
+    const int minY = avail.top() + 4;
+    const int maxY = qMax(minY, avail.bottom() - (newH + topFrame + bottomFrame) - 4);
+    const int curX = fg.isValid() ? fg.left() : x();
+    const int curY = fg.isValid() ? fg.top() : y();
+    const int cx = qBound(minX, curX, maxX);
+    const int cy = qBound(minY, curY, maxY);
+    if (cx != curX || cy != curY) move(cx, cy);
+}
+
+void AiArtifactPreviewWindow::allowRealCloseAndClose()
+{
+    mAllowRealClose = true;
+    saveWindowGeometry();
+    if (isVisible()) hide();
+    close();
+}
+
+void AiArtifactPreviewWindow::showEvent(QShowEvent *ev)
+{
+    QWidget::showEvent(ev);
+    if (!mEverShown) {
+        mEverShown = true;
+        QPointer<AiArtifactPreviewWindow> self(this);
+        QTimer::singleShot(0, this, [self]() {
+            if (self && self->isVisible()) self->ensureOnScreen();
+        });
+    }
+    if (mDock) mDock->setPreviewPaneVisibleState(true, mLastPreviewableFiles.size());
+}
+
+void AiArtifactPreviewWindow::closeEvent(QCloseEvent *ev)
+{
+    saveWindowGeometry();
+    if (!mAllowRealClose) {
+        mPreviewDismissed = true;
+        hide();
+        if (mDock) mDock->setPreviewPaneVisibleState(false, mLastPreviewableFiles.size());
+        ev->ignore();
+        return;
+    }
+    ev->accept();
 }

@@ -33,6 +33,66 @@ bool isWritten(const AiTargetVerificationRecord &r)
 }
 
 
+QString inferNormalizedToolErrorCode(const QString &toolName, const QJsonObject &rawToolResult)
+{
+    const QString denial = rawToolResult.value(QStringLiteral("denial_code")).toString().trimmed();
+    if (!denial.isEmpty()) return denial;
+    const QString explicitCode = rawToolResult.value(QStringLiteral("error_code")).toString().trimmed();
+    if (!explicitCode.isEmpty()) return explicitCode;
+    if (rawToolResult.value(QStringLiteral("ok")).toBool(false)) return QString();
+
+    const QString err = rawToolResult.value(QStringLiteral("error")).toString().toLower();
+    if (err.contains(QLatin1String("timeout")) ||
+        err.contains(QStringLiteral("таймаут")) ||
+        err.contains(QStringLiteral("истекло время"))) {
+        return QStringLiteral("timeout");
+    }
+    if (err.contains(QLatin1String("not found")) ||
+        err.contains(QLatin1String("no such file")) ||
+        err.contains(QStringLiteral("не найден")) ||
+        err.contains(QStringLiteral("не существует"))) {
+        return QStringLiteral("file_not_found");
+    }
+    if (err.contains(QLatin1String("json")) ||
+        err.contains(QLatin1String("parse")) ||
+        err.contains(QStringLiteral("разобрать"))) {
+        return QStringLiteral("parse_error");
+    }
+    if (err.contains(QLatin1String("permission")) ||
+        err.contains(QLatin1String("access denied")) ||
+        err.contains(QLatin1String("read-only")) ||
+        err.contains(QStringLiteral("нет доступа"))) {
+        return QStringLiteral("io_write_failed");
+    }
+    if (err.contains(QStringLiteral("укажите")) ||
+        err.contains(QStringLiteral("обязательн")) ||
+        err.contains(QStringLiteral("параметр")) ||
+        err.contains(QLatin1String("argument")) ||
+        err.contains(QLatin1String("schema")) ||
+        err.contains(QLatin1String("invalid")) ||
+        err.contains(QStringLiteral("некорректн"))) {
+        return QStringLiteral("schema_error");
+    }
+
+    const QString tn = toolName.trimmed().toLower();
+    if (tn.contains(QLatin1String("dwg")) || tn.contains(QLatin1String("dxf")) ||
+        tn.contains(QLatin1String("autocad"))) {
+        return QStringLiteral("dwg_error");
+    }
+    if (tn.contains(QLatin1String("pdf"))) return QStringLiteral("pdf_error");
+    if (tn.contains(QLatin1String("excel")) || tn.contains(QLatin1String("xlsx"))) {
+        return QStringLiteral("excel_error");
+    }
+    if (tn.contains(QLatin1String("word")) || tn.contains(QLatin1String("docx"))) {
+        return QStringLiteral("word_error");
+    }
+    if (tn.contains(QLatin1String("ifc"))) return QStringLiteral("ifc_error");
+    if (tn.contains(QLatin1String("render")) || tn.contains(QLatin1String("preview"))) {
+        return QStringLiteral("render_failed");
+    }
+    return QStringLiteral("tool_failed");
+}
+
 bool isMutatingEffectSet(AiToolEffects effects)
 {
     return effects.testFlag(AiToolEffect::ExportFile) ||
@@ -497,6 +557,7 @@ AiAgentCommandResult AiAgentRunner::continueTurn(quint64 expectedStateVersion,
     mStepLimitWrapupSent = false;
     mAwaitingStepLimitWrapup = false;
     mAwaitingVerificationCorrectiveTurn = false;
+    mAwaitingStaleCorrectiveTurn = false;
     mAwaitingMalformedJsonRepair = false;
     mStepCotLoopAborted = false;
     mCycleGuard.reset();
@@ -974,7 +1035,11 @@ void AiAgentRunner::pumpLoop()
         transitionTo(AiAgentRunState::RequestingModel, QStringLiteral("state_changed"), stepId,
                      QJsonObject{{QStringLiteral("turn"), mStepCount}});
 
-        const FittedRequest fitted = fitRequestToWindow(stepId, sendToolFreeWrapup);
+        FittedRequest fitted;
+        {
+            AiScopedGuiOperation guiOp(QStringLiteral("runner_fit_request"), mRunCtx.runId);
+            fitted = fitRequestToWindow(stepId, sendToolFreeWrapup);
+        }
         if (!fitted.refusal.isEmpty()) {
             mLastError = fitted.refusal;
             mDecisions.append(QStringLiteral("context_window_too_small"));
@@ -983,7 +1048,7 @@ void AiAgentRunner::pumpLoop()
             return;
         }
         const QJsonArray toolsForReq = fitted.tools;
-        const int toolsBytes = static_cast<int>(QJsonDocument(toolsForReq).toJson(QJsonDocument::Compact).size());
+        const int toolsBytes = static_cast<int>(mLastMeasuredBudget.toolSchemasBytes);
         if (AiMessageDialect::hasImages(fitted.messages) && !AiLlmClient::capabilities(mConfig.profile).images) {
             notifyCapability(QStringLiteral("images"), AiLlmClient::capabilityNotice(QStringLiteral("images")), stepId);
         }
@@ -1233,6 +1298,31 @@ void AiAgentRunner::finalizeVerificationFailure(const QString &stepId)
     transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId, payload);
 }
 
+void AiAgentRunner::finalizeStaleFailure(const QString &stepId)
+{
+    mLastError = QStringLiteral("Обнаружен устаревший результат после изменения исходного файла.");
+    mDeliveryStatus = mVerificationLedger.hasAnyVerified()
+        ? AiRunDeliveryStatus::PartialResult
+        : AiRunDeliveryStatus::Error;
+    mLastDeliveryReason = QStringLiteral("stale_output");
+    mDecisions.append(QStringLiteral("stale_artifact_blocked"));
+    QJsonObject payload = mVerificationLedger.toJson();
+    payload.insert(QStringLiteral("error"), mLastError);
+    payload.insert(QStringLiteral("content"), mFinalAnswer);
+    payload.insert(QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus));
+    payload.insert(QStringLiteral("delivery_reason"), mLastDeliveryReason);
+    QJsonArray savedArr;
+    for (const AiTargetVerificationRecord &r : mVerificationLedger.allRecords()) {
+        if (r.fileExistsAndHashed && !r.targetKey.isEmpty()) {
+            savedArr.append(QFileInfo(r.targetKey).fileName());
+        }
+    }
+    if (!savedArr.isEmpty()) {
+        payload.insert(QStringLiteral("saved_files"), savedArr);
+    }
+    transitionTo(AiAgentRunState::Stale, QStringLiteral("stale_artifact"), stepId, payload);
+}
+
 void AiAgentRunner::handleModelResponse(const QString &responseId,
                                         const AiLlmResponse &resp,
                                         const QString &stepId)
@@ -1290,6 +1380,13 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     }
 
     if (!resp.ok) {
+        if (mAwaitingStaleCorrectiveTurn) {
+            mAwaitingStaleCorrectiveTurn = false;
+            mFinalAnswer = mSavedFinalAnswerBeforeCorrection;
+            mSavedFinalAnswerBeforeCorrection.clear();
+            finalizeStaleFailure(stepId);
+            return;
+        }
         if (mAwaitingVerificationCorrectiveTurn) {
             // Fixed-length offline transport exhausted on optional corrective step:
             // preserve the model's earlier answer & true ledger status (PartialResult/Error) instead of clobbering it.
@@ -1335,6 +1432,7 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     }
 
     mAwaitingVerificationCorrectiveTurn = false;
+    mAwaitingStaleCorrectiveTurn = false;
     mAwaitingMalformedJsonRepair = false;
     mExecutionBudget.recordModelUsage(resp.usage.promptTokens, resp.usage.completionTokens, resp.usage.costUsd);
     if (resp.usage.promptTokens > 1000 && mLastEstimatedTokens > 1000) {
@@ -1514,13 +1612,43 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         }
         if (mVerificationLedger.hasAnyStale()) {
             mFinalAnswer = resp.content;
-            mLastError = QStringLiteral("Обнаружен устаревший результат после изменения исходного файла.");
-            mDeliveryStatus = mVerificationLedger.hasAnyVerified()
-                ? AiRunDeliveryStatus::PartialResult
-                : AiRunDeliveryStatus::Error;
-            mDecisions.append(QStringLiteral("stale_artifact_blocked"));
-            transitionTo(AiAgentRunState::Stale, QStringLiteral("stale_artifact"), stepId,
-                         mVerificationLedger.toJson());
+            if (mVerificationCorrectiveTurnsUsed < mConfig.maxVerificationCorrectiveTurns) {
+                ++mVerificationCorrectiveTurnsUsed;
+                mAwaitingStaleCorrectiveTurn = true;
+                mSavedFinalAnswerBeforeCorrection = resp.content;
+
+                QStringList lines;
+                QJsonArray staleArr;
+                for (const AiTargetVerificationRecord &sr : mVerificationLedger.staleRecords()) {
+                    lines << QStringLiteral("- %1 (%2): %3")
+                                 .arg(sr.targetKey, sr.toolName,
+                                      sr.staleReason.isEmpty() ? QStringLiteral("stale") : sr.staleReason);
+                    staleArr.append(QJsonObject{
+                        {QStringLiteral("target_key"), sr.targetKey},
+                        {QStringLiteral("tool"), sr.toolName},
+                        {QStringLiteral("stale_reason"), sr.staleReason}
+                    });
+                }
+                const QString correctivePrompt = QStringLiteral(
+                    "Нельзя завершить задачу: обнаружены производные файлы, устаревшие после обновления исходных файлов:\n%1\n"
+                    "Пересобери устаревшие производные файлы (например, PDF/превью/отчёт) из актуальной версии исходного файла перед итоговым ответом.")
+                    .arg(lines.join(QLatin1Char('\n')));
+                mMessages.append(QJsonObject{
+                    {QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("content"), correctivePrompt}
+                });
+                emitEvent(QStringLiteral("verification_corrective_turn"), stepId, QJsonObject{
+                    {QStringLiteral("attempt"), mVerificationCorrectiveTurnsUsed},
+                    {QStringLiteral("stale_targets"), staleArr}
+                });
+                mDecisions.append(QStringLiteral("stale_corrective_turn"));
+                transitionTo(AiAgentRunState::Checking, QStringLiteral("state_changed"), stepId);
+                if (mDeps.transport && !mDeps.transport->isOffline()) {
+                    pumpLoop();
+                }
+                return;
+            }
+            finalizeStaleFailure(stepId);
             return;
         }
         if (mVerificationLedger.hasAnyFailure()) {
@@ -1589,7 +1717,10 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
         mFinalAnswer = resp.content;
         const QString incompleteNote = AiLlmClient::incompleteAnswerNote(resp.incompleteReason);
-        mUnfinishedNote = unfinishedWorkNote(resp.content);
+        {
+            AiScopedGuiOperation guiOp(QStringLiteral("runner_unfinished_note"), mRunCtx.runId);
+            mUnfinishedNote = unfinishedWorkNote(resp.content);
+        }
         // Part of the answer itself: the chat, the scheduler, a specialist's caller and the CLI all read it.
         if (!incompleteNote.isEmpty()) mFinalAnswer += QStringLiteral("\n\n") + incompleteNote;
         // A specialist answers with JSON for the lead agent, and its refused calls are reported separately.
@@ -1676,14 +1807,21 @@ void AiAgentRunner::completeToolCallExecution(const AiToolCall &tc,
         mHadAnyMutationAttempt = true;
     }
     if (!wasDenied && (isMutatingTool || (toolOk && static_cast<bool>(mDeps.editVerificationGate)))) {
-        const AiTargetVerificationRecord rec = AiEditSelfVerificationGate::assessMutatingToolResult(
-            tc.name, tc.id, normArgs, rawToolResult, beforeSha,
-            mDeps.workspaceOverlay && mDeps.workspaceOverlay->mode() == AiWorkspaceOverlayMode::PlanStaging,
-            mDeps.editVerificationGate, nowUtcMs());
+        AiTargetVerificationRecord rec;
+        {
+            AiScopedGuiOperation guiOp(QStringLiteral("assess_mutating_tool:") + tc.name, mRunCtx.runId);
+            rec = AiEditSelfVerificationGate::assessMutatingToolResult(
+                tc.name, tc.id, normArgs, rawToolResult, beforeSha,
+                mDeps.workspaceOverlay && mDeps.workspaceOverlay->mode() == AiWorkspaceOverlayMode::PlanStaging,
+                mDeps.editVerificationGate, nowUtcMs());
+        }
         mVerificationLedger.recordAssessment(rec);
-        if (isWritten(rec)) mVerificationLedger.healWrongPathFailures(rec.toolName, rec.targetKey, userRequest());
-        for (const QString &dep : AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, normArgs)) {
-            mVerificationLedger.registerDependency(rec.targetKey, dep);
+        if (isWritten(rec)) {
+            mVerificationLedger.healWrongPathFailures(rec.toolName, rec.targetKey, userRequest());
+            bool isCollectionAssembly = false;
+            const QStringList upstreamInputs =
+                AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, normArgs, &isCollectionAssembly);
+            mVerificationLedger.recordArtifactInputs(rec.targetKey, upstreamInputs, isCollectionAssembly);
         }
         if (toolOk) {
             rawToolResult.insert(QStringLiteral("verification"), rec.outcome.toJson());
@@ -1703,8 +1841,7 @@ void AiAgentRunner::completeToolCallExecution(const AiToolCall &tc,
         rawToolResult.value(QStringLiteral("ok")).toBool(false),
         ranOnGuiThread,
         isHeavyTool,
-        rawToolResult.value(QStringLiteral("denial_code")).toString(
-            rawToolResult.value(QStringLiteral("error_code")).toString()),
+        inferNormalizedToolErrorCode(tc.name, rawToolResult),
         rawToolResult.value(QStringLiteral("error")).toString(),
         mRunCtx.runId);
 
@@ -2638,7 +2775,7 @@ bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, 
                         AiRuntimeTelemetry::instance().recordToolExecution(
                             tc.name, r.durationMs, rawToolResult.value(QStringLiteral("ok")).toBool(false),
                             /*ranOnGuiThread=*/false, AiAgentService::isHeavyBackgroundTool(tc.name),
-                            rawToolResult.value(QStringLiteral("error_code")).toString(),
+                            inferNormalizedToolErrorCode(tc.name, rawToolResult),
                             rawToolResult.value(QStringLiteral("error")).toString(),
                             mRunCtx.runId);
                         finishExecutedToolRecord(tc, normArgs, rawToolResult, r.durationMs, stepId);
@@ -2691,6 +2828,12 @@ bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, 
         }
         mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
         mExecutionBudget.recordToolCall();
+        AiRuntimeTelemetry::instance().recordToolExecution(
+            tc.name, r.durationMs, rawToolResult.value(QStringLiteral("ok")).toBool(false),
+            /*ranOnGuiThread=*/false, AiAgentService::isHeavyBackgroundTool(tc.name),
+            inferNormalizedToolErrorCode(tc.name, rawToolResult),
+            rawToolResult.value(QStringLiteral("error")).toString(),
+            mRunCtx.runId);
         finishExecutedToolRecord(tc, normArgs, rawToolResult, r.durationMs, stepId);
     }
 

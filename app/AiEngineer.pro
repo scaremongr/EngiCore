@@ -33,7 +33,7 @@ SOURCES += \
 LIBS += -lAiCore -lAiCoreUi
 
 msvc {
-    LIBS += -ldelayimp -ladvapi32
+    LIBS += -ldelayimp -ladvapi32 -luser32
     CONFIG(debug, debug|release) {
         QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdfd.dll
     } else {

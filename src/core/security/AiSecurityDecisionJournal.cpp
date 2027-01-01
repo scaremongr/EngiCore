@@ -74,6 +74,24 @@ AiSecurityDecisionJournal::AiSecurityDecisionJournal(const QString &journalDir,
     reloadIndex();
 }
 
+AiSecurityDecisionJournal::AiSecurityDecisionJournal(const QString &journalDir,
+                                                     int maxRecordsPerFile,
+                                                     FastAppendTag)
+    : mJournalDir(journalDir)
+    , mMaxRecordsPerFile(qMax(1, maxRecordsPerFile))
+    , mLastHash(genesisHash())
+{
+    QDir().mkpath(mJournalDir);
+    reloadTailForAppend();
+}
+
+std::unique_ptr<AiSecurityDecisionJournal> AiSecurityDecisionJournal::openForFastAppend(const QString &journalDir,
+                                                                                        int maxRecordsPerFile)
+{
+    return std::unique_ptr<AiSecurityDecisionJournal>(
+        new AiSecurityDecisionJournal(journalDir, maxRecordsPerFile, FastAppendTag{}));
+}
+
 void AiSecurityDecisionJournal::setMandatorySink(IAiMandatoryAuditSink *sink, bool required)
 {
     mMandatorySink = sink;
@@ -160,6 +178,53 @@ void AiSecurityDecisionJournal::reloadIndex()
         }
         if (path == active) {
             mActiveRecordCount = lineCount;
+        }
+    }
+}
+
+void AiSecurityDecisionJournal::reloadTailForAppend()
+{
+    mLastSeq = 0;
+    mLastHash = genesisHash();
+    mActiveRecordCount = 0;
+    mSeenEventIds.clear();
+    mOutcomeCounters.clear();
+
+    auto parseSegment = [this](const QString &path, bool isActive) -> int {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return 0;
+        }
+        int lineCount = 0;
+        while (!f.atEnd()) {
+            const QByteArray line = f.readLine().trimmed();
+            if (line.isEmpty()) continue;
+            const QJsonDocument doc = QJsonDocument::fromJson(line);
+            if (!doc.isObject()) continue;
+            const AiDecisionJournalRecord rec = AiDecisionJournalRecord::fromJson(doc.object());
+            ++lineCount;
+            if (!rec.eventId.isEmpty() && !mSeenEventIds.contains(rec.eventId)) {
+                mSeenEventIds.insert(rec.eventId);
+                mOutcomeCounters[rec.outcome] = mOutcomeCounters.value(rec.outcome, 0) + 1;
+            }
+            mLastSeq = rec.sequenceNumber;
+            mLastHash = rec.recordHash;
+        }
+        if (isActive) {
+            mActiveRecordCount = lineCount;
+        }
+        return lineCount;
+    };
+
+    const QString active = activeJournalPath();
+    const int activeLines = QFile::exists(active) ? parseSegment(active, true) : 0;
+    if (activeLines == 0) {
+        QDir dir(mJournalDir);
+        const QStringList segs = dir.entryList(QStringList() << QStringLiteral("decision_journal.seg*.jsonl"),
+                                               QDir::Files,
+                                               QDir::Name);
+        if (!segs.isEmpty()) {
+            parseSegment(dir.filePath(segs.last()), false);
         }
     }
 }

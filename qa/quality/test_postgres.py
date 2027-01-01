@@ -217,21 +217,70 @@ class RoundTrip(unittest.TestCase):
                 "1|positive",
             )
 
-            # Prod disable (environment = 'prod') inserts/updates nothing
-            pg.run_sql("UPDATE public.ai_quality_config SET feedback_enabled = true, environment = 'prod' WHERE id = 1")
-            self.assertEqual(self._send(pg, disabled_row, user="w8_writer"), "disabled")
-            disabled_cnt = pg.run_sql(
-                f"SELECT count(*) FROM public.ai_user_feedback WHERE answer_id = '{disabled_row['answer_id']}'::uuid"
+            # Prod environment is now allowed when feedback_enabled = true; Tier-2 incident_details is gated by allow_details
+            pg.run_sql("UPDATE public.ai_quality_config SET feedback_enabled = true, allow_details = true, environment = 'prod', rate_limit_per_min = 30 WHERE id = 1")
+            pg.run_sql("GRANT SELECT ON TABLE public.v_ai_quality_incidents TO w8_reader")
+            prod_row = example(day=today_s, rating="negative", reason="incorrect")
+            prod_row["incident_details"] = {
+                "comment": "Неверные единицы измерения в штампе",
+                "model_id": "qwen3:32b",
+                "execution_mode": "autonomous",
+                "reasoning_effort": "medium",
+                "project_id": 42,
+                "plot_id": 1001,
+                "file_name": "plan_ov.dwg",
+                "session_id": "sess-1",
+                "dlp_redacted": True,
+                "prompt_excerpt": "Проверь [ORG_1]",
+                "answer_excerpt": "Готово",
+                "tool_trace": [{"tool": "inspect_dwg", "ok": True, "ms": 120}],
+            }
+            self.assertEqual(self._send(pg, prod_row, user="w8_writer"), "accepted")
+            inc_row = pg.run_sql(
+                f"SELECT user_login, model_id, project_id, plot_id, dlp_redacted, user_comment "
+                f"FROM public.v_ai_quality_incidents WHERE answer_id = '{prod_row['answer_id']}'::uuid",
+                user="w8_reader",
             ).stdout.strip()
-            self.assertEqual(disabled_cnt, "0")
+            self.assertEqual(inc_row, "w8_writer|qwen3:32b|42|1001|t|Неверные единицы измерения в штампе")
+
+            # Unknown key inside incident_details must be rejected
+            bad_det = example(day=today_s, rating="negative", reason="incorrect")
+            bad_det["incident_details"] = {"secret_key": "nope"}
+            self._send(pg, bad_det, user="w8_writer", error=True)
+
+            # Revising to positive without incident_details removes the Tier-2 detail row
+            self.assertEqual(
+                self._send(pg, dict(prod_row, revision=2, rating="positive", reason="none"), user="w8_writer")
+                if "incident_details" not in dict(prod_row, revision=2, rating="positive", reason="none")
+                else self._send(pg, {k: v for k, v in dict(prod_row, revision=2, rating="positive", reason="none").items() if k != "incident_details"}, user="w8_writer"),
+                "accepted",
+            )
+            inc_cnt = pg.run_sql(
+                f"SELECT count(*) FROM public.ai_user_feedback_details WHERE answer_id = '{prod_row['answer_id']}'::uuid"
+            ).stdout.strip()
+            self.assertEqual(inc_cnt, "0")
+
+            # When allow_details = false, Tier-1 rating is accepted and incident_details is dropped
+            pg.run_sql("UPDATE public.ai_quality_config SET allow_details = false WHERE id = 1")
+            no_det_row = example(day=today_s, rating="negative", reason="slow")
+            no_det_row["incident_details"] = {"comment": "Should not be stored"}
+            self.assertEqual(self._send(pg, no_det_row, user="w8_writer"), "accepted")
+            self.assertEqual(
+                pg.run_sql(f"SELECT count(*) FROM public.ai_user_feedback_details WHERE answer_id = '{no_det_row['answer_id']}'::uuid").stdout.strip(),
+                "0",
+            )
+            pg.run_sql("UPDATE public.ai_quality_config SET allow_details = true WHERE id = 1")
 
             # Role isolation across all tables and purge function
             for role in ("w8_writer", "w8_writer_b", "w8_reader"):
-                for tbl in ("public.ai_user_feedback", "public.ai_quality_config", "public.ai_quality_rate_limits"):
+                for tbl in ("public.ai_user_feedback", "public.ai_user_feedback_details", "public.ai_quality_config", "public.ai_quality_rate_limits"):
                     pg.run_sql(f"SELECT * FROM {tbl}", user=role, expect_error=True)
-                    pg.run_sql(f"UPDATE {tbl} SET org_id = 'x'" if tbl != "public.ai_quality_rate_limits"
-                               else f"UPDATE {tbl} SET write_count = 0", user=role, expect_error=True)
+                    pg.run_sql(f"UPDATE {tbl} SET org_id = 'x'" if tbl in ("public.ai_user_feedback", "public.ai_quality_config")
+                               else (f"UPDATE {tbl} SET write_count = 0" if tbl == "public.ai_quality_rate_limits" else f"UPDATE {tbl} SET user_comment = 'x'"),
+                               user=role, expect_error=True)
                 pg.run_sql("SELECT public.fn_ai_quality_purge_expired_v1()", user=role, expect_error=True)
+            for writer_role in ("w8_writer", "w8_writer_b"):
+                pg.run_sql("SELECT * FROM public.v_ai_quality_incidents", user=writer_role, expect_error=True)
 
             # View must strictly expose (day, build_id, delivery, rating, reason, answers) with zero PII
             cols = pg.run_sql(
@@ -496,6 +545,113 @@ class RoundTrip(unittest.TestCase):
                 )
             self.assertEqual(snap["changed_days"], [])
             self.assertEqual(snap["days"][today]["groups"][0]["total"], 1)
+        finally:
+            pg.stop_and_cleanup()
+
+    def test_model_metrics_outcome_signals_and_w7_link_roundtrip(self):
+        pg = self._start_pg()
+        try:
+            for _ in range(2):
+                pg.run_file(MIGRATION, user="postgres")
+            self._grant(pg)
+            pg.run_sql("""
+                GRANT SELECT ON public.v_ai_model_quality_daily TO w8_reader;
+                GRANT SELECT ON public.v_ai_quality_incidents TO w8_reader;
+            """)
+            today = datetime.now(timezone.utc).date().isoformat()
+
+            # Turn 1: PlanStaging draft on qwen3-32b -> later abandoned on chat close (silent unrated)
+            plan_row = example(
+                day=today,
+                delivery="draft",
+                rating="unrated",
+                reason="none",
+                model_tag="qwen3-32b",
+                execution_mode="plan_staging",
+                reasoning_effort="medium",
+                outcome_signal="plan_staged",
+                turn_ms=4200,
+                ttft_ms=650,
+                tool_calls=2,
+                tool_errors=0,
+                max_gui_stall_ms=95,
+            )
+            self.assertEqual(self._send(pg, plan_row, user="w8_writer"), "accepted")
+            # Duplicate same revision & outcome_signal
+            self.assertEqual(self._send(pg, plan_row, user="w8_writer"), "duplicate")
+            # Revision 2: user closes chat without applying -> plan_abandoned (preserves turn_ms=4200!)
+            abandoned = dict(plan_row, revision=2, outcome_signal="plan_abandoned", turn_ms=0, ttft_ms=0)
+            self.assertEqual(self._send(pg, abandoned, user="w8_writer"), "accepted")
+
+            # Turn 2: Negative incident with W7 run_id correlation + subsequent plan_discarded revision
+            inc_row = example(
+                day=today,
+                delivery="verified_delivery",
+                rating="negative",
+                reason="slow",
+                model_tag="qwen3-32b",
+                execution_mode="autonomous",
+                reasoning_effort="high",
+                outcome_signal="none",
+                turn_ms=18500,
+                ttft_ms=6100,
+                tool_calls=3,
+                tool_errors=1,
+                max_gui_stall_ms=410,
+                incident_details={
+                    "comment": "Долгий старт генерации",
+                    "model_id": "qwen3:32b",
+                    "execution_mode": "autonomous",
+                    "reasoning_effort": "high",
+                    "w7_run_id": "run-w7-corr-001",
+                    "turn_ms": 18500,
+                    "ttft_ms": 6100,
+                    "prompt_tokens": 12400,
+                    "completion_tokens": 920,
+                    "compaction_count": 1,
+                    "max_gui_stall_ms": 410,
+                    "tool_trace": [{"tool": "build_dwg_drawing", "ok": True, "ms": 3120}],
+                },
+            )
+            self.assertEqual(self._send(pg, inc_row, user="w8_writer"), "accepted")
+            # Revision 2 updates outcome_signal to turn_undone without wiping Tier-2 incident details
+            undone = dict(inc_row, revision=2, outcome_signal="turn_undone")
+            undone.pop("incident_details", None)
+            self.assertEqual(self._send(pg, undone, user="w8_writer"), "accepted")
+
+            # Invalid outcome_signal / negative turn_ms rejected
+            self._send(pg, example(day=today, outcome_signal="hacked_signal"), user="w8_writer", error=True)
+            self._send(pg, example(day=today, turn_ms=-5), user="w8_writer", error=True)
+
+            mrows = pg.run_sql("""
+                SELECT model_tag, sum(answers), sum(sum_turn_ms), sum(sum_ttft_ms),
+                       sum(answers) FILTER (WHERE outcome_signal = 'plan_abandoned'),
+                       sum(answers) FILTER (WHERE outcome_signal = 'turn_undone'),
+                       max(peak_gui_stall_ms)
+                FROM public.v_ai_model_quality_daily
+                GROUP BY model_tag
+            """, user="w8_reader").stdout.strip()
+            self.assertEqual(mrows, "qwen3-32b|2|22700|6750|1|1|410")
+
+            inc_check = pg.run_sql("""
+                SELECT model_tag, outcome_signal, w7_run_id, turn_ms, ttft_ms,
+                       prompt_tokens, completion_tokens, compaction_count, max_gui_stall_ms
+                FROM public.v_ai_quality_incidents
+            """, user="w8_reader").stdout.strip()
+            self.assertEqual(inc_check, "qwen3-32b|turn_undone|run-w7-corr-001|18500|6100|12400|920|1|410")
+
+            py_models = monitor.analyze_models([plan_row, abandoned, inc_row, undone])
+            self.assertEqual(len(py_models), 1)
+            self.assertEqual(py_models[0]["model_tag"], "qwen3-32b")
+            self.assertEqual(py_models[0]["plans_abandoned"], 1)
+            self.assertEqual(py_models[0]["turns_undone"], 1)
+            self.assertEqual(py_models[0]["avg_turn_ms"], 11350)
+
+            pg.run_file(ROLLBACK, user="postgres")
+            self.assertEqual(
+                pg.run_sql("SELECT to_regclass('public.v_ai_model_quality_daily') IS NULL").stdout.strip(),
+                "t",
+            )
         finally:
             pg.stop_and_cleanup()
 

@@ -2,6 +2,7 @@
 #define AISTANDALONEQUALITYMONITOR_H
 
 #include "AiQualityBar.h"
+#include "AiQualityReportUtils.h"
 
 #include <QJsonObject>
 #include <QList>
@@ -30,6 +31,7 @@ struct AiStandaloneQualityFilter {
     QString buildA;
     QString buildB;
     QString operationClass;
+    QString modelTag;
     QString reason;
 };
 
@@ -61,6 +63,7 @@ struct AiStandaloneQualityDashboard {
     int retentionDays = 90;
     QStringList observedBuilds;
     QStringList observedOperations;
+    QStringList observedModels;
     QString lastEventUtc;
 
     // W8 Feedback KPIs
@@ -93,6 +96,15 @@ struct AiStandaloneQualityDashboard {
     QString qComparison;
     QString qRuntimeBottlenecks;
 
+    // Daily trend & Build A vs Build B comparison & Tier-2 incidents
+    QList<AiQualityDailyPoint> dailyPoints;
+    AiQualityBuildSummary buildASummary;
+    AiQualityBuildSummary buildBSummary;
+    QString comparisonSummary;
+    int comparisonCalloutKind = 0;
+    QList<AiQualityModelSummary> modelRows;
+    QList<AiQualityIncidentItem> incidents;
+
     QList<AiStandaloneComplaintRow> complaintRows;
     QList<AiStandaloneRuntimeRow> runtimeRows;
     AiStandaloneDeliveryStats stats;
@@ -108,7 +120,9 @@ public:
     enum class ExportFormat {
         CsvAggregates,
         JsonAggregates,
-        HtmlBundle
+        HtmlBundle,
+        HtmlFullIncidents,
+        JsonFullIncidents
     };
 
     explicit AiStandaloneQualityMonitor(QObject *parent = nullptr);
@@ -119,17 +133,26 @@ public:
     QString buildId() const override;
     quint64 contextGeneration() const override;
     QJsonObject metadata() const override;
+    bool allowsIncidentDetails() const override { return mEnabled && mAllowDetails; }
+    bool captureAllTurns() const override { return mEnabled && mAllowDetails && mCaptureAllTurns; }
+    bool allowsInteractivePrompt() const override { return mEnabled && mShowInteractivePrompt; }
     void recordContextDrop() override;
     void submit(const QJsonObject &item) override;
 
     // Configuration (persisted in QSettings using QSettings::defaultFormat())
     bool isEnabled() const { return mEnabled; }
+    bool allowDetails() const { return mAllowDetails; }
+    bool captureAllTurnsEnabled() const { return mCaptureAllTurns; }
+    bool showInteractivePrompt() const { return mShowInteractivePrompt; }
     QString directory() const { return mDirectory; }
     int retentionDays() const { return mRetentionDays; }
     static QString defaultDirectory();
 
     void configure(bool enabled, const QString &dirPath, int retentionDays, bool persist = true);
     void setEnabled(bool enabled);
+    void setAllowDetails(bool allow);
+    void setCaptureAllTurns(bool allow);
+    void setShowInteractivePrompt(bool show);
     void setDirectory(const QString &dirPath);
     void setRetentionDays(int days);
     void shutdown();
@@ -160,6 +183,9 @@ private:
     static QString sanitizeDim(const QString &raw, const QString &fallback);
 
     bool mEnabled = false;
+    bool mAllowDetails = true;
+    bool mCaptureAllTurns = false;
+    bool mShowInteractivePrompt = true;
     bool mShutdownDone = false;
     QString mDirectory;
     int mRetentionDays = 90;

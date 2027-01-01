@@ -22,6 +22,7 @@
 #include "AiPlanReviewDialog.h"
 #include "AiPrivacyShield.h"
 #include "AiQualityBar.h"
+#include "AiQualityReportUtils.h"
 #include "AiRuntimeTelemetry.h"
 #include "AiSessionDeliverables.h"
 #include "security/AiVisionPrivacyGate.h"
@@ -575,9 +576,15 @@ void tst_AiDrawingUi::testW8RateSuccessfulAnswer()
     const auto original = read();
     QCOMPARE(original.value("delivery").toString(), QStringLiteral("answer"));
     QCOMPARE(original.value("rating").toString(), QStringLiteral("unrated"));
+    // 1-click best-practice UX: clicking bad immediately records negative/other even if user closes the optional strip.
     bad->click();
+    QCOMPARE(read().value("rating").toString(), QStringLiteral("negative"));
+    QCOMPARE(read().value("reason").toString(), QStringLiteral("other"));
     cancel->click();
-    QCOMPARE(read(), original);
+    QCOMPARE(read().value("rating").toString(), QStringLiteral("negative"));
+    QCOMPARE(read().value("reason").toString(), QStringLiteral("other"));
+    const int revAfterDismiss = read().value("revision").toInt();
+    QVERIFY(revAfterDismiss >= 2);
     bad->click();
     const int wrong = reason->findData(QStringLiteral("incorrect"));
     QVERIFY(wrong > 0);
@@ -590,11 +597,12 @@ void tst_AiDrawingUi::testW8RateSuccessfulAnswer()
     // Only the synthetic case is eligible for the standalone PostgreSQL integration check.
     if (qEnvironmentVariableIsSet("AICORE_W8_SYNTHETIC_QTEST"))
         qInfo().noquote() << "W8_FIXTURE" << QString::fromUtf8(QJsonDocument(read()).toJson(QJsonDocument::Compact));
+    const int revBeforeGood = read().value("revision").toInt();
     good->click();
     QCOMPARE(files().size(), 1);
     QCOMPARE(read().value("rating").toString(), QStringLiteral("positive"));
     QCOMPARE(read().value("answer_id"), original.value("answer_id"));
-    QCOMPARE(read().value("revision").toInt(), 3);
+    QCOMPARE(read().value("revision").toInt(), revBeforeGood + 1);
     submit();
     QTRY_COMPARE(files().size(), 2);
     pane.setQualityPilotDirectory(QString());
@@ -611,17 +619,21 @@ void tst_AiDrawingUi::testW8QualityBarRejectsMidTurnSinkSwitch()
     public:
         quint64 gen = 1;
         bool isAvail = true;
+        bool allowDet = false;
         int submits = 0;
         QString lastId;
         int lastRev = 0;
+        QJsonObject lastPayload;
         bool available() const override { return isAvail; }
         QString buildId() const override { return QStringLiteral("test-gen"); }
         quint64 contextGeneration() const override { return gen; }
+        bool allowsIncidentDetails() const override { return allowDet; }
         void submit(const QJsonObject &item) override
         {
             ++submits;
             lastId = item.value(QStringLiteral("answer_id")).toString();
             lastRev = item.value(QStringLiteral("revision")).toInt();
+            lastPayload = item;
         }
     };
 
@@ -673,6 +685,125 @@ void tst_AiDrawingUi::testW8QualityBarRejectsMidTurnSinkSwitch()
     QCOMPARE(sinkB.submits, 4);
     emit sinkB.completed(sinkB.lastId, sinkB.lastRev, true);
     QVERIFY(status->text().contains(QStringLiteral("Принято")));
+
+    // 5. Auto-capture Tier-2 diagnostic details on unrated objective failure survive updateOutcomeSignal,
+    //    and 1-click bad captures Tier-2 details immediately without picking a reason.
+    sinkB.allowDet = true;
+    AiQualityTurnContext autoCtx;
+    autoCtx.modelId = QStringLiteral("qwen3-32b");
+    autoCtx.w7RunId = QStringLiteral("run-auto-1");
+    autoCtx.autoCapture = true;
+    autoCtx.autoCaptureSummary = QStringLiteral("[Авто] Ошибок инстр.: 1");
+    bar.notifyTurnStarted();
+    bar.beginAnswer(QStringLiteral("answer"),
+                    QJsonObject{{QStringLiteral("tool_errors"), 1},
+                                {QStringLiteral("outcome_signal"), QStringLiteral("plan_staged")}},
+                    autoCtx);
+    QVERIFY(sinkB.lastPayload.value(QStringLiteral("incident_details")).isObject());
+    QCOMPARE(sinkB.lastPayload.value(QStringLiteral("incident_details")).toObject()
+                 .value(QStringLiteral("comment")).toString(),
+             QStringLiteral("[Авто] Ошибок инстр.: 1"));
+    bar.updateOutcomeSignal(QStringLiteral("plan_approved"));
+    QVERIFY(sinkB.lastPayload.value(QStringLiteral("incident_details")).isObject());
+    QCOMPARE(sinkB.lastPayload.value(QStringLiteral("outcome_signal")).toString(),
+             QStringLiteral("plan_approved"));
+
+    auto *bad = bar.findChild<QPushButton *>("aiQualityBad");
+    QVERIFY(bad);
+    bad->click();
+    QCOMPARE(sinkB.lastPayload.value(QStringLiteral("rating")).toString(), QStringLiteral("negative"));
+    QCOMPARE(sinkB.lastPayload.value(QStringLiteral("reason")).toString(), QStringLiteral("other"));
+    QVERIFY(sinkB.lastPayload.value(QStringLiteral("incident_details")).isObject());
+
+    // 6. Real AiChatSessionPane Blackbox-on-Failure + Tool Input/Output JSON + Diagnostic Package export
+    {
+        AiAgentService svc;
+        AiSettingsData settings;
+        AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+        auto *paneBar = pane.findChild<QWidget *>(QStringLiteral("aiQualityBar"));
+        QVERIFY(paneBar);
+
+        sinkB.gen = 10;
+        sinkB.allowDet = true;
+        sinkB.submits = 0;
+        sinkB.lastPayload = QJsonObject{};
+
+        // Turn 1: model invokes inspect_dwg on a nonexistent DWG with explicit custom args;
+        // Turn 2: model aborts with terminal failure (!ok). Both tool I/O and terminal Blackbox MUST be captured!
+        AiRecordedTurn tToolFail;
+        tToolFail.responseId = QStringLiteral("bb_t1");
+        tToolFail.response.ok = true;
+        tToolFail.response.reasoning = QStringLiteral("Проверяю исходный чертёж скворечника.");
+        AiToolCall badInspect;
+        badInspect.id = QStringLiteral("call_bb_1");
+        badInspect.name = QStringLiteral("inspect_dwg");
+        badInspect.arguments = QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("C:/nonexistent_dir/birdhouse_broken.dwg")},
+            {QStringLiteral("include_entities"), true}
+        };
+        tToolFail.response.toolCalls = {badInspect};
+        tToolFail.response.rawAssistantMessage = QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()}
+        };
+
+        AiRecordedTurn tTerminalFail;
+        tTerminalFail.responseId = QStringLiteral("bb_t2");
+        tTerminalFail.response.ok = false;
+        tTerminalFail.response.error = QStringLiteral("Сбой генерации финального шага скворечника");
+
+        pane.setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(
+            QList<AiRecordedTurn>{tToolFail, tTerminalFail}));
+        pane.submitPromptText(QStringLiteral("Сделай скворечник"), true);
+
+        QTRY_VERIFY_WITH_TIMEOUT(sinkB.submits >= 1, 5000);
+        QVERIFY2(!paneBar->isHidden(), "AiQualityBar must be visible even after a terminal run failure");
+        QCOMPARE(sinkB.lastPayload.value(QStringLiteral("delivery")).toString(), QStringLiteral("error"));
+        QVERIFY(sinkB.lastPayload.value(QStringLiteral("tool_errors")).toInt() >= 1);
+
+        const QJsonObject incDet = sinkB.lastPayload.value(QStringLiteral("incident_details")).toObject();
+        QVERIFY2(!incDet.isEmpty(), "Terminal failure must auto-capture Tier-2 incident_details Blackbox");
+        const QJsonArray traceArr = incDet.value(QStringLiteral("tool_trace")).toArray();
+        QVERIFY(!traceArr.isEmpty());
+        const QJsonObject tr0 = traceArr.first().toObject();
+        QCOMPARE(tr0.value(QStringLiteral("tool")).toString(), QStringLiteral("inspect_dwg"));
+        QCOMPARE(tr0.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY2(tr0.value(QStringLiteral("input_args")).toObject()
+                     .value(QStringLiteral("file_path")).toString().contains(QStringLiteral("birdhouse_broken.dwg")),
+                 "Tool trace must preserve input_args JSON");
+        QVERIFY(!tr0.value(QStringLiteral("error")).toString().isEmpty());
+
+        const QJsonObject diagJson = incDet.value(QStringLiteral("diagnostic_json")).toObject();
+        QVERIFY2(!diagJson.isEmpty(), "Terminal failure must attach full diagnostic_json Blackbox");
+        QCOMPARE(diagJson.value(QStringLiteral("terminal_state")).toString(), QStringLiteral("failed"));
+        QVERIFY(diagJson.value(QStringLiteral("terminal_error")).toString().contains(QStringLiteral("скворечника")));
+        QVERIFY(diagJson.value(QStringLiteral("messages")).toArray().size() >= 2);
+        QVERIFY(!diagJson.value(QStringLiteral("capture_trigger")).toString().isEmpty());
+
+        // Verify Incident Detail HTML & 1-click Full Diagnostic Package JSON builder
+        AiQualityIncidentItem incItem;
+        incItem.answerId = sinkB.lastId;
+        incItem.delivery = QStringLiteral("error");
+        incItem.rating = QStringLiteral("unrated");
+        incItem.modelTag = QStringLiteral("qwen3-32b");
+        incItem.promptExcerpt = incDet.value(QStringLiteral("prompt_excerpt")).toString();
+        incItem.answerExcerpt = incDet.value(QStringLiteral("answer_excerpt")).toString();
+        incItem.userComment = incDet.value(QStringLiteral("comment")).toString();
+        incItem.toolTrace = traceArr;
+        incItem.diagnosticJson = diagJson;
+
+        const QString detailHtml = AiQualityReportUtils::formatIncidentDetailHtml(incItem, false);
+        QVERIFY2(detailHtml.contains(QStringLiteral("input JSON")) &&
+                 detailHtml.contains(QStringLiteral("birdhouse_broken.dwg")) &&
+                 detailHtml.contains(QStringLiteral("Сбой генерации финального шага скворечника")),
+                 "Incident viewer HTML must display terminal error, input JSON and step dialogue");
+
+        const QJsonObject fullPkg = AiQualityReportUtils::buildFullDiagnosticPackageJson(incItem);
+        QCOMPARE(fullPkg.value(QStringLiteral("schema")).toString(),
+                 QStringLiteral("ai_incident_diagnostic_package_v1"));
+        QVERIFY(!fullPkg.value(QStringLiteral("diagnostic_blackbox")).toObject().isEmpty());
+        QVERIFY(!fullPkg.value(QStringLiteral("tool_trace")).toArray().isEmpty());
+    }
 }
 
 void tst_AiDrawingUi::testW8OutcomeVerificationTenRenamesPreviewStallAndVision()
@@ -3984,12 +4115,18 @@ exit 0
     };
     qputenv("AUTOCAD_CORE_CONSOLE", mockAcadExe.toLocal8Bit());
     const auto restoreConsoleEnv = qScopeGuard([]() { qunsetenv("AUTOCAD_CORE_CONSOLE"); });
-    QTimer approve; // the user confirms the script
-    connect(&approve, &QTimer::timeout, this, []() {
-        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) box->button(QMessageBox::Yes)->click();
+    int unexpectedConfirmDialogs = 0;
+    QTimer watchModal;
+    connect(&watchModal, &QTimer::timeout, this, [&unexpectedConfirmDialogs]() {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            ++unexpectedConfirmDialogs;
+            box->reject();
+        }
     });
-    approve.start(10);
+    watchModal.start(10);
     const QJsonObject runRes = pane.handleToolInPlanMode(runTc, planCtx);
+    watchModal.stop();
+    QCOMPARE(unexpectedConfirmDialogs, 0);
     QVERIFY2(runRes.value(QStringLiteral("ok")).toBool(false),
              qPrintable(QString::fromUtf8(QJsonDocument(runRes).toJson(QJsonDocument::Compact))));
     const QJsonObject runPayload = runRes.value(QStringLiteral("result")).toObject();

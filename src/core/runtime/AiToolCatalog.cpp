@@ -59,8 +59,12 @@ void AiToolCatalog::refreshFromService()
         const QString name = def.value(QStringLiteral("name")).toString();
         if (name.isEmpty()) continue;
         mDefByName.insert(name, def);
-        for (const QString &gid : AiAgentService::groupsContainingTool(name, mProviders)) {
-            mGroups[gid].insert(name);
+        if (name == QLatin1String("inspect_word_structure")) {
+            mGroups[QStringLiteral("word")].insert(name);
+        } else if (name == QLatin1String("inspect_excel_structure")) {
+            mGroups[QStringLiteral("excel")].insert(name);
+        } else if (name == QLatin1String("inspect_dwg")) {
+            mGroups[QStringLiteral("dwg_analysis")].insert(name);
         }
     }
 }

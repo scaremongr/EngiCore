@@ -151,7 +151,14 @@ void AiStandaloneMainWindow::setupCentralLayout()
         const bool any = std::any_of(generated.cbegin(), generated.cend(), [](const auto &g) {
             return QFileInfo(g.first).isFile() && AiArtifactPreviewPane::canPreview(g.first);
         });
-        if (!any && !mPreviewPane) return;
+        if (!any) {
+            mPreviewDismissed = false;
+            if (mPreviewPane) {
+                mPreviewPane->clearPreview();
+                setPreviewVisible(false);
+            }
+            return;
+        }
         const QString changed = ensurePreviewPane()->setSessionFiles(generated);
         if (!changed.isEmpty() && !mPreviewDismissed) setPreviewVisible(true);
     });

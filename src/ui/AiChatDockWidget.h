@@ -198,6 +198,7 @@ private:
     QMenu *mMoreMenu = nullptr;
     QAction *mTogglePreviewAction = nullptr;
     QAction *mToggleTelemetryAction = nullptr;
+    QAction *mToggleQualityBarAction = nullptr;
     bool mShowTelemetryBar = false;
     bool mPreviewPaneAvailable = false;
     bool mPreviewPaneVisible = false;

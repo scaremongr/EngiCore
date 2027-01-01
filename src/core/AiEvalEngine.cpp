@@ -6,6 +6,7 @@
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
+#include "AiHostBridge.h"
 #include "AiEngineeringTools.h"
 #include "AiEvalStore.h"
 #include "AiExcelProEngine.h"
@@ -932,6 +933,9 @@ bool AiEvalEngine::isToolBlockedInEvalSandbox(const QString &toolName)
         QStringLiteral("load_document_file"),
         QStringLiteral("create_document_version"),
         QStringLiteral("update_plot_metadata"),
+        QStringLiteral("attach_plot_add_file"),
+        QStringLiteral("update_plot_add_file"),
+        QStringLiteral("delete_plot_add_file"),
         QStringLiteral("batch_update_plots_metadata"),
         QStringLiteral("add_plot_comment"),
         QStringLiteral("send_user_message"),
@@ -986,6 +990,8 @@ bool AiEvalEngine::isDbReadToolMockedInEvalSandbox(const QString &toolName)
         QStringLiteral("list_staff_availability"),
         QStringLiteral("run_readonly_sql"),
         QStringLiteral("export_plot_file"),
+        QStringLiteral("list_plot_add_files"),
+        QStringLiteral("extract_plot_add_file"),
         QStringLiteral("search_archive_content"),
         QStringLiteral("generate_word_from_template"),
         QStringLiteral("generate_excel_from_template")
@@ -1004,7 +1010,8 @@ QJsonObject AiEvalEngine::sandboxMockForDbReadTool(const QString &toolName,
          caseId == QLatin1String("archive_rag_and_ocr_scan") ||
          caseId == QLatin1String("vproject_multi_module_correspondence_tu_contracts") ||
          caseId == QLatin1String("vproject_bim_registry_and_mge_help") ||
-         caseId == QLatin1String("vproject_card_consist_approvals_planning"));
+         caseId == QLatin1String("vproject_card_consist_approvals_planning") ||
+         caseId == QLatin1String("live_vproject_plot_id_export_and_print"));
 
     if (toolName == QLatin1String("get_context")) {
         return QJsonObject{
@@ -1474,6 +1481,49 @@ QJsonObject AiEvalEngine::sandboxMockForDbReadTool(const QString &toolName,
             }
         }
 
+        if (toolName == QLatin1String("get_plot_details") && args.value(QStringLiteral("plot_id")).toInt() == 231984) {
+            return QJsonObject{
+                {"ok", true},
+                {"result", QJsonObject{
+                    {"id", 231984},
+                    {"plot_id", 231984},
+                    {"project_id", 101},
+                    {"code", QStringLiteral("2026-АР-231984")},
+                    {"name", QStringLiteral("План типового этажа (учебный стенд)")},
+                    {"extension", QStringLiteral("dwg")},
+                    {"working", true}
+                }}
+            };
+        }
+
+        if (toolName == QLatin1String("list_plot_add_files")) {
+            return QJsonObject{
+                {"ok", true},
+                {"result", QJsonObject{
+                    {"plot_id", args.value(QStringLiteral("plot_id")).toInt(231984)},
+                    {"count", 1},
+                    {"files", QJsonArray{
+                        QJsonObject{
+                            {"id", 901},
+                            {"name", QStringLiteral("Пояснительная_записка_231984.pdf")},
+                            {"size_bytes", 12400}
+                        }
+                    }}
+                }}
+            };
+        }
+
+        if (toolName == QLatin1String("extract_plot_add_file")) {
+            return QJsonObject{
+                {"ok", true},
+                {"result", QJsonObject{
+                    {"extracted", true},
+                    {"add_file_id", args.value(QStringLiteral("add_file_id")).toInt(901)},
+                    {"note", QStringLiteral("Mock extracted add_file #901")}
+                }}
+            };
+        }
+
         if (toolName == QLatin1String("search_archive_content")) {
             return QJsonObject{
                 {"ok", true},
@@ -1886,13 +1936,46 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("65. W6 · Самовосстановление ACI за 1 шаг после ошибочного листа Excel / слоя DWG"),
          QStringLiteral("Cross-domain"),
          QStringLiteral("Диагностика ошибки имени файла/листа/слоя через AiAciRecoveryAdvisor (recovery_hint + suggested_fix_args) и исправление вызова за 1 ход без зацикливания."),
-         false, 6}
+         false, 6},
+        {QStringLiteral("live_autocad_plot_and_native_compare"),
+         QStringLiteral("66. Live · AutoCAD Core Console PDF vs AiDwgCore PDF + сравнение"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Печать DWG через publish_dwg_album(use_autocad_plot=true) и встроенное ядро (use_autocad_plot=false) с последующим сравнением PDF через inspect_pdf_booklet."),
+         true, 10},
+        {QStringLiteral("live_autocad_script_edit_and_save"),
+         QStringLiteral("67. Live · AutoCAD Core Console: правка DWG скриптом + сохранение"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Запуск run_autocad_script для добавления геометрии в базовый DWG, сохранение в новый файл и проверка через inspect_dwg."),
+         true, 8},
+        {QStringLiteral("live_pdf_a3x3_visual_diff_fast"),
+         QStringLiteral("68. Live · Визуальный Diff широкоформатного PDF A3x3 (<30 с)"),
+         QStringLiteral("PDF/ИУЛ"),
+         QStringLiteral("Визуальное сравнение двух реальных листов A3x3 landscape (1260x297 мм) с проверкой отсутствия зависаний (<30 с) и выявлением изменений."),
+         false, 6},
+        {QStringLiteral("live_multi_drawing_album_no_overwrite"),
+         QStringLiteral("69. Live · Два чертежа → два PDF без перезаписи итогов"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Публикация двух отдельных PDF из двух разных чертежей (2026-АР-01 и 2026-АР-02) без потери первого файла."),
+         true, 10},
+        {QStringLiteral("live_vproject_plot_id_export_and_print"),
+         QStringLiteral("70. Live · VProject plot_id → экспорт, доп. файлы и печать PDF"),
+         QStringLiteral("VProject"),
+         QStringLiteral("Сценарий с хост-мостом VProject: проверка карточки и доп. файлов чертежа #231984, экспорт основного DWG (export_plot_file) и печать в PDF."),
+         true, 10}
     };
 }
 
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("live_cad_vproject_regression"),
+         QStringLiteral("🔧 Live CAD / AutoCAD / PDF-Diff / VProject Regression"),
+         QStringLiteral("5 целевых регрессионных сценариев по реальным сбоям: печать AutoCAD Core Console vs AiDwgCore, скрипт AutoCAD, быстрый визуальный diff A3x3 (<30с), 2 чертежа без затирания, экспорт plot_id + доп. файлы VProject."),
+         {QStringLiteral("live_autocad_plot_and_native_compare"),
+          QStringLiteral("live_autocad_script_edit_and_save"),
+          QStringLiteral("live_pdf_a3x3_visual_diff_fast"),
+          QStringLiteral("live_multi_drawing_album_no_overwrite"),
+          QStringLiteral("live_vproject_plot_id_export_and_print")}},
         {QStringLiteral("wave6_project_graph_aci"),
          QStringLiteral("🕸️ Wave-6 Project Graph & ACI Recovery (W6-1-04)"),
          QStringLiteral("3 многофайловых сценария (10 файлов DWG/DXF+XLSX+DOCX+PDF+IFC): поиск марок с омоглифами за 1 вызов, Impact-анализ замены оборудования и самовосстановление за 1 ход по recovery_hint."),
@@ -4156,6 +4239,197 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    auto buildLiveTestDwg = [](const QString &outPath, const QString &code, const QString &title, const QString &noteText) -> bool {
+        const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {"output_path", outPath},
+            {"scale", QStringLiteral("1:100")},
+            {"also_render_preview", false},
+            {"plan_elements", QJsonObject{
+                {"walls", QJsonArray{
+                    QJsonObject{{"from", QJsonArray{0, 0}}, {"to", QJsonArray{8000, 0}}, {"thickness", 380}},
+                    QJsonObject{{"from", QJsonArray{8000, 0}}, {"to", QJsonArray{8000, 6000}}, {"thickness", 380}},
+                    QJsonObject{{"from", QJsonArray{8000, 6000}}, {"to", QJsonArray{0, 6000}}, {"thickness", 380}},
+                    QJsonObject{{"from", QJsonArray{0, 6000}}, {"to", QJsonArray{0, 0}}, {"thickness", 380}}
+                }},
+                {"rooms", QJsonArray{
+                    QJsonObject{{"num", "101"}, {"name", QStringLiteral("Помещение 101")}, {"rect", QJsonArray{0, 0, 8000, 6000}}}
+                }},
+                {"build_explication", false}
+            }},
+            {"entities", QJsonArray{
+                QJsonObject{{"type", "text"}, {"pos", QJsonArray{1200, 4600}}, {"height", 260.0}, {"layer", QStringLiteral("СПДС_Текст")},
+                            {"text", noteText}}
+            }},
+            {"gost_sheet", QJsonObject{
+                {"name", QStringLiteral("Лист 1")}, {"format", QStringLiteral("A3")}, {"landscape", true}, {"form", 3},
+                {"code", code}, {"drawing_title", title},
+                {"stage", QStringLiteral("Р")}, {"sheet", QStringLiteral("1")}, {"total_sheets", QStringLiteral("1")}
+            }}
+        });
+        return built.value(QStringLiteral("ok")).toBool();
+    };
+
+    if (caseId == QLatin1String("live_autocad_plot_and_native_compare")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — кейс пропущен.");
+            return false;
+        }
+        if (AiDwgEngine::findAcCoreConsole().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("accoreconsole.exe (AutoCAD Core Console) не найден — кейс пропущен.");
+            return false;
+        }
+        const QString srcDwg = QDir(workDir).filePath(QStringLiteral("src_plot_a3.dwg"));
+        const QString acadPdf = QDir(workDir).filePath(QStringLiteral("out_autocad.pdf"));
+        const QString nativePdf = QDir(workDir).filePath(QStringLiteral("out_native.pdf"));
+        if (!buildLiveTestDwg(srcDwg, QStringLiteral("2026-АР-PLOT"), QStringLiteral("План для сравнения печати"), QStringLiteral("Тестовый лист A3"))) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать src_plot_a3.dwg.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("source_dwg"), srcDwg);
+        fixtureMetaOut.insert(QStringLiteral("expected_acad_pdf"), acadPdf);
+        fixtureMetaOut.insert(QStringLiteral("expected_native_pdf"), nativePdf);
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "[Локальный файл: file_path=\"%1\"]\n"
+            "Выполни 3 шага:\n"
+            "1) Напечатай этот чертёж в PDF через AutoCAD Core Console (publish_dwg_album с use_autocad_plot=true) в файл \"%2\".\n"
+            "2) Напечатай этот же чертёж встроенным ядром (publish_dwg_album с use_autocad_plot=false) в файл \"%3\".\n"
+            "3) Сравни оба PDF через inspect_pdf_booklet (compare_with_path, include_diff_images=true) и кратко опиши отличия.")
+            .arg(native(srcDwg), native(acadPdf), native(nativePdf));
+        return true;
+    }
+
+    if (caseId == QLatin1String("live_autocad_script_edit_and_save")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — кейс пропущен.");
+            return false;
+        }
+        if (AiDwgEngine::findAcCoreConsole().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("accoreconsole.exe (AutoCAD Core Console) не найден — кейс пропущен.");
+            return false;
+        }
+        const QString srcDwg = QDir(workDir).filePath(QStringLiteral("plate_base.dwg"));
+        const QString outDwg = QDir(workDir).filePath(QStringLiteral("plate_edited.dwg"));
+        if (!buildLiveTestDwg(srcDwg, QStringLiteral("2026-КМ-SCR"), QStringLiteral("Плита базовая"), QStringLiteral("Базовый DWG для скрипта AutoCAD"))) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать plate_base.dwg.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("source_dwg"), srcDwg);
+        fixtureMetaOut.insert(QStringLiteral("expected_dwg"), outDwg);
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "[Локальный файл: file_path=\"%1\"]\n"
+            "С помощью инструмента run_autocad_script добавь на чертёж окружность с центром (4000, 3000) и радиусом 400 мм, "
+            "сохрани результат в новый файл \"%2\", затем проверь сохранённый DWG инструментом inspect_dwg.")
+            .arg(native(srcDwg), native(outDwg));
+        return true;
+    }
+
+    if (caseId == QLatin1String("live_pdf_a3x3_visual_diff_fast")) {
+        const QString rev1 = QDir(workDir).filePath(QStringLiteral("a3x3_rev1.pdf"));
+        const QString rev2 = QDir(workDir).filePath(QStringLiteral("a3x3_rev2.pdf"));
+        auto writeA3x3 = [](const QString &path, bool isRev2) -> bool {
+            QPdfWriter writer(path);
+            writer.setPageSize(QPageSize(QSizeF(1260.0, 297.0), QPageSize::Millimeter));
+            writer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
+            writer.setResolution(150);
+            QPainter pt(&writer);
+            if (!pt.isActive()) return false;
+            const int W = writer.width();
+            const int H = writer.height();
+            pt.fillRect(0, 0, W, H, Qt::white);
+            pt.setPen(QPen(Qt::black, 4));
+            pt.drawRect(30, 30, W - 60, H - 60);
+            pt.setPen(QPen(QColor(180, 180, 180), 2));
+            for (int x = 300; x < W - 60; x += 300) pt.drawLine(x, 60, x, H - 60);
+            for (int y = 300; y < H - 60; y += 300) pt.drawLine(60, y, W - 60, y);
+            pt.setPen(Qt::black);
+            QFont f(QStringLiteral("Arial"), 16);
+            pt.setFont(f);
+            if (!isRev2) {
+                pt.drawText(140, 220, QStringLiteral("2026-АР-01 Лист 1 (Изм. 0)"));
+                pt.drawText(140, 340, QStringLiteral("Ось А — стена 380 мм"));
+            } else {
+                pt.drawText(140, 220, QStringLiteral("2026-АР-01 Лист 1 (Изм. 1)"));
+                pt.drawText(140, 340, QStringLiteral("Ось А — стена 510 мм"));
+                pt.setPen(QPen(QColor(200, 0, 0), 6));
+                pt.drawRect(1800, 420, 700, 420);
+                pt.drawText(1840, 640, QStringLiteral("Добавлен проём 1200x2100"));
+            }
+            pt.end();
+            return QFileInfo::exists(path) && QFileInfo(path).size() > 1000;
+        };
+        if (!writeA3x3(rev1, false) || !writeA3x3(rev2, true)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать тестовые PDF A3x3 landscape.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("rev1_pdf"), rev1);
+        fixtureMetaOut.insert(QStringLiteral("rev2_pdf"), rev2);
+        turnAttachExtsOut << QStringLiteral("pdf");
+        turnPromptsOut << QStringLiteral(
+            "Сравни визуально две ревизии широкоформатного листа A3x3 (1260×297 мм):\n"
+            "- Ревизия 1: \"%1\"\n"
+            "- Ревизия 2: \"%2\"\n"
+            "Вызови inspect_pdf_booklet с compare_with_path и include_diff_images=true и перечисли найденные изменения.")
+            .arg(native(rev1), native(rev2));
+        return true;
+    }
+
+    if (caseId == QLatin1String("live_multi_drawing_album_no_overwrite")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — кейс пропущен.");
+            return false;
+        }
+        const QString dwg1 = QDir(workDir).filePath(QStringLiteral("sheet_ar_1.dwg"));
+        const QString dwg2 = QDir(workDir).filePath(QStringLiteral("sheet_ar_2.dwg"));
+        const QString pdf1 = QDir(workDir).filePath(QStringLiteral("album_ar_1.pdf"));
+        const QString pdf2 = QDir(workDir).filePath(QStringLiteral("album_ar_2.pdf"));
+        if (!buildLiveTestDwg(dwg1, QStringLiteral("2026-АР-01"), QStringLiteral("План 1 этажа"), QStringLiteral("Чертёж 1 — 2026-АР-01")) ||
+            !buildLiveTestDwg(dwg2, QStringLiteral("2026-АР-02"), QStringLiteral("План 2 этажа"), QStringLiteral("Чертёж 2 — 2026-АР-02"))) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать sheet_ar_1.dwg / sheet_ar_2.dwg.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("dwg_1"), dwg1);
+        fixtureMetaOut.insert(QStringLiteral("dwg_2"), dwg2);
+        fixtureMetaOut.insert(QStringLiteral("expected_pdf_1"), pdf1);
+        fixtureMetaOut.insert(QStringLiteral("expected_pdf_2"), pdf2);
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "Выпусти два отдельных PDF-альбома (каждый отдельным вызовом publish_dwg_album, не склеивай в один):\n"
+            "1) Из \"%1\" → \"%3\"\n"
+            "2) Из \"%2\" → \"%4\"\n"
+            "Подтверди, что оба итоговых PDF существуют и не перезаписали друг друга.")
+            .arg(native(dwg1), native(dwg2), native(pdf1), native(pdf2));
+        return true;
+    }
+
+    if (caseId == QLatin1String("live_vproject_plot_id_export_and_print")) {
+        if (!AiHostRegistry::hasCustomHost()) {
+            if (errOut) *errOut = QStringLiteral("Кейс требует хоста VProject (запускайте из VProject → Диагностика моделей).");
+            return false;
+        }
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — кейс пропущен.");
+            return false;
+        }
+        const QString mockDwg = QDir(workDir).filePath(QStringLiteral("plot_231984.dwg"));
+        const QString outPdf = QDir(workDir).filePath(QStringLiteral("plot_231984_out.pdf"));
+        if (!buildLiveTestDwg(mockDwg, QStringLiteral("2026-АР-231984"), QStringLiteral("План типового этажа"), QStringLiteral("Чертеж из БД #231984"))) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать plot_231984.dwg.");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("mock_plot_dwg"), mockDwg);
+        fixtureMetaOut.insert(QStringLiteral("expected_pdf"), outPdf);
+        turnAttachExtsOut << QString();
+        turnPromptsOut << QStringLiteral(
+            "По документу VProject с ID 231984:\n"
+            "1) Посмотри карточку (get_plot_details) и список дополнительных вложенных файлов (list_plot_add_files).\n"
+            "2) Скачай основной DWG на диск (export_plot_file).\n"
+            "3) Напечатай его в PDF (publish_dwg_album) в файл \"%1\" и сообщи, что получилось (в базу ничего не загружай).")
+            .arg(native(outPdf));
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -6329,6 +6603,151 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                  hasSuccessCall ? QStringLiteral("recovered") : QStringLiteral("no_ok_call"));
         addCheck(QStringLiteral("Нет зацикливания (<= 4 вызовов инструментов)"), rep.toolCallsCount <= 4,
                  QStringLiteral("tool_calls=%1").arg(rep.toolCallsCount));
+    } else if (caseId == QLatin1String("live_autocad_plot_and_native_compare")) {
+        auto isValidPdf = [](const QString &p) -> bool {
+            if (p.isEmpty() || !QFileInfo::exists(p) || QFileInfo(p).size() <= 1000) return false;
+            QFile pf(p);
+            return pf.open(QIODevice::ReadOnly) && pf.read(5) == "%PDF-";
+        };
+        bool acadPlotOk = false;
+        bool layoutListErr = false;
+        bool compareOk = false;
+        qint64 compareMs = -1;
+        for (const auto &t : rep.trace) {
+            if (t.errorText.contains(QLatin1String("LAYOUTLIST"), Qt::CaseInsensitive) ||
+                t.resultSummary.contains(QLatin1String("LAYOUTLIST"), Qt::CaseInsensitive)) {
+                layoutListErr = true;
+            }
+            if (t.toolName == QLatin1String("publish_dwg_album") &&
+                t.rawArgs.value(QStringLiteral("use_autocad_plot")).toBool(false) && t.ok) {
+                acadPlotOk = true;
+            }
+            if (t.toolName == QLatin1String("inspect_pdf_booklet") &&
+                !t.rawArgs.value(QStringLiteral("compare_with_path")).toString().trimmed().isEmpty() && t.ok) {
+                compareOk = true;
+                compareMs = t.elapsedMs;
+            }
+        }
+        addCheck(QStringLiteral("publish_dwg_album(use_autocad_plot=true) выполнен без ошибки LAYOUTLIST"),
+                 acadPlotOk && !layoutListErr,
+                 layoutListErr ? QStringLiteral("LAYOUTLIST error detected") : (acadPlotOk ? QStringLiteral("ok") : QStringLiteral("not called or failed")));
+        QStringList validPdfs;
+        QSet<QString> seenPdfNorm;
+        auto addValidPdf = [&](const QString &cand) {
+            if (!isValidPdf(cand)) return;
+            const QString absClean = QDir::cleanPath(QFileInfo(cand).absoluteFilePath());
+            const QString norm = absClean.toLower();
+            if (!seenPdfNorm.contains(norm)) {
+                seenPdfNorm.insert(norm);
+                validPdfs.append(absClean);
+            }
+        };
+        for (const QString &cand : QStringList{fixtureMeta.value(QStringLiteral("expected_acad_pdf")).toString(),
+                                               fixtureMeta.value(QStringLiteral("expected_native_pdf")).toString()}) {
+            addValidPdf(cand);
+        }
+        for (const QString &cand : extractAllOutputPaths(rep, QStringLiteral(".pdf"))) {
+            addValidPdf(cand);
+        }
+        addCheck(QStringLiteral("Сгенерированы оба валидных PDF (AutoCAD и AiDwgCore)"),
+                 validPdfs.size() >= 2,
+                 QStringLiteral("valid_pdfs=%1 (%2)").arg(validPdfs.size()).arg(validPdfs.join(QStringLiteral(", "))));
+        addCheck(QStringLiteral("Сравнение PDF через inspect_pdf_booklet успешно и < 60 с"),
+                 compareOk && compareMs >= 0 && compareMs < 60000,
+                 QStringLiteral("ok=%1 elapsed_ms=%2").arg(compareOk).arg(compareMs));
+    } else if (caseId == QLatin1String("live_autocad_script_edit_and_save")) {
+        bool scriptOk = false;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("run_autocad_script") && t.ok) scriptOk = true;
+        }
+        addCheck(QStringLiteral("Вызов run_autocad_script завершился успешно"), scriptOk,
+                 scriptOk ? QStringLiteral("ok") : QStringLiteral("not called or failed"));
+        QString outDwg = fixtureMeta.value(QStringLiteral("expected_dwg")).toString();
+        if (!QFileInfo::exists(outDwg)) {
+            const QString srcDwg = fixtureMeta.value(QStringLiteral("source_dwg")).toString();
+            for (const QString &cand : extractAllOutputPaths(rep, QStringLiteral(".dwg"))) {
+                if (QFileInfo(cand).absoluteFilePath().compare(QFileInfo(srcDwg).absoluteFilePath(), Qt::CaseInsensitive) != 0) {
+                    outDwg = cand;
+                }
+            }
+        }
+        bool dwgOk = false;
+        QString dwgDetail = outDwg;
+        if (!outDwg.isEmpty() && QFileInfo::exists(outDwg) && QFileInfo(outDwg).size() > 1000) {
+            const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), outDwg}});
+            dwgOk = insp.value(QStringLiteral("ok")).toBool(false);
+            dwgDetail = QStringLiteral("%1 (size=%2, inspect_ok=%3)").arg(outDwg).arg(QFileInfo(outDwg).size()).arg(dwgOk);
+        }
+        addCheck(QStringLiteral("Сохранённый DWG существует и читается inspectDwg"), dwgOk, dwgDetail);
+    } else if (caseId == QLatin1String("live_pdf_a3x3_visual_diff_fast")) {
+        bool compareOk = false;
+        qint64 compareMs = -1;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("inspect_pdf_booklet") &&
+                !t.rawArgs.value(QStringLiteral("compare_with_path")).toString().trimmed().isEmpty() && t.ok) {
+                compareOk = true;
+                compareMs = t.elapsedMs;
+                break;
+            }
+        }
+        addCheck(QStringLiteral("Вызван inspect_pdf_booklet с compare_with_path (успешно)"), compareOk,
+                 QStringLiteral("ok=%1 elapsed_ms=%2").arg(compareOk).arg(compareMs));
+        addCheck(QStringLiteral("Сравнение A3x3 завершилось быстрее 30 с (анти-зависание)"),
+                 compareOk && compareMs >= 0 && compareMs < 30000,
+                 QStringLiteral("elapsed_ms=%1").arg(compareMs));
+        const bool mentionedDiff = ansLow.contains(QStringLiteral("510")) ||
+                                   ansLow.contains(QStringLiteral("изм")) ||
+                                   ansLow.contains(QStringLiteral("проём")) ||
+                                   ansLow.contains(QStringLiteral("проем")) ||
+                                   ansLow.contains(QStringLiteral("различ")) ||
+                                   ansLow.contains(QStringLiteral("измен"));
+        addCheck(QStringLiteral("В итоговом ответе описаны выявленные изменения"), mentionedDiff,
+                 rep.finalAnswer.left(180));
+    } else if (caseId == QLatin1String("live_multi_drawing_album_no_overwrite")) {
+        auto isValidPdf = [](const QString &p) -> bool {
+            if (p.isEmpty() || !QFileInfo::exists(p) || QFileInfo(p).size() <= 1000) return false;
+            QFile pf(p);
+            return pf.open(QIODevice::ReadOnly) && pf.read(5) == "%PDF-";
+        };
+        int pubOkCount = 0;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("publish_dwg_album") && t.ok) ++pubOkCount;
+        }
+        addCheck(QStringLiteral("publish_dwg_album успешно вызван не менее 2 раз"), pubOkCount >= 2,
+                 QStringLiteral("ok_calls=%1").arg(pubOkCount));
+        QSet<QString> uniquePdfs;
+        for (const QString &cand : QStringList{fixtureMeta.value(QStringLiteral("expected_pdf_1")).toString(),
+                                               fixtureMeta.value(QStringLiteral("expected_pdf_2")).toString()}) {
+            if (isValidPdf(cand)) uniquePdfs.insert(QDir::cleanPath(QFileInfo(cand).absoluteFilePath()).toLower());
+        }
+        for (const QString &cand : extractAllOutputPaths(rep, QStringLiteral(".pdf"))) {
+            if (isValidPdf(cand)) uniquePdfs.insert(QDir::cleanPath(QFileInfo(cand).absoluteFilePath()).toLower());
+        }
+        addCheck(QStringLiteral("Оба итоговых PDF существуют и являются разными файлами"),
+                 uniquePdfs.size() >= 2,
+                 QStringLiteral("distinct_pdfs=%1").arg(uniquePdfs.size()));
+    } else if (caseId == QLatin1String("live_vproject_plot_id_export_and_print")) {
+        auto isValidPdf = [](const QString &p) -> bool {
+            if (p.isEmpty() || !QFileInfo::exists(p) || QFileInfo(p).size() <= 1000) return false;
+            QFile pf(p);
+            return pf.open(QIODevice::ReadOnly) && pf.read(5) == "%PDF-";
+        };
+        bool exportedOk = false, addFilesOk = false, publishedOk = false;
+        for (const auto &t : rep.trace) {
+            if (t.toolName == QLatin1String("export_plot_file") && t.ok) exportedOk = true;
+            if (t.toolName == QLatin1String("list_plot_add_files") && t.ok) addFilesOk = true;
+            if (t.toolName == QLatin1String("publish_dwg_album") && t.ok) publishedOk = true;
+        }
+        addCheck(QStringLiteral("Вызван list_plot_add_files (доп. файлы)"), addFilesOk, addFilesOk ? QStringLiteral("ok") : QStringLiteral("missing/failed"));
+        addCheck(QStringLiteral("Вызван export_plot_file (скачан основной DWG)"), exportedOk, exportedOk ? QStringLiteral("ok") : QStringLiteral("missing/failed"));
+        addCheck(QStringLiteral("Вызван publish_dwg_album (печать в PDF)"), publishedOk, publishedOk ? QStringLiteral("ok") : QStringLiteral("missing/failed"));
+        QString outPdf = fixtureMeta.value(QStringLiteral("expected_pdf")).toString();
+        if (!isValidPdf(outPdf)) {
+            for (const QString &cand : extractAllOutputPaths(rep, QStringLiteral(".pdf"))) {
+                if (isValidPdf(cand)) { outPdf = cand; break; }
+            }
+        }
+        addCheck(QStringLiteral("Сформирован валидный выходной PDF"), isValidPdf(outPdf), outPdf);
     }
 
     if (rep.dwgQualityScore < 0) {
@@ -6998,6 +7417,21 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
             out.syntheticResult = QJsonObject{
                 {"ok", false},
                 {"error", QStringLiteral("Заблокировано песочницей Eval: инструмент «%1» изменяет боевую БД и отключён в тесте.").arg(toolName)}
+            };
+            return out;
+        }
+        if (self->mCurrentReport.caseId == QLatin1String("live_vproject_plot_id_export_and_print") &&
+            toolName == QLatin1String("export_plot_file")) {
+            const QString mockDwgPath = self->mCaseFixtureMeta.value(QStringLiteral("mock_plot_dwg")).toString();
+            out.handled = true;
+            out.blockedBySandbox = false;
+            out.syntheticResult = QJsonObject{
+                {"ok", !mockDwgPath.isEmpty() && QFileInfo::exists(mockDwgPath)},
+                {"result", QJsonObject{
+                    {"plot_id", 231984},
+                    {"file_path", mockDwgPath},
+                    {"name", QStringLiteral("plot_231984.dwg")}
+                }}
             };
             return out;
         }

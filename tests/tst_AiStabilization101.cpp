@@ -17,6 +17,7 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QMessageBox>
+#include <QTextBrowser>
 #endif
 
 #include <QDir>
@@ -831,17 +832,42 @@ void tst_AiStabilization101::testPlanModeAsksBeforeRunningAutocadScript()
         toolTurn(QStringLiteral("a1"), QStringLiteral("run_autocad_script"),
                  QJsonObject{{QStringLiteral("script_content"), QStringLiteral("(startapp \"cmd\")\n")}}),
         textTurn(QStringLiteral("a2"), QStringLiteral("Готово."))};
+    // PlanStaging: isolated sandbox runs WITHOUT any modal confirmation popup.
     {
-        ModalAnswerer no(QMessageBox::No);
+        QFile::remove(mark);
+        ModalAnswerer spy(QMessageBox::No);
         QVERIFY(runTurns(pane, turns));
-        QVERIFY2(!QFileInfo::exists(mark), "the script ran before the user approved it");
-        QCOMPARE(no.texts.size(), 1);
-        QVERIFY2(no.texts.first().contains(QStringLiteral("startapp")), "the user must see the script itself");
+        QVERIFY2(spy.texts.isEmpty(), "PlanStaging must not pop up a modal confirmation dialog for run_autocad_script");
+        QVERIFY2(QFileInfo::exists(mark), "PlanStaging should execute run_autocad_script in the isolated sandbox without prompting");
     }
+    // Autonomous: also runs without any modal confirmation popup.
     {
-        ModalAnswerer yes(QMessageBox::Yes);
-        QVERIFY(runTurns(pane, turns));
+        QFile::remove(mark);
+        AiChatSessionPane autoPane(&svc, nullptr, mockSettings(), false, AiExecutionMode::Autonomous);
+        autoPane.attachLocalFolders({tmp.path()});
+        ModalAnswerer spy(QMessageBox::No);
+        QVERIFY(runTurns(autoPane, turns));
+        QVERIFY2(spy.texts.isEmpty(), "Autonomous mode must not pop up a modal confirmation dialog for run_autocad_script");
         QVERIFY(QFileInfo::exists(mark));
+    }
+    // AskBeforeWrite: still asks for confirmation (No blocks, Yes runs).
+    {
+        QFile::remove(mark);
+        AiChatSessionPane askPane(&svc, nullptr, mockSettings(), false, AiExecutionMode::AskBeforeWrite);
+        askPane.attachLocalFolders({tmp.path()});
+        {
+            ModalAnswerer no(QMessageBox::No);
+            QVERIFY(runTurns(askPane, turns));
+            QVERIFY2(!QFileInfo::exists(mark), "AskBeforeWrite must block when user declines");
+            QCOMPARE(no.texts.size(), 1);
+            QVERIFY2(no.texts.first().contains(QStringLiteral("startapp")), "the user must see the script itself");
+        }
+        {
+            ModalAnswerer yes(QMessageBox::Yes);
+            QVERIFY(runTurns(askPane, turns));
+            QCOMPARE(yes.texts.size(), 1);
+            QVERIFY(QFileInfo::exists(mark));
+        }
     }
 }
 
@@ -885,6 +911,13 @@ void tst_AiStabilization101::testModelCannotChooseTheConsoleProgram()
     QVERIFY2(!QFileInfo::exists(mark), "a program chosen by the model was started");
     QVERIFY(!pane.toolLogs().isEmpty());
     QVERIFY(!pane.toolLogs().last().ok);
+    if (auto *browser = pane.findChild<QTextBrowser *>()) {
+        const QString transcriptTxt = browser->toPlainText();
+        QVERIFY2(!transcriptTxt.contains(QStringLiteral("AutoCAD Core Console завершился с ошибкой")),
+                 "Failed run_autocad_script must not dump multi-line red console diagnostics into the main chat window");
+        QVERIFY2(!transcriptTxt.contains(QStringLiteral("Вывод консоли:")),
+                 "Console output belongs inside the Tool Log dialog, not the main chat transcript");
+    }
 }
 #endif
 

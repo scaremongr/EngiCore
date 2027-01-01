@@ -2,10 +2,13 @@
 #include "AiHostBridge.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QColor>
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontDatabase>
+#include <QGuiApplication>
 #include <QHeaderView>
 #include <QListWidget>
 #include <QListWidgetItem>
@@ -469,6 +472,44 @@ void paintVectorGlyph(QPainter &p, AiIcon id, const QColor &col, qreal s)
         p.drawLine(pt(0.36, 0.81), pt(0.20, 0.66));
         break;
     }
+    case AiIcon::MoreHorizontal: {
+        p.setBrush(col);
+        p.setPen(Qt::NoPen);
+        const qreal r = s * 0.075;
+        p.drawEllipse(pt(0.24, 0.50), r, r);
+        p.drawEllipse(pt(0.50, 0.50), r, r);
+        p.drawEllipse(pt(0.76, 0.50), r, r);
+        break;
+    }
+    case AiIcon::Settings: {
+        const QPointF c = pt(0.50, 0.50);
+        const qreal outerR = s * 0.30;
+        const qreal toothR = s * 0.41;
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(c, s * 0.14, s * 0.14);
+        p.drawEllipse(c, outerR, outerR);
+        constexpr int kTeeth = 8;
+        for (int i = 0; i < kTeeth; ++i) {
+            const qreal ang = (i * (360.0 / kTeeth)) * 3.14159265358979323846 / 180.0;
+            const QPointF p1(c.x() + outerR * std::cos(ang), c.y() + outerR * std::sin(ang));
+            const QPointF p2(c.x() + toothR * std::cos(ang), c.y() + toothR * std::sin(ang));
+            p.drawLine(p1, p2);
+        }
+        break;
+    }
+    case AiIcon::Paperclip: {
+        QPainterPath clip;
+        clip.moveTo(pt(0.74, 0.44));
+        clip.lineTo(pt(0.42, 0.76));
+        clip.arcTo(rect(0.18, 0.52, 0.30, 0.30), -135.0, -180.0);
+        clip.lineTo(pt(0.68, 0.24));
+        clip.arcTo(rect(0.52, 0.14, 0.24, 0.24), 45.0, 180.0);
+        clip.lineTo(pt(0.32, 0.62));
+        clip.arcTo(rect(0.28, 0.56, 0.16, 0.16), -135.0, 180.0);
+        clip.lineTo(pt(0.64, 0.36));
+        p.drawPath(clip);
+        break;
+    }
     }
 }
 
@@ -624,6 +665,44 @@ void AiDialogTheme::ensureFontFallbacks()
         QFont::insertSubstitutions(
             QStringLiteral("Segoe UI"),
             {QStringLiteral("Segoe UI Emoji"), QStringLiteral("Segoe UI Symbol")});
+        QFont::insertSubstitutions(
+            QStringLiteral("monospace"),
+            {QStringLiteral("Consolas"), QStringLiteral("Courier New"), QStringLiteral("Segoe UI")});
+        QFont::insertSubstitutions(
+            QStringLiteral("Courier"),
+            {QStringLiteral("Consolas"), QStringLiteral("Courier New")});
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName().compare(QLatin1String("offscreen"), Qt::CaseInsensitive) == 0) {
+            auto hasFamily = [](const QString &name) -> bool {
+                for (const QString &f : QFontDatabase::families()) {
+                    if (f.compare(name, Qt::CaseInsensitive) == 0) return true;
+                }
+                return false;
+            };
+            if (!hasFamily(QStringLiteral("Segoe UI")) || !hasFamily(QStringLiteral("Consolas"))) {
+                const QString winDir = qEnvironmentVariable("WINDIR", QStringLiteral("C:\\Windows"));
+                const QString fontsDir = QDir(winDir).filePath(QStringLiteral("Fonts"));
+                const QStringList candidates = {
+                    QStringLiteral("segoeui.ttf"),
+                    QStringLiteral("segoeuib.ttf"),
+                    QStringLiteral("segoeuii.ttf"),
+                    QStringLiteral("segoeuiz.ttf"),
+                    QStringLiteral("consola.ttf"),
+                    QStringLiteral("consolab.ttf"),
+                };
+                for (const QString &ttf : candidates) {
+                    const QString fullPath = QDir(fontsDir).filePath(ttf);
+                    if (QFileInfo::exists(fullPath)) {
+                        QFontDatabase::addApplicationFont(fullPath);
+                    }
+                }
+            }
+            if (hasFamily(QStringLiteral("Segoe UI")) &&
+                QApplication::font().family().compare(QLatin1String("Segoe UI"), Qt::CaseInsensitive) != 0) {
+                QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 9));
+            }
+        }
+#endif
     });
 }
 
@@ -800,14 +879,14 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
         "QLabel { color: %2; background: transparent; border: none; }"
         "QTabWidget::pane { border: none; background: transparent; margin: 0px; padding: 0px; }"
         "QTabBar { background: transparent; border: none; qproperty-drawBase: 0; }"
-        "QTabBar::tab { background-color: transparent; color: %9; border: none; border-bottom: 2px solid transparent; padding: 5px 10px; margin-right: 2px; font-weight: 500; font-size: 8.7pt; border-top-left-radius: 6px; border-top-right-radius: 6px; }"
+        "QTabBar::tab { background-color: transparent; color: %9; border: none; border-bottom: 2px solid transparent; padding: 5px 12px; margin-right: 2px; font-weight: 600; font-size: 8.7pt; border-top-left-radius: 6px; border-top-right-radius: 6px; }"
         "QTabBar::tab:hover:!selected { background-color: %11; color: %2; }"
         "QTabBar::tab:selected { background-color: %16; color: %17; border-bottom: 2px solid %7; font-weight: 600; }"
         "QScrollArea { border: none; background: transparent; }"
         "QScrollArea > QWidget > QWidget { background: transparent; }"
         "QAbstractScrollArea::corner { background: transparent; border: none; }"
-        "QGroupBox { background-color: %3; border: 1px solid %4; border-radius: 8px; margin-top: 2px; padding: 22px 9px 8px 9px; color: %2; font-size: 9pt; }"
-        "QGroupBox::title { subcontrol-origin: padding; subcontrol-position: top left; left: 10px; top: 6px; padding: 0px; color: %2; font-weight: 600; font-size: 8.8pt; background: transparent; }"
+        "QGroupBox { background-color: %3; border: 1px solid %4; border-radius: 8px; margin-top: 4px; padding: 32px 11px 10px 11px; color: %2; font-size: 9pt; }"
+        "QGroupBox::title { subcontrol-origin: padding; subcontrol-position: top left; left: 11px; top: 7px; padding: 0px 2px; color: %2; font-weight: 600; font-size: 8.8pt; background: transparent; }"
         "QGroupBox::indicator { width: 15px; height: 15px; border: 1px solid %14; border-radius: 4px; background-color: %5; margin-right: 4px; }"
         "QGroupBox::indicator:checked { background-color: %7; border: 1px solid %7; image: url(%26); }"
         "QGroupBox::indicator:focus { border: 2px solid %2; }"
@@ -843,6 +922,7 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
         "QPushButton:focus, QToolButton:focus { border: 1px solid %7; }"
         "QPushButton[aiRole=\"primary\"]:focus { border: 1px solid %2; }"
         "QPushButton[aiRole=\"danger\"]:hover { background-color: %22; color: %23; border-color: %23; }"
+        "QPushButton[aiRole=\"segment\"] { padding: 5px 13px; font-weight: 600; }"
         "QPushButton[aiRole=\"segment\"]:checked { background-color: %16; color: %17; border-color: %7; font-weight: 600; }"
         "QTreeWidget, QTreeView { background-color: %3; alternate-background-color: %12; color: %2; border: 1px solid %4; border-radius: 8px; outline: none; }"
         "QTreeWidget::item, QTreeView::item { padding: 2px 4px; }"

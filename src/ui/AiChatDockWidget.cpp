@@ -465,10 +465,10 @@ void AiChatDockWidget::updatePreviewButtonVisuals()
             mPreviewBtn->style()->polish(mPreviewBtn);
         }
         const QString statusLine = mPreviewPaneVisible
-            ? tr("Боковая панель предпросмотра открыта — нажмите, чтобы скрыть (Ctrl+Shift+P)")
+            ? tr("Окно предпросмотра открыто — нажмите, чтобы скрыть (Ctrl+Shift+P)")
             : (hasFiles
-                   ? tr("Показать боковую панель предпросмотра (%1 файл.) (Ctrl+Shift+P)").arg(mPreviewableFilesCount)
-                   : tr("Показать боковую панель предпросмотра документов (Ctrl+Shift+P)"));
+                   ? tr("Открыть окно предпросмотра документов (%1 файл.) (Ctrl+Shift+P)").arg(mPreviewableFilesCount)
+                   : tr("Открыть окно предпросмотра документов (Ctrl+Shift+P)"));
         mPreviewBtn->setToolTip(statusLine);
     }
     if (mTogglePreviewAction) {
@@ -664,6 +664,10 @@ void AiChatDockWidget::resizeEvent(QResizeEvent *event)
 
 bool AiChatDockWidget::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == mSessionSelectorBtn && event && event->type() == QEvent::MouseButtonDblClick) {
+        startHeaderInlineRename();
+        return true;
+    }
     if (watched == mHeaderTitleEdit && mHeaderEditing && event) {
         if (event->type() == QEvent::KeyPress) {
             auto *ke = static_cast<QKeyEvent *>(event);
@@ -694,6 +698,11 @@ void AiChatDockWidget::loadSharedSettings()
     d->settings.toolScope = AiAgentService::toolScopeFromInt(
         s.value("toolScope", static_cast<int>(AiToolScope::Auto)).toInt());
     d->settings.economyMode = s.value("economyMode", false).toBool();
+    d->settings.showQualityFeedbackBar = s.value("showQualityFeedbackBar", true).toBool();
+    if (mToggleQualityBarAction) {
+        const QSignalBlocker blk(mToggleQualityBarAction);
+        mToggleQualityBarAction->setChecked(d->settings.showQualityFeedbackBar);
+    }
     mShowTelemetryBar = s.value(QStringLiteral("ui/showTelemetryBar"), false).toBool();
     if (mToggleTelemetryAction) {
         const QSignalBlocker blk(mToggleTelemetryAction);
@@ -741,6 +750,7 @@ void AiChatDockWidget::saveSharedSettings()
     s.setValue("reasoningEffort", static_cast<int>(d->settings.reasoningEffort));
     s.setValue("toolScope", static_cast<int>(d->settings.toolScope));
     s.setValue("economyMode", d->settings.economyMode);
+    s.setValue("showQualityFeedbackBar", d->settings.showQualityFeedbackBar);
 }
 
 void AiChatDockWidget::scheduleTempFilesCleanup()
@@ -777,7 +787,8 @@ void AiChatDockWidget::setupUi()
     mSessionSelectorBtn = new AiSessionHeaderButton(mHeaderSelectorStack);
     mSessionSelectorBtn->setObjectName(QStringLiteral("aiSessionSelectorBtn"));
     mSessionSelectorBtn->setFixedHeight(kHdrH);
-    mSessionSelectorBtn->setToolTip(tr("Открыть список всех сессий (переключение, поиск, остановка, переименование и удаление)"));
+    mSessionSelectorBtn->installEventFilter(this);
+    mSessionSelectorBtn->setToolTip(tr("Открыть список всех сессий (переключение, поиск, остановка, переименование и удаление).\nДвойной клик — переименовать текущий диалог."));
     connect(mSessionSelectorBtn, &QPushButton::clicked, this, &AiChatDockWidget::onToggleSessionsPopup);
     mHeaderSelectorStack->addWidget(mSessionSelectorBtn);
 
@@ -798,13 +809,17 @@ void AiChatDockWidget::setupUi()
     mRenameCurrentBtn->setToolTip(tr("Переименовать текущую сессию"));
     mRenameCurrentBtn->setCursor(Qt::PointingHandCursor);
     mRenameCurrentBtn->setFixedSize(25, kHdrH);
+    mRenameCurrentBtn->setVisible(false); // Decluttered header: available in ⋯ menu and via double-click on title
     connect(mRenameCurrentBtn, &QToolButton::clicked, this, &AiChatDockWidget::startHeaderInlineRename);
     hdrLay->addWidget(mRenameCurrentBtn, 0);
 
     mNewSessionBtn = new QToolButton(mHeaderBar);
     mNewSessionBtn->setObjectName(QStringLiteral("aiHeaderNewBtn"));
-    mNewSessionBtn->setText(QStringLiteral("+"));
-    mNewSessionBtn->setToolTip(tr("Новая параллельная сессия (активные сессии продолжат работать в фоне)"));
+    mNewSessionBtn->setIcon(AiDialogTheme::icon(AiIcon::Plus, QColor(QStringLiteral("#ffffff")), 14));
+    mNewSessionBtn->setIconSize(QSize(14, 14));
+    mNewSessionBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    mNewSessionBtn->setAccessibleName(tr("Новый диалог"));
+    mNewSessionBtn->setToolTip(tr("Новый параллельный диалог (активные диалоги продолжат работать в фоне)"));
     mNewSessionBtn->setCursor(Qt::PointingHandCursor);
     mNewSessionBtn->setFixedSize(26, kHdrH);
     connect(mNewSessionBtn, &QToolButton::clicked, this, &AiChatDockWidget::onNewSessionRequested);
@@ -848,15 +863,19 @@ void AiChatDockWidget::setupUi()
         if (auto *p = activePane()) p->triggerOpenDomainGuide();
     });
     mKbBtn->setMenu(kbMenu);
+    mKbBtn->setVisible(false); // Decluttered header: moved into ⋯ menu
     hdrLay->addWidget(mKbBtn, 0);
 
     mSchedulesBtn = new QToolButton(mHeaderBar);
     mSchedulesBtn->setObjectName(QStringLiteral("aiHeaderSchedBtn"));
-    mSchedulesBtn->setText(QStringLiteral("⏰"));
+    mSchedulesBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Clock, isDarkTheme(), false, 13));
+    mSchedulesBtn->setIconSize(QSize(13, 13));
+    mSchedulesBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     mSchedulesBtn->setToolTip(tr("Расписание автоматических задач ИИ (Cron)"));
     mSchedulesBtn->setCursor(Qt::PointingHandCursor);
     mSchedulesBtn->setFixedHeight(kHdrH);
     mSchedulesBtn->setMinimumWidth(26);
+    mSchedulesBtn->setVisible(false); // Shown automatically only when active schedules exist; also in ⋯ menu
     connect(mSchedulesBtn, &QToolButton::clicked, this, &AiChatDockWidget::onToggleSchedulesPopup);
     hdrLay->addWidget(mSchedulesBtn, 0);
 
@@ -878,13 +897,15 @@ void AiChatDockWidget::setupUi()
     mMoreBtn = new QToolButton(mHeaderBar);
     mMoreBtn->setObjectName(QStringLiteral("aiHeaderIconBtn"));
     mMoreBtn->setAccessibleName(tr("Действия с чатом"));
-    mMoreBtn->setText(QStringLiteral("⋯"));
-    mMoreBtn->setToolTip(tr("Действия с чатом: поиск, повтор, шрифт, экспорт, диагностика, справка"));
+    mMoreBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::MoreHorizontal, isDarkTheme(), false, 14));
+    mMoreBtn->setIconSize(QSize(14, 14));
+    mMoreBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    mMoreBtn->setToolTip(tr("Действия с чатом: переименование, поиск, БЗ, расписание, экспорт, диагностика"));
     mMoreBtn->setPopupMode(QToolButton::InstantPopup);
     mMoreBtn->setCursor(Qt::PointingHandCursor);
-    mMoreBtn->setFixedSize(25, kHdrH);
+    mMoreBtn->setFixedSize(26, kHdrH);
     mMoreMenu = new QMenu(mMoreBtn);
-    mTogglePreviewAction = mMoreMenu->addAction(tr("Боковая панель предпросмотра (Ctrl+Shift+P)"));
+    mTogglePreviewAction = mMoreMenu->addAction(tr("Окно предпросмотра документов (Ctrl+Shift+P)"));
     mTogglePreviewAction->setCheckable(true);
     mTogglePreviewAction->setChecked(false);
     mTogglePreviewAction->setVisible(false);
@@ -893,12 +914,21 @@ void AiChatDockWidget::setupUi()
         updatePreviewButtonVisuals();
         emit previewToggleRequested(checked);
     });
+    mMoreMenu->addAction(tr("Переименовать текущий диалог…"), this, &AiChatDockWidget::startHeaderInlineRename);
     mMoreMenu->addAction(tr("↻ Изменить и повторить последний запрос"), this, [this]() {
         if (auto *p = activePane()) p->triggerRetryLast();
     });
     mMoreMenu->addAction(tr("🔍 Поиск по тексту чата (Ctrl+F)"), this, [this]() {
         if (auto *p = activePane()) p->triggerToggleSearch();
     });
+    mMoreMenu->addSeparator();
+    mMoreMenu->addAction(tr("База знаний проекта…"), this, [this]() {
+        if (auto *p = activePane()) p->triggerOpenProjectKnowledge();
+    });
+    mMoreMenu->addAction(tr("Открыть Markdown-файл (.md)…"), this, [this]() {
+        if (auto *p = activePane()) p->triggerOpenMarkdownFile();
+    });
+    mMoreMenu->addAction(tr("Расписание задач ИИ (Cron)…"), this, &AiChatDockWidget::openSchedulesManagerDialog);
     mMoreMenu->addSeparator();
     mMoreMenu->addAction(tr("A− Уменьшить шрифт"), this, [this]() { onPaneFontSizeDeltaRequested(-1); });
     mMoreMenu->addAction(tr("A+ Увеличить шрифт"), this, [this]() { onPaneFontSizeDeltaRequested(+1); });
@@ -940,7 +970,22 @@ void AiChatDockWidget::setupUi()
             if (it.value()) it.value()->setTelemetryBarPinnedVisible(checked);
         }
     });
+    mToggleQualityBarAction = mMoreMenu->addAction(tr("👍 Панель оценки ответов"));
+    mToggleQualityBarAction->setObjectName(QStringLiteral("aiActionToggleQualityFeedbackBar"));
+    mToggleQualityBarAction->setCheckable(true);
+    mToggleQualityBarAction->setChecked(d->settings.showQualityFeedbackBar);
+    connect(mToggleQualityBarAction, &QAction::toggled, this, [this](bool checked) {
+        if (d->settings.showQualityFeedbackBar == checked) return;
+        d->settings.showQualityFeedbackBar = checked;
+        saveSharedSettings();
+        for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
+            if (it.value()) it.value()->applySharedSettings(d->settings, mHasCustomSystemPrompt, false);
+        }
+    });
     mMoreMenu->addSeparator();
+    mMoreMenu->addAction(tr("Системное руководство ИИ"), this, [this]() {
+        if (auto *p = activePane()) p->triggerOpenDomainGuide();
+    });
     mMoreMenu->addAction(tr("? Справка по ИИ-Инженеру"), this, [this]() {
         if (auto *p = activePane()) p->triggerOpenUserHelp();
     });
@@ -950,10 +995,12 @@ void AiChatDockWidget::setupUi()
     mSettingsBtn = new QToolButton(mHeaderBar);
     mSettingsBtn->setObjectName(QStringLiteral("aiHeaderIconBtn"));
     mSettingsBtn->setAccessibleName(tr("Настройки"));
-    mSettingsBtn->setText(QStringLiteral("⚙"));
+    mSettingsBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Settings, isDarkTheme(), false, 14));
+    mSettingsBtn->setIconSize(QSize(14, 14));
+    mSettingsBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     mSettingsBtn->setToolTip(tr("Настройки профилей моделей, чата, конфиденциальности (DLP) и сети"));
     mSettingsBtn->setCursor(Qt::PointingHandCursor);
-    mSettingsBtn->setFixedSize(25, kHdrH);
+    mSettingsBtn->setFixedSize(26, kHdrH);
     connect(mSettingsBtn, &QToolButton::clicked, this, [this]() { onOpenSettingsAtTab(0); });
     hdrLay->addWidget(mSettingsBtn, 0);
 
@@ -1146,6 +1193,18 @@ AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSe
             emit activeProjectTwinStatusChanged(summary, tip, hasTwin, inSync, folder);
         }
     });
+    connect(pane, &AiChatSessionPane::qualityBarVisibilityChanged, this, [this](bool visible) {
+        if (d->settings.showQualityFeedbackBar == visible) return;
+        d->settings.showQualityFeedbackBar = visible;
+        if (mToggleQualityBarAction) {
+            const QSignalBlocker blk(mToggleQualityBarAction);
+            mToggleQualityBarAction->setChecked(visible);
+        }
+        saveSharedSettings();
+        for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
+            if (it.value()) it.value()->applySharedSettings(d->settings, mHasCustomSystemPrompt, false);
+        }
+    });
 
     evictExcessIdlePanes();
     return pane;
@@ -1207,6 +1266,7 @@ void AiChatDockWidget::onNewSessionRequested()
         if (!cur->hasUserMessages() && !cur->isBusy() && cur->stagedActionsCount() == 0) {
             cur->focusInput();
             refreshSessionsUi(false);
+            emitActiveSessionFiles();
             return;
         }
     }
@@ -1336,6 +1396,10 @@ void AiChatDockWidget::onOpenSettingsAtTab(int initialTab)
     const QString newActiveId = (res.activeProfileIndex >= 0 && res.activeProfileIndex < res.profiles.size())
         ? res.profiles[res.activeProfileIndex].id : QString();
     const bool activeDefaultChanged = (prevActiveId != newActiveId);
+    if (mToggleQualityBarAction) {
+        const QSignalBlocker blk(mToggleQualityBarAction);
+        mToggleQualityBarAction->setChecked(res.showQualityFeedbackBar);
+    }
 
     d->settings = res;
     AiLlmClient::saveProxyToSettings(res.proxy);
@@ -1674,6 +1738,21 @@ void AiChatDockWidget::applyTheme()
     }
 
     updatePreviewButtonVisuals();
+    if (mNewSessionBtn) {
+        mNewSessionBtn->setIcon(AiDialogTheme::icon(AiIcon::Plus, QColor(QStringLiteral("#ffffff")), 14));
+    }
+    if (mMoreBtn) {
+        mMoreBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::MoreHorizontal, dark, false, 14));
+    }
+    if (mSettingsBtn) {
+        mSettingsBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Settings, dark, false, 14));
+    }
+    if (mSchedulesBtn) {
+        const QColor clkCol = (activeSchedulesCount() > 0)
+            ? (dark ? QColor(QStringLiteral("#93c5fd")) : QColor(QStringLiteral("#1d4ed8")))
+            : (dark ? QColor(QStringLiteral("#cbd5e1")) : QColor(QStringLiteral("#475569")));
+        mSchedulesBtn->setIcon(AiDialogTheme::icon(AiIcon::Clock, clkCol, 13));
+    }
 
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (auto *p = it.value()) p->applyThemeAndFont();
@@ -1865,9 +1944,13 @@ void AiChatDockWidget::refreshSchedulesUi()
     const bool hasNearest = mScheduler->nextUpcomingTask(nearest, nearestWhen, now);
 
     if (mSchedulesBtn) {
-        mSchedulesBtn->setText(activeCnt > 0
-                                   ? QStringLiteral("⏰ %1").arg(activeCnt)
-                                   : QStringLiteral("⏰"));
+        const bool dark = isDarkTheme();
+        mSchedulesBtn->setVisible(activeCnt > 0);
+        mSchedulesBtn->setText(activeCnt > 0 ? QString::number(activeCnt) : QString());
+        const QColor clkCol = (activeCnt > 0)
+            ? (dark ? QColor(QStringLiteral("#93c5fd")) : QColor(QStringLiteral("#1d4ed8")))
+            : (dark ? QColor(QStringLiteral("#cbd5e1")) : QColor(QStringLiteral("#475569")));
+        mSchedulesBtn->setIcon(AiDialogTheme::icon(AiIcon::Clock, clkCol, 13));
         const bool prevActiveProp = mSchedulesBtn->property("hasActiveSchedules").toBool();
         const bool nextActiveProp = (activeCnt > 0);
         if (prevActiveProp != nextActiveProp) {

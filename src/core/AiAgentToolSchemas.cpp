@@ -860,7 +860,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "publish_dwg_album",
-        "Publish one or more DWG/DXF drawings (including multi-layout DWGs with configured AutoCAD PlotSettings frames, paper sizes, rotations, Window areas, and CTB stylesheets) into Vector PDF 1.4: either ONE stitched multi-page heterogeneous-format album ('merged'), separate per-layout PDFs into output_dir ('per_layout'), or 'both'. Supports A4-A0/Custom sizes, OCG layers, clickable PDF bookmarks, optional GOST Form 1 Sheet List page, stamp, and visual Contact Sheet PNG.",
+        "Publish one or more DWG/DXF drawings (accepts drawings[], top-level plot_id for a single DB document, input_dir, or project_id; including multi-layout DWGs with configured AutoCAD PlotSettings frames, paper sizes, rotations, Window areas, and CTB stylesheets) into Vector PDF 1.4: either ONE stitched multi-page heterogeneous-format album ('merged'), separate per-layout PDFs into output_dir ('per_layout'), or 'both'. Supports A4-A0/Custom sizes, OCG layers, clickable PDF bookmarks, optional GOST Form 1 Sheet List page, stamp, visual Contact Sheet PNG, and optional use_autocad_plot=true via AutoCAD Core Console.",
         false, "cad_office",
         QJsonObject{
             {"drawings", propArray("Array of sheets: [{plot_id?, file_path?, sheet?, code?, name?, layout?, paper_format?, scale?, rotation_deg?, plot_style?, plot_style_path?}]. Leave paper_format/scale omitted to preserve each layout's saved AutoCAD PlotSettings.",
@@ -889,6 +889,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"watermark_red", propBool("Use red stamp instead of blue (default false).")},
             {"plot_style", propString("Plot style: 'auto' (default - respects each layout's CTB stylesheet e.g. monochrome.ctb), 'color', or 'monochrome'.")},
             {"plot_style_path", propString("Optional path to a native AutoCAD .ctb/.stb plot style table applied to every album sheet.")},
+            {"use_autocad_plot", propBool("If true and AutoCAD Core Console (accoreconsole.exe) is installed, plot each drawing/layout to PDF via AutoCAD Core Console (DWG To PDF.pc3 + companion fonts/CTB/PC3) instead of native AiDwgCore (default false). Use when the user explicitly requests printing/PDF via AutoCAD Core Console.")},
             {"output_pdf", propString("Optional local output .pdf path for merged/both modes.")},
             {"render_contact_sheet", propBool("Render a visual thumbnail contact sheet PNG of published album pages (default true).")},
             {"upload_to_project", propBool("Upload resulting album PDF into project_id (staged in Plan Mode).")},
@@ -1977,20 +1978,24 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "run_autocad_script",
-        "Run AutoCAD Core Console (accoreconsole.exe) on an isolated temp copy of a DWG for rare AutoCAD/AutoLISP commands not covered natively by AiDwgCore (-PLOT, dynamic blocks, vertical proxies, custom .lsp). "
-        "Pass script_content and optional lisp_content inline (do not save temp .scr/.lsp files via write_workspace_file). Supports placeholders {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{LISP_FILE}}. "
+        "Run AutoCAD Core Console (accoreconsole.exe) on an isolated temp copy of a DWG ONLY when the user explicitly asks for AutoCAD/AutoLISP or rare AutoCAD-only features (dynamic blocks, vertical Civil/MEP proxies, custom .lsp). "
+        "Accepts either plot_id (VProject/EDMS DB drawing, auto-downloaded with companion fonts/PC3/CTB into isolated {{INPUT_DWG}} and support_dirs) or local file_path. "
+        "For printing DWG to PDF via AutoCAD Core Console, prefer publish_dwg_album(plot_id=..., use_autocad_plot=true) instead of hand-writing a 17-prompt _-PLOT script. "
+        "Do NOT use for standard DWG creation, geometry edits, viewport scale/framing, or native PDF/PNG export — use build_dwg_drawing, modify_dwg_geometry, publish_dwg_album, and render_dwg_preview instead. "
+        "Pass script_content and optional lisp_content inline (do not save temp .scr/.lsp files via write_workspace_file). Supports placeholders {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{SUPPORT_DIR}}, {{LISP_FILE}}. "
         "Returns output_path, collected_files[], console_output, stderr_output, exit_code. When accoreconsole.exe is absent, returns autocad_console_unavailable so you can fall back to native tools. "
         "In PlanStaging runs in an isolated sandbox and stages final artifacts for review; in Autonomous writes results to the attached folder.",
         false, "cad_office",
         QJsonObject{
+            {"plot_id", propInt("Optional Host/VProject document ID (.dwg/.dxf); automatically downloads the drawing and its companion fonts/CTB/PC3 files into isolated {{INPUT_DWG}} and support_dirs.")},
             {"file_path", propString("Optional source .dwg/.dxf copied to isolated {{INPUT_DWG}} (source stays untouched).")},
             {"template_path", propString("Optional .dwt/.dwg template when file_path is omitted.")},
-            {"script_content", propString("AutoCAD .scr script text supporting {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{LISP_FILE}}. FILEDIA/CMDDIA are disabled automatically.")},
+            {"script_content", propString("AutoCAD .scr script text supporting {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{LISP_FILE}}. FILEDIA/CMDDIA are disabled automatically. For DWG output always save with (command \"_.SAVEAS\" \"2018\" \"{{OUTPUT_DWG}}\") (never use _.QSAVE on a new drawing without file_path, and never hardcode absolute temp paths). Headless accoreconsole.exe has no graphical viewport pickbox: avoid coordinate-pick commands like _.DIMDIAMETER/_.DIMRADIUS by point; use _.DIMLINEAR/_.DIMALIGNED, (entlast), or entmake.")},
             {"lisp_content", propString("Optional AutoLISP (.lsp) source saved in the sandbox as {{LISP_FILE}}; load via (load \"{{LISP_FILE}}\").")},
             {"output_path", propString("Optional target output file (.pdf/.dwg/.dxf/.las/etc.) written by the script via {{OUTPUT_FILE}}/{{OUTPUT_DWG}}.")},
             {"collect_files", propStringArray("Optional filenames or globs of extra files created in {{WORK_DIR}} (e.g. [\"*.pdf\",\"*.las\",\"*.csv\"]).")},
-            {"timeout_sec", propInt("Execution timeout in seconds (default 120, max 600).")},
-            {"idle_timeout_sec", propInt("Optional idle timeout in seconds while waiting for interactive prompts.")},
+            {"timeout_sec", propInt("Execution timeout in seconds (default 90, max 600).")},
+            {"idle_timeout_sec", propInt("Optional idle timeout in seconds while waiting for interactive prompts (default 12).")},
             {"autocad_console_path", propString("Optional override path to accoreconsole.exe.")},
             {"keep_work_dir", propBool("Optional: keep temp sandbox directory after execution for debugging.")}
         }));
@@ -2324,6 +2329,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("convert_to_pdf"),
         QStringLiteral("publish_dwg_album"),
+        QStringLiteral("run_autocad_script"),
         QStringLiteral("package_dwg_etransmit"),
         QStringLiteral("extract_dwg_data"),
         QStringLiteral("manage_dwg_tables"),

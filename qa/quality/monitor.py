@@ -32,9 +32,69 @@ OPTIONAL_DIMS = {
     "operation_class",
     "provider_type",
     "verification_status",
+    "model_tag",
+    "execution_mode",
+    "reasoning_effort",
+    "outcome_signal",
+}
+OPTIONAL_INT_METRICS = {
+    "turn_ms",
+    "ttft_ms",
+    "tool_calls",
+    "tool_errors",
+    "max_gui_stall_ms",
 }
 VERIFICATION_STATUSES = {"verified", "unverified", "failed", "not_applicable", "unknown"}
+OUTCOME_SIGNALS = {
+    "none",
+    "plan_staged",
+    "plan_approved",
+    "plan_discarded",
+    "plan_abandoned",
+    "artifact_opened",
+    "turn_undone",
+}
 DIM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+INCIDENT_STR_LIMITS = {
+    "comment": 2000,
+    "model_id": 160,
+    "execution_mode": 32,
+    "reasoning_effort": 24,
+    "file_name": 260,
+    "session_id": 96,
+    "prompt_excerpt": 4000,
+    "answer_excerpt": 4000,
+    "w7_run_id": 64,
+}
+INCIDENT_INT_KEYS = {
+    "project_id",
+    "plot_id",
+    "turn_ms",
+    "ttft_ms",
+    "prompt_tokens",
+    "completion_tokens",
+    "compaction_count",
+    "max_gui_stall_ms",
+}
+INCIDENT_KEYS = set(INCIDENT_STR_LIMITS) | INCIDENT_INT_KEYS | {"dlp_redacted", "tool_trace"}
+
+
+def _validate_incident_details(det):
+    if not isinstance(det, dict):
+        raise ValueError("incident_details must be an object")
+    if not set(det).issubset(INCIDENT_KEYS):
+        raise ValueError("unexpected incident_details field")
+    for k, max_len in INCIDENT_STR_LIMITS.items():
+        if k in det and (type(det[k]) is not str or len(det[k]) > max_len):
+            raise ValueError(f"invalid incident_details field: {k}")
+    for k in INCIDENT_INT_KEYS:
+        if k in det and (type(det[k]) is not int or det[k] < 0):
+            raise ValueError(f"invalid incident_details integer: {k}")
+    if "dlp_redacted" in det and type(det["dlp_redacted"]) is not bool:
+        raise ValueError("invalid incident_details dlp_redacted")
+    if "tool_trace" in det:
+        if not isinstance(det["tool_trace"], list) or len(json.dumps(det["tool_trace"], ensure_ascii=False).encode("utf-8")) > 16384:
+            raise ValueError("invalid incident_details tool_trace")
 
 
 def validate_group(row):
@@ -57,7 +117,8 @@ def validate(row):
     if not isinstance(row, dict):
         raise ValueError("unexpected or missing snapshot fields")
     keys = set(row)
-    if not KEYS.issubset(keys) or not keys.issubset(KEYS | OPTIONAL_DIMS):
+    allowed_keys = KEYS | OPTIONAL_DIMS | OPTIONAL_INT_METRICS | {"incident_details"}
+    if not KEYS.issubset(keys) or not keys.issubset(allowed_keys):
         raise ValueError("unexpected or missing snapshot fields")
     if type(row["schema_version"]) is not int or row["schema_version"] != 1:
         raise ValueError("unsupported schema")
@@ -73,13 +134,21 @@ def validate(row):
             raise ValueError(f"invalid optional dimension: {k}")
         if k == "verification_status" and val not in VERIFICATION_STATUSES:
             raise ValueError("invalid verification_status")
+        if k == "outcome_signal" and val not in OUTCOME_SIGNALS:
+            raise ValueError("invalid outcome_signal")
+    for k in OPTIONAL_INT_METRICS & keys:
+        val = row[k]
+        if type(val) is not int or not 0 <= val <= 86400000:
+            raise ValueError(f"invalid optional metric: {k}")
+    if "incident_details" in row:
+        _validate_incident_details(row["incident_details"])
 
 
 def snapshots(folder):
     if not folder.is_dir():
         raise ValueError("input directory unavailable")
     for path in sorted(folder.glob("*.json")):
-        if not path.is_file() or path.is_symlink() or path.stat().st_size > 2048:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 32768:
             raise ValueError("unsafe snapshot")
         row = json.loads(path.read_text(encoding="utf-8"))
         validate(row)
@@ -155,6 +224,77 @@ def analyze_dimensions(rows):
             negative_pct=pct(c["negative"], rated),
         ))
     return result
+
+
+def analyze_models(rows):
+    latest = {}
+    seen = {}
+    for row in rows:
+        validate(row)
+        key = row["answer_id"]
+        old = latest.get(key)
+        identity = ("build_id", "day", "delivery")
+        if old and any(row[k] != old[k] for k in identity):
+            raise ValueError("immutable answer fields changed")
+        if seen.setdefault((key, row["revision"]), row) != row:
+            raise ValueError("revision conflict")
+        if not old or old["revision"] < row["revision"]:
+            if old:
+                merged = dict(old, **row)
+                for mk in ("turn_ms", "ttft_ms", "tool_calls", "tool_errors"):
+                    if not merged.get(mk) and old.get(mk):
+                        merged[mk] = old[mk]
+                merged["max_gui_stall_ms"] = max(int(old.get("max_gui_stall_ms", 0)), int(row.get("max_gui_stall_ms", 0)))
+                latest[key] = merged
+            else:
+                latest[key] = dict(row)
+    by_model = {}
+    for row in latest.values():
+        mtag = row.get("model_tag", "unknown")
+        c = by_model.setdefault(mtag, Counter())
+        c["total"] += 1
+        c[row["rating"]] += 1
+        if row["rating"] == "negative" and row["delivery"] in ("answer", "verified_delivery"):
+            c["negative_after_success"] += 1
+        sig = row.get("outcome_signal", "none")
+        if sig in ("plan_staged", "plan_approved", "plan_discarded", "plan_abandoned"):
+            c["plans_staged"] += 1
+        c[sig] += 1
+        tms = int(row.get("turn_ms", 0))
+        if tms > 0:
+            c["timed_answers"] += 1
+            c["sum_turn_ms"] += tms
+        ttft = int(row.get("ttft_ms", 0))
+        if ttft > 0:
+            c["ttft_answers"] += 1
+            c["sum_ttft_ms"] += ttft
+        c["tool_calls"] += int(row.get("tool_calls", 0))
+        c["tool_errors"] += int(row.get("tool_errors", 0))
+        c["peak_gui_stall_ms"] = max(c["peak_gui_stall_ms"], int(row.get("max_gui_stall_ms", 0)))
+    out = []
+    for mtag, c in sorted(by_model.items(), key=lambda kv: (-kv[1]["total"], kv[0])):
+        rated = c["positive"] + c["negative"]
+        out.append(dict(
+            model_tag=mtag,
+            total=c["total"],
+            rated=rated,
+            positive=c["positive"],
+            negative=c["negative"],
+            unrated=c["unrated"],
+            negative_after_success=c["negative_after_success"],
+            plans_staged=c["plans_staged"],
+            plans_approved=c["plan_approved"],
+            plans_discarded=c["plan_discarded"],
+            plans_abandoned=c["plan_abandoned"],
+            artifacts_opened=c["artifact_opened"],
+            turns_undone=c["turn_undone"],
+            avg_turn_ms=round(c["sum_turn_ms"] / c["timed_answers"]) if c["timed_answers"] else 0,
+            avg_ttft_ms=round(c["sum_ttft_ms"] / c["ttft_answers"]) if c["ttft_answers"] else 0,
+            tool_calls=c["tool_calls"],
+            tool_errors=c["tool_errors"],
+            peak_gui_stall_ms=c["peak_gui_stall_ms"],
+        ))
+    return out
 
 
 def local_runtime_rows(source_folder, start_day=None, end_day=None):

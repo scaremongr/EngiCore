@@ -142,6 +142,23 @@ bool sameToolFamily(const QString &a, const QString &b)
     return toolFamilyKey(a) == toolFamilyKey(b);
 }
 
+QString canonicalFormatGroup(const QString &pathKey)
+{
+    const QString ext = QFileInfo(pathKey).suffix().trimmed().toLower();
+    if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) return QStringLiteral("cad2d");
+    if (ext == QLatin1String("doc") || ext == QLatin1String("docx")) return QStringLiteral("word");
+    if (ext == QLatin1String("xls") || ext == QLatin1String("xlsx")) return QStringLiteral("excel");
+    return ext;
+}
+
+bool isSameFormatFilePair(const QString &a, const QString &b)
+{
+    if (!looksLikeFilePath(a) || !looksLikeFilePath(b)) return false;
+    const QString fa = canonicalFormatGroup(a);
+    const QString fb = canonicalFormatGroup(b);
+    return !fa.isEmpty() && fa == fb;
+}
+
 } // namespace
 
 QString AiTargetVerificationLedger::normalizeTargetKey(const QString &rawTarget)
@@ -164,10 +181,15 @@ QString AiTargetVerificationLedger::normalizeTargetKey(const QString &rawTarget)
 void AiTargetVerificationLedger::clear()
 {
     mByTarget.clear();
+    mLastVerifiedByTarget.clear();
     mSupersededFailures.clear();
     mDependencies.clear();
     mUpstreamShaAtBind.clear();
     mDerivedMtimeAtBind.clear();
+    mDerivedBindSeq.clear();
+    mSupersededBySuccessor.clear();
+    mSuccessorCreatedSeq.clear();
+    mMutationSeq = 0;
 }
 
 int AiTargetVerificationLedger::healSupersededFailuresForTool(const QString &toolName,
@@ -198,7 +220,8 @@ int AiTargetVerificationLedger::healWrongPathFailures(const QString &toolName,
 {
     static const QRegularExpression kNoFile(QStringLiteral("не найден|не удалось открыть|не существует|not found|cannot open"),
                                             QRegularExpression::CaseInsensitiveOption);
-    const QFileInfo done(normalizeTargetKey(verifiedTargetKey));
+    const QString normVerified = normalizeTargetKey(verifiedTargetKey);
+    const QFileInfo done(normVerified);
     int healed = 0;
     for (auto it = mByTarget.begin(); it != mByTarget.end();) {
         const AiTargetVerificationRecord &entry = it.value();
@@ -210,13 +233,35 @@ int AiTargetVerificationLedger::healWrongPathFailures(const QString &toolName,
                                (failed.fileName() == done.fileName() ||
                                 (kNoFile.match(entry.outcome.failedChecks.join(QLatin1Char(' '))).hasMatch() &&
                                  !userRequest.contains(failed.fileName(), Qt::CaseInsensitive))));
-        if (!wrongPath) {
-            ++it;
+        if (wrongPath) {
+            mSupersededFailures.append(entry);
+            it = mByTarget.erase(it);
+            ++healed;
             continue;
         }
-        mSupersededFailures.append(entry);
-        it = mByTarget.erase(it);
-        ++healed;
+        // Universal recovery: if an agent-created artifact `it.key()` was ALREADY verified earlier in this run,
+        // a later edit attempt on `it.key()` failed without corrupting `it.key()` on disk, and the agent recovered
+        // by building a new verified same-format file `normVerified`, restore `it.key()` to verified and link lineage.
+        if (it.key() != normVerified &&
+            !entry.outcome.passed &&
+            sameToolFamily(entry.toolName, toolName) &&
+            isSameFormatFilePair(it.key(), normVerified) &&
+            !userRequest.contains(failed.fileName(), Qt::CaseInsensitive)) {
+            const auto prevVerIt = mLastVerifiedByTarget.constFind(it.key());
+            if (prevVerIt != mLastVerifiedByTarget.constEnd() &&
+                QFileInfo::exists(it.key()) &&
+                !prevVerIt->revision.isEmpty() &&
+                AiEditSelfVerificationGate::computeFileSha256Hex(it.key()) == prevVerIt->revision) {
+                mSupersededFailures.append(entry);
+                *it = prevVerIt.value();
+                mSupersededBySuccessor.insert(it.key(), normVerified);
+                mSuccessorCreatedSeq.insert(normVerified, ++mMutationSeq);
+                ++healed;
+                ++it;
+                continue;
+            }
+        }
+        ++it;
     }
     return healed;
 }
@@ -232,16 +277,35 @@ void AiTargetVerificationLedger::recordAssessment(const AiTargetVerificationReco
     if (rec.checkedAtUtcMs <= 0) {
         rec.checkedAtUtcMs = QDateTime::currentMSecsSinceEpoch();
     }
+
+    // Preserve last verified disk snapshot if a subsequent failed attempt did NOT alter the file on disk.
+    if (!rec.outcome.passed) {
+        const auto prevVerIt = mLastVerifiedByTarget.constFind(normKey);
+        if (prevVerIt != mLastVerifiedByTarget.constEnd() && looksLikeFilePath(normKey)) {
+            const QFileInfo fi(normKey);
+            if (!fi.exists() || fi.size() <= 0) {
+                mLastVerifiedByTarget.remove(normKey);
+            } else if (!prevVerIt->revision.isEmpty()) {
+                const QString curSha = AiEditSelfVerificationGate::computeFileSha256Hex(normKey);
+                if (curSha != prevVerIt->revision) {
+                    mLastVerifiedByTarget.remove(normKey);
+                }
+            }
+        }
+    }
+
     mByTarget.insert(normKey, rec);
 
     // A verified success supersedes earlier synthetic call-id failures (e.g. "build_dwg_drawing#call_1")
     // from the same tool family, while preserving real distinct file-path failures for PartialResult.
     if (rec.outcome.passed && rec.domainValidatorPassed && !rec.stale) {
+        mLastVerifiedByTarget.insert(normKey, rec);
         healSupersededFailuresForTool(rec.toolName, normKey);
     }
 
     // Only a passed, domain-validated, non-stale target refreshes dependency baselines.
     if (rec.outcome.passed && rec.domainValidatorPassed && !rec.stale) {
+        mDerivedBindSeq.insert(normKey, ++mMutationSeq);
         if (looksLikeFilePath(normKey)) {
             const QFileInfo dfi(normKey);
             if (dfi.exists()) {
@@ -296,6 +360,16 @@ void AiTargetVerificationLedger::recordToolFailure(const QString &targetKey,
     recordVerification(targetKey, QString(), toolName, out, checkedAtUtcMs);
 }
 
+void AiTargetVerificationLedger::clearDependenciesFor(const QString &derivedTargetKey)
+{
+    const QString derived = normalizeTargetKey(derivedTargetKey);
+    if (derived.isEmpty()) return;
+    const QStringList oldUps = mDependencies.take(derived);
+    for (const QString &up : oldUps) {
+        mUpstreamShaAtBind.remove(depPairKey(derived, up));
+    }
+}
+
 void AiTargetVerificationLedger::registerDependency(const QString &derivedTargetKey,
                                                     const QString &upstreamTargetKey)
 {
@@ -308,6 +382,9 @@ void AiTargetVerificationLedger::registerDependency(const QString &derivedTarget
     if (!deps.contains(upstream)) {
         deps.append(upstream);
     }
+    if (!mDerivedBindSeq.contains(derived)) {
+        mDerivedBindSeq.insert(derived, ++mMutationSeq);
+    }
     if (looksLikeFilePath(upstream) && QFileInfo::exists(upstream)) {
         const QString upSha = AiEditSelfVerificationGate::computeFileSha256Hex(upstream);
         if (!upSha.isEmpty()) {
@@ -316,6 +393,72 @@ void AiTargetVerificationLedger::registerDependency(const QString &derivedTarget
     }
     if (looksLikeFilePath(derived) && QFileInfo::exists(derived)) {
         mDerivedMtimeAtBind.insert(derived, QFileInfo(derived).lastModified().toMSecsSinceEpoch());
+    }
+}
+
+void AiTargetVerificationLedger::recordArtifactInputs(const QString &targetKey,
+                                                      const QStringList &inputTargetKeys,
+                                                      bool isMultiSourceAssembly)
+{
+    const QString derived = normalizeTargetKey(targetKey);
+    if (derived.isEmpty()) return;
+    const auto recIt = mByTarget.constFind(derived);
+    const bool targetWritten = (recIt != mByTarget.constEnd()) &&
+        (recIt->outcome.passed ||
+         (recIt->fileExistsAndHashed && recIt->outcome.status == QLatin1String("unverified_disk_output")));
+    if (!targetWritten) {
+        return;
+    }
+
+    QStringList normInputs;
+    for (const QString &rawIn : inputTargetKeys) {
+        const QString up = normalizeTargetKey(rawIn);
+        if (!up.isEmpty() && up != derived && !normInputs.contains(up)) {
+            normInputs.append(up);
+        }
+    }
+
+    mDerivedBindSeq.insert(derived, ++mMutationSeq);
+    if (normInputs.isEmpty()) {
+        return;
+    }
+    // Rebuilding a derived target with new upstream inputs replaces any dependencies from its previous revisions.
+    clearDependenciesFor(derived);
+
+    // Single-input same-format copy-on-write evolution (e.g. A.dwg -> A_geom_1.dwg):
+    // A_geom_1.dwg is a newer successor revision of A.dwg, NOT a derived projection of A.dwg.
+    if (!isMultiSourceAssembly && normInputs.size() == 1 && isSameFormatFilePair(derived, normInputs.first())) {
+        const QString up = normInputs.first();
+        mSupersededBySuccessor.insert(up, derived);
+        mSuccessorCreatedSeq.insert(derived, ++mMutationSeq);
+
+        // If an earlier mutation attempt on `up` failed without corrupting `up` on disk,
+        // producing verified successor `derived` from `up` resolves that failed mutation attempt.
+        const auto upIt = mByTarget.find(up);
+        if (upIt != mByTarget.end() && !upIt->outcome.passed) {
+            mSupersededFailures.append(upIt.value());
+            const auto prevVerIt = mLastVerifiedByTarget.constFind(up);
+            bool canRestoreVerified = false;
+            if (prevVerIt != mLastVerifiedByTarget.constEnd()) {
+                if (!looksLikeFilePath(up)) {
+                    canRestoreVerified = true;
+                } else if (QFileInfo::exists(up) && !prevVerIt->revision.isEmpty()) {
+                    canRestoreVerified =
+                        (AiEditSelfVerificationGate::computeFileSha256Hex(up) == prevVerIt->revision);
+                }
+            }
+            if (canRestoreVerified) {
+                mByTarget.insert(up, prevVerIt.value());
+            } else {
+                mByTarget.erase(upIt);
+            }
+        }
+        return;
+    }
+
+    // Cross-format projection (e.g. DWG -> PDF) or multi-source merge ([p1.pdf, p2.pdf] -> booklet.pdf)
+    for (const QString &up : normInputs) {
+        registerDependency(derived, up);
     }
 }
 
@@ -361,28 +504,58 @@ void AiTargetVerificationLedger::refreshStaleness()
             ? QFileInfo(derivedKey).lastModified().toMSecsSinceEpoch()
             : mDerivedMtimeAtBind.value(derivedKey, 0);
         const qint64 bindMtime = mDerivedMtimeAtBind.value(derivedKey, derivedMtime);
+        const qint64 derivedSeq = mDerivedBindSeq.value(derivedKey, 0);
         for (const QString &upKey : dit.value()) {
             bool upChanged = false;
+            QString customStaleReason;
             const auto upRecIt = mByTarget.constFind(upKey);
-            if (upRecIt != mByTarget.constEnd() && (!upRecIt->outcome.passed || upRecIt->stale)) {
+            if (upRecIt != mByTarget.constEnd() && upRecIt->stale) {
                 upChanged = true;
             }
-            if (!upChanged && looksLikeFilePath(upKey) && QFileInfo::exists(upKey)) {
-                const QString bindSha = mUpstreamShaAtBind.value(depPairKey(derivedKey, upKey));
-                if (!bindSha.isEmpty()) {
-                    const QString curSha = AiEditSelfVerificationGate::computeFileSha256Hex(upKey);
-                    if (curSha != bindSha) {
-                        upChanged = true;
+            if (!upChanged && looksLikeFilePath(upKey)) {
+                if (!QFileInfo::exists(upKey)) {
+                    upChanged = true;
+                } else {
+                    const QString bindSha = mUpstreamShaAtBind.value(depPairKey(derivedKey, upKey));
+                    if (!bindSha.isEmpty()) {
+                        const QString curSha = AiEditSelfVerificationGate::computeFileSha256Hex(upKey);
+                        if (curSha != bindSha) {
+                            upChanged = true;
+                        }
+                    } else {
+                        const qint64 upMtime = QFileInfo(upKey).lastModified().toMSecsSinceEpoch();
+                        if (derivedMtime > 0 && upMtime > std::max(derivedMtime, bindMtime)) {
+                            upChanged = true;
+                        }
                     }
                 }
-                const qint64 upMtime = QFileInfo(upKey).lastModified().toMSecsSinceEpoch();
-                if (!upChanged && derivedMtime > 0 && upMtime > std::max(derivedMtime, bindMtime)) {
-                    upChanged = true;
+            } else if (!upChanged && upRecIt != mByTarget.constEnd() && !upRecIt->outcome.passed) {
+                // Non-file symbolic upstream failed
+                upChanged = true;
+            }
+
+            // Check if `upKey` was superseded by a newer copy-on-write revision after `derivedKey` was built
+            if (!upChanged) {
+                QString cur = upKey;
+                QSet<QString> visited;
+                while (mSupersededBySuccessor.contains(cur) && !visited.contains(cur)) {
+                    visited.insert(cur);
+                    const QString nextSucc = mSupersededBySuccessor.value(cur);
+                    if (nextSucc.isEmpty() || nextSucc == derivedKey) break;
+                    if (mSuccessorCreatedSeq.value(nextSucc, 0) > derivedSeq) {
+                        upChanged = true;
+                        customStaleReason = QStringLiteral("upstream_superseded_by:%1").arg(nextSucc);
+                        break;
+                    }
+                    cur = nextSucc;
                 }
             }
+
             if (upChanged) {
                 rit->stale = true;
-                rit->staleReason = QStringLiteral("upstream_changed:%1").arg(upKey);
+                rit->staleReason = customStaleReason.isEmpty()
+                    ? QStringLiteral("upstream_changed:%1").arg(upKey)
+                    : customStaleReason;
                 break;
             }
         }
@@ -563,9 +736,19 @@ QJsonObject AiTargetVerificationLedger::toJson() const
     for (auto it = mDependencies.constBegin(); it != mDependencies.constEnd(); ++it) {
         depsObj.insert(it.key(), QJsonArray::fromStringList(it.value()));
     }
+    QJsonObject succObj;
+    for (auto it = mSupersededBySuccessor.constBegin(); it != mSupersededBySuccessor.constEnd(); ++it) {
+        succObj.insert(it.key(), it.value());
+    }
+    QJsonArray supFailArr;
+    for (const auto &sf : mSupersededFailures) {
+        supFailArr.append(sf.toJson());
+    }
     return QJsonObject{
         {QStringLiteral("records"), recArr},
         {QStringLiteral("dependencies"), depsObj},
+        {QStringLiteral("lineage_successors"), succObj},
+        {QStringLiteral("superseded_failures"), supFailArr},
         {QStringLiteral("has_failure"), hasAnyFailure()},
         {QStringLiteral("has_stale"), hasAnyStale()},
         {QStringLiteral("has_verified"), hasAnyVerified()}
@@ -1078,6 +1261,10 @@ QString AiEditSelfVerificationGate::extractTargetPathForTool(const QString &tool
     for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("output_pdf"),
                              QStringLiteral("output_xlsx"), QStringLiteral("output_docx"),
                              QStringLiteral("output_dwg"), QStringLiteral("file_path"),
+                             QStringLiteral("dwg_path"), QStringLiteral("input_path"),
+                             QStringLiteral("source_path"), QStringLiteral("docx_path"),
+                             QStringLiteral("xlsx_path"), QStringLiteral("pdf_path"),
+                             QStringLiteral("ifc_path"), QStringLiteral("model_path"),
                              QStringLiteral("path")}) {
         const QString v = normArgs.value(k).toString().trimmed();
         if (!v.isEmpty()) return v;
@@ -1086,31 +1273,48 @@ QString AiEditSelfVerificationGate::extractTargetPathForTool(const QString &tool
 }
 
 QStringList AiEditSelfVerificationGate::extractUpstreamDependencyPaths(const QString &targetKey,
-                                                                       const QJsonObject &normArgs)
+                                                                       const QJsonObject &normArgs,
+                                                                       bool *isCollectionAssemblyOut)
 {
+    if (isCollectionAssemblyOut) *isCollectionAssemblyOut = false;
     QStringList out;
     const QString normTarget = AiTargetVerificationLedger::normalizeTargetKey(targetKey);
     QSet<QString> seen;
-    auto addDep = [&](const QString &raw) {
+    auto addDep = [&](const QString &raw) -> bool {
         const QString trimmed = raw.trimmed();
-        if (trimmed.isEmpty()) return;
+        if (trimmed.isEmpty()) return false;
         const QString norm = AiTargetVerificationLedger::normalizeTargetKey(trimmed);
-        if (norm.isEmpty() || norm == normTarget || seen.contains(norm)) return;
+        if (norm.isEmpty() || norm == normTarget || seen.contains(norm)) return false;
         seen.insert(norm);
         out.append(trimmed);
+        return true;
     };
-    addDep(normArgs.value(QStringLiteral("file_path")).toString());
-    addDep(normArgs.value(QStringLiteral("twin_path")).toString());
-    for (const char *arrKey : {"drawings", "sources", "files"}) {
-        for (const QJsonValue &v : normArgs.value(QLatin1String(arrKey)).toArray()) {
+    for (const char *singleKey : {"file_path", "dwg_path", "input_path", "source_path",
+                                  "docx_path", "xlsx_path", "pdf_path", "ifc_path",
+                                  "model_path", "twin_path"}) {
+        addDep(normArgs.value(QLatin1String(singleKey)).toString());
+    }
+    bool sawCollectionInput = false;
+    for (const char *arrKey : {"drawings", "sources", "files", "pdf_files",
+                               "input_files", "source_files", "sheets", "sections", "volumes"}) {
+        const QJsonArray arr = normArgs.value(QLatin1String(arrKey)).toArray();
+        for (const QJsonValue &v : arr) {
             if (v.isString()) {
-                addDep(v.toString());
+                if (addDep(v.toString())) sawCollectionInput = true;
             } else if (v.isObject()) {
                 const QJsonObject o = v.toObject();
-                addDep(o.value(QStringLiteral("file_path")).toString(
-                    o.value(QStringLiteral("path")).toString()));
+                for (const char *fk : {"file_path", "path", "dwg_path", "source_path", "pdf_path"}) {
+                    const QString cand = o.value(QLatin1String(fk)).toString();
+                    if (!cand.trimmed().isEmpty()) {
+                        if (addDep(cand)) sawCollectionInput = true;
+                        break;
+                    }
+                }
             }
         }
+    }
+    if (isCollectionAssemblyOut) {
+        *isCollectionAssemblyOut = sawCollectionInput || (out.size() > 1);
     }
     return out;
 }

@@ -3568,10 +3568,12 @@ bool AiPrivacyShield::checkProjectsAccessAllowed(const QList<int> &projectIds,
 QString AiPrivacyShield::auditLogPath()
 {
     static QMutex sPathMutex;
-    static QString sCachedPath;
+    static QString sCachedNormalPath;
+    static QString sCachedTestPath;
     QMutexLocker lk(&sPathMutex);
-    if (!sCachedPath.isEmpty()) {
-        return sCachedPath;
+    QString &slot = QStandardPaths::isTestModeEnabled() ? sCachedTestPath : sCachedNormalPath;
+    if (!slot.isEmpty()) {
+        return slot;
     }
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (base.isEmpty()) {
@@ -3579,8 +3581,8 @@ QString AiPrivacyShield::auditLogPath()
     }
     const QString dirPath = base + QStringLiteral("/AiAudit");
     QDir().mkpath(dirPath);
-    sCachedPath = dirPath + QStringLiteral("/outbound_audit.jsonl");
-    return sCachedPath;
+    slot = dirPath + QStringLiteral("/outbound_audit.jsonl");
+    return slot;
 }
 
 void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
