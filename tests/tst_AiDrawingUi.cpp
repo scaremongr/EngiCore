@@ -2322,7 +2322,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     // 4. Terminal login command specs & platform invariants
     QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::ClaudeCli), QStringLiteral("claude login"));
     QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::CodexCli), QStringLiteral("codex login"));
-    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::GeminiCli), QStringLiteral("gemini"));
+    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::GeminiCli), QStringLiteral("agy login"));
 
     const auto nonCliSpec = AiCliSubscriptionBackend::buildTerminalLoginSpec(AiProviderType::OpenAI);
     QVERIFY(!nonCliSpec.ok);

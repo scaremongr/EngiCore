@@ -1695,7 +1695,7 @@ QString AiLlmClient::providerTypeName(AiProviderType type)
     case AiProviderType::CustomOpenAi:    return QStringLiteral("Свой OpenAI-совместимый сервер");
     case AiProviderType::ClaudeCli:       return QStringLiteral("Claude Code CLI (подписка Pro/Max)");
     case AiProviderType::CodexCli:        return QStringLiteral("OpenAI Codex CLI (подписка ChatGPT Plus/Pro)");
-    case AiProviderType::GeminiCli:       return QStringLiteral("Gemini CLI (подписка Google / AI Pro)");
+    case AiProviderType::GeminiCli:       return QStringLiteral("Antigravity CLI (agy · подписка Google)");
     }
     return QStringLiteral("Custom");
 }
@@ -2494,7 +2494,7 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
             "", "", "auto", "", false, -1.0, true
         },
         AiProviderProfile{
-            "gemini_cli", "Gemini CLI (подписка Google / AI Pro)", AiProviderType::GeminiCli,
+            "gemini_cli", "Antigravity CLI (agy · подписка Google)", AiProviderType::GeminiCli,
             "", "", "auto", "", false, -1.0, true
         }
     };
@@ -3049,6 +3049,57 @@ void AiLlmClient::fetchModels(const AiProviderProfile &profile)
 
     if (isCliSubscriptionProvider(profile.provider)) {
         const quint64 gen = mRequestGen;
+        if (profile.provider == AiProviderType::GeminiCli) {
+            const QString agyExe = AiCliSubscriptionBackend::resolveExecutable(profile.provider, profile.baseUrl);
+            const QString baseLower = QFileInfo(agyExe).baseName().toLower();
+            if (!agyExe.isEmpty() && baseLower == QLatin1String("agy")) {
+                auto *proc = new QProcess(this);
+                auto done = std::make_shared<bool>(false);
+                auto *timer = new QTimer(proc);
+                timer->setSingleShot(true);
+                auto fallback = [this, proc, done, gen, profile]() {
+                    if (*done) return;
+                    *done = true;
+                    AiCliSubscriptionBackend::terminateProcessTree(proc);
+                    proc->deleteLater();
+                    if (gen != mRequestGen) return;
+                    emit modelsFetched(true, defaultCliModels(profile.provider), QString());
+                };
+                connect(timer, &QTimer::timeout, this, fallback);
+                connect(proc, &QProcess::errorOccurred, this, [fallback](QProcess::ProcessError) { fallback(); });
+                connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                        [this, proc, timer, done, gen, profile](int exitCode, QProcess::ExitStatus status) {
+                    timer->stop();
+                    if (*done) return;
+                    *done = true;
+                    const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+                    proc->deleteLater();
+                    if (gen != mRequestGen) return;
+                    QList<AiModelInfo> parsed;
+                    if (status == QProcess::NormalExit && exitCode == 0) {
+                        parsed = AiCliSubscriptionBackend::parseAntigravityModelsOutput(out);
+                    }
+                    if (parsed.isEmpty()) {
+                        emit modelsFetched(true, defaultCliModels(profile.provider), QString());
+                        return;
+                    }
+                    bool hasAuto = false;
+                    for (const auto &mi : parsed) {
+                        if (mi.id.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
+                            hasAuto = true;
+                            break;
+                        }
+                    }
+                    if (!hasAuto) {
+                        parsed.prepend(AiModelInfo{QStringLiteral("auto"), true, 1000000});
+                    }
+                    emit modelsFetched(true, parsed, QString());
+                });
+                AiCliSubscriptionBackend::startCliProcess(proc, agyExe, QStringList{QStringLiteral("models")});
+                timer->start(8000);
+                return;
+            }
+        }
         const QList<AiModelInfo> models = defaultCliModels(profile.provider);
         QTimer::singleShot(0, this, [this, gen, models]() {
             if (gen != mRequestGen) return;
@@ -4877,9 +4928,10 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         vision = AiCliSubscriptionBackend::materializeVisionImages(
             profile.provider, useDeltaPrompt ? deltaMessages : messages, !useDeltaPrompt);
     }
-    const QByteArray promptBytes = (useDeltaPrompt
+    const QString promptStr = useDeltaPrompt
         ? AiCliSubscriptionBackend::buildDeltaPromptForCli(deltaMessages, isTest, options.cliAddedTools, vision)
-        : AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest, vision)).toUtf8();
+        : AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest, vision);
+    const QByteArray promptBytes = AiCliSubscriptionBackend::formatStdinPayload(profile.provider, promptStr);
     const QStringList args = AiCliSubscriptionBackend::buildArguments(
         profile, isTest, options.reasoningEffort,
         resumeAttempt ? resumeId : QString(), statefulCli, vision);

@@ -342,9 +342,19 @@ int runMockCli(int argc, char **argv)
     const QString mode = qEnvironmentVariable("AICORE_MOCK_CLI");
     QFile in;
     if (!in.open(stdin, QIODevice::ReadOnly)) return 3;
-    const QString prompt = QString::fromUtf8(in.readAll());
+    const QString rawPrompt = QString::fromUtf8(in.readAll());
     const bool codex = args.value(0) == QLatin1String("exec");
     const bool claude = args.value(0) == QLatin1String("-p");
+    const bool agy = args.contains(QLatin1String("--input-format"));
+    QString prompt = rawPrompt;
+    if (agy && rawPrompt.trimmed().startsWith(QLatin1Char('{'))) {
+        const QJsonDocument pd = QJsonDocument::fromJson(rawPrompt.trimmed().toUtf8());
+        if (pd.isObject()) {
+            const QString unwrapped = pd.object().value(QStringLiteral("message")).toObject()
+                                          .value(QStringLiteral("content")).toString();
+            if (!unwrapped.isEmpty()) prompt = unwrapped;
+        }
+    }
 
     QStringList files;
     for (int i = 0; i + 1 < args.size(); ++i) {
@@ -385,6 +395,12 @@ int runMockCli(int argc, char **argv)
     } else if (claude) {
         events << QJsonObject{{"type", "assistant"}, {"session_id", "s-1"},
                               {"message", QJsonObject{{"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", answer}}}}}}};
+    } else if (agy) {
+        events << QJsonObject{{"event", "init"}, {"conversation_id", "agy-conv-1"}}
+               << QJsonObject{{"event", "step_update"},
+                              {"step_update", QJsonObject{{"conversation_id", "agy-conv-1"}, {"step_index", 1}, {"state", "ACTIVE"}, {"step_type", "agent_response"}, {"text_delta", answer}}}}
+               << QJsonObject{{"event", "result"},
+                              {"result", QJsonObject{{"conversation_id", "agy-conv-1"}, {"status", "SUCCESS"}, {"response", answer}, {"usage", QJsonObject{{"input_tokens", 10}, {"output_tokens", 5}, {"cache_read_tokens", 2}, {"total_tokens", 15}}}}}};
     } else {
         events << QJsonObject{{"type", "message"}, {"role", "assistant"}, {"content", answer}, {"delta", true}};
     }

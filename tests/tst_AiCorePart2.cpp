@@ -4040,6 +4040,63 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QVERIFY(formatted.size() > 700);
     }
 
+    // 1c. Google Antigravity CLI (agy) discovery, args, stdin framing, model list parser, and NDJSON stream parser
+    {
+        QCOMPARE(AiCliSubscriptionBackend::executableBaseName(AiProviderType::GeminiCli), QStringLiteral("agy"));
+        QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::GeminiCli), QStringLiteral("agy login"));
+        QVERIFY(AiCliSubscriptionBackend::cliInstallHint(AiProviderType::GeminiCli).contains(QStringLiteral("agy")));
+
+        AiProviderProfile agyProf;
+        agyProf.provider = AiProviderType::GeminiCli;
+        agyProf.model = QStringLiteral("gemini-4-neon-high");
+        const QStringList agyArgs = AiCliSubscriptionBackend::buildArguments(
+            agyProf, false, AiReasoningEffort::High, QStringLiteral("conv-42"), true);
+        QVERIFY(agyArgs.contains(QStringLiteral("--input-format")));
+        QVERIFY(agyArgs.contains(QStringLiteral("--output-format")));
+        QVERIFY(agyArgs.contains(QStringLiteral("stream-json")));
+        QVERIFY(agyArgs.contains(QStringLiteral("--disable-slash-commands")));
+        QVERIFY(agyArgs.contains(QStringLiteral("--model")));
+        QVERIFY(agyArgs.contains(QStringLiteral("gemini-4-neon-high")));
+        QVERIFY(agyArgs.contains(QStringLiteral("--effort")));
+        QVERIFY(agyArgs.contains(QStringLiteral("high")));
+        QVERIFY(agyArgs.contains(QStringLiteral("--conversation")));
+        QVERIFY(agyArgs.contains(QStringLiteral("conv-42")));
+
+        const QByteArray stdinFrame = AiCliSubscriptionBackend::formatStdinPayload(AiProviderType::GeminiCli, QStringLiteral("Привет"));
+        QVERIFY(!stdinFrame.startsWith("\xEF\xBB\xBF"));
+        QVERIFY(stdinFrame.endsWith('\n'));
+        const QJsonObject frameObj = QJsonDocument::fromJson(stdinFrame.trimmed()).object();
+        QCOMPARE(frameObj.value(QStringLiteral("event")).toString(), QStringLiteral("user"));
+        QCOMPARE(frameObj.value(QStringLiteral("message")).toObject().value(QStringLiteral("content")).toString(),
+                 QStringLiteral("Привет"));
+
+        const QList<AiModelInfo> parsedModels = AiCliSubscriptionBackend::parseAntigravityModelsOutput(
+            QStringLiteral("Fetching available models...\n"
+                           "gemini-4-neon-high\tGemini Neon (High)\n"
+                           "gemini-helium-low\tGemini Helium (Low)\n"
+                           "not-a-model-line\n"));
+        QCOMPARE(parsedModels.size(), 2);
+        QCOMPARE(parsedModels[0].id, QStringLiteral("gemini-4-neon-high"));
+        QCOMPARE(parsedModels[1].id, QStringLiteral("gemini-helium-low"));
+
+        AiCliSubscriptionBackend::StreamAccumulator acc;
+        acc.provider = AiProviderType::GeminiCli;
+        acc.feedStdoutLine(R"({"event":"init","conversation_id":"agy-session-99","init":{"model":"gemini-helium-low"}})" "\n");
+        const auto d1 = acc.feedStdoutLine(R"({"event":"step_update","step_update":{"conversation_id":"agy-session-99","step_index":1,"state":"ACTIVE","step_type":"agent_response","thinking_delta":"hmm","text_delta":"OK"}})" "\n");
+        QCOMPARE(d1.reasoningDelta, QStringLiteral("hmm"));
+        QCOMPARE(d1.textDelta, QStringLiteral("OK"));
+        acc.feedStdoutLine(R"({"event":"result","result":{"conversation_id":"agy-session-99","status":"SUCCESS","response":"OK\n","usage":{"input_tokens":120,"output_tokens":15,"cache_read_tokens":40,"total_tokens":135}}})" "\n");
+        const AiLlmResponse resp = acc.finalizeResponse(0, QString(), QStringLiteral("agy.exe"));
+        QVERIFY(resp.ok);
+        QCOMPARE(resp.cliSessionId, QStringLiteral("agy-session-99"));
+        QCOMPARE(resp.content, QStringLiteral("OK"));
+        QCOMPARE(resp.reasoning, QStringLiteral("hmm"));
+        QCOMPARE(resp.usage.promptTokens, 120);
+        QCOMPARE(resp.usage.completionTokens, 15);
+        QCOMPARE(resp.usage.cachedTokens, 40);
+        QCOMPARE(resp.usage.totalTokens, 135);
+    }
+
     AiProviderProfile claudeProf;
     claudeProf.id = QStringLiteral("claude_cli_test");
     claudeProf.displayName = QStringLiteral("Claude CLI Test");

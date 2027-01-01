@@ -28,7 +28,7 @@ struct AICORE_EXPORT AiCliVisionFiles {
 };
 
 /// Adapter and protocol helpers for official subscription CLI tools
-/// (Claude Code CLI, OpenAI Codex CLI, Gemini CLI).
+/// (Claude Code CLI, OpenAI Codex CLI, Google Antigravity CLI / agy).
 class AICORE_EXPORT AiCliSubscriptionBackend
 {
 public:
@@ -65,6 +65,8 @@ public:
     static QString resolveExecutable(AiProviderType type, const QString &customPath = QString());
     static QString cliInstallHint(AiProviderType type);
     static QString loginCommandHint(AiProviderType type);
+    static QByteArray formatStdinPayload(AiProviderType type, const QString &prompt);
+    static QList<AiModelInfo> parseAntigravityModelsOutput(const QString &stdoutText);
     static QList<AiModelInfo> loadCodexModelsCache(const QString &overrideCachePath = QString(),
                                                    QStringList *sourcePathsOut = nullptr);
     static QList<AiModelInfo> loadClaudeModelsCache(const QString &overrideConfigPath = QString(),

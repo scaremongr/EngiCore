@@ -878,7 +878,9 @@ int main(int argc, char *argv[])
             cfg.profile.provider = AiProviderType::CodexCli;
         } else if (provStr == QLatin1String("claude_cli") || provStr == QLatin1String("claude")) {
             cfg.profile.provider = AiProviderType::ClaudeCli;
-        } else if (provStr == QLatin1String("gemini_cli") || provStr == QLatin1String("gemini")) {
+        } else if (provStr == QLatin1String("gemini_cli") || provStr == QLatin1String("gemini") ||
+                   provStr == QLatin1String("antigravity_cli") || provStr == QLatin1String("antigravity") ||
+                   provStr == QLatin1String("agy")) {
             cfg.profile.provider = AiProviderType::GeminiCli;
         } else if (provStr == QLatin1String("openai")) {
             cfg.profile.provider = AiProviderType::OpenAI;

@@ -674,7 +674,7 @@ QString AiCliSubscriptionBackend::executableBaseName(AiProviderType type)
     switch (type) {
     case AiProviderType::ClaudeCli: return QStringLiteral("claude");
     case AiProviderType::CodexCli:  return QStringLiteral("codex");
-    case AiProviderType::GeminiCli: return QStringLiteral("gemini");
+    case AiProviderType::GeminiCli: return QStringLiteral("agy");
     default:                        return QString();
     }
 }
@@ -707,50 +707,57 @@ QString AiCliSubscriptionBackend::resolveExecutable(AiProviderType type, const Q
         return QString();
     }
 
-    const QStringList candidates = {
-        base,
-        base + QStringLiteral(".exe"),
-        base + QStringLiteral(".cmd"),
-        base + QStringLiteral(".bat")
-    };
-    for (const QString &cand : candidates) {
-        const QString found = QStandardPaths::findExecutable(cand);
-        if (!found.isEmpty()) {
-            return found;
-        }
-    }
+    const QStringList baseCandidates = (type == AiProviderType::GeminiCli)
+        ? QStringList{QStringLiteral("agy"), QStringLiteral("gemini")}
+        : QStringList{base};
 
-    QStringList searchDirs;
+    for (const QString &candBase : baseCandidates) {
+        const QStringList candidates = {
+            candBase,
+            candBase + QStringLiteral(".exe"),
+            candBase + QStringLiteral(".cmd"),
+            candBase + QStringLiteral(".bat")
+        };
+        for (const QString &cand : candidates) {
+            const QString found = QStandardPaths::findExecutable(cand);
+            if (!found.isEmpty()) {
+                return found;
+            }
+        }
+
+        QStringList searchDirs;
 #ifdef Q_OS_WIN
-    const QString appData = qEnvironmentVariable("APPDATA");
-    const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
-    const QString userProfile = qEnvironmentVariable("USERPROFILE");
-    const QString programFiles = qEnvironmentVariable("PROGRAMFILES");
-    if (!appData.isEmpty()) searchDirs << QDir(appData).filePath(QStringLiteral("npm"));
-    if (!localAppData.isEmpty()) {
-        searchDirs << QDir(localAppData).filePath(QStringLiteral("Programs/%1").arg(base));
-        searchDirs << QDir(localAppData).filePath(QStringLiteral("Microsoft/WinGet/Links"));
-    }
-    if (!userProfile.isEmpty()) {
-        searchDirs << QDir(userProfile).filePath(QStringLiteral(".local/bin"));
-        searchDirs << QDir(userProfile).filePath(QStringLiteral(".local/node"));
-        searchDirs << QDir(userProfile).filePath(QStringLiteral(".claude/local"));
-    }
-    if (!programFiles.isEmpty()) {
-        searchDirs << QDir(programFiles).filePath(QStringLiteral("nodejs"));
-    }
+        const QString appData = qEnvironmentVariable("APPDATA");
+        const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+        const QString userProfile = qEnvironmentVariable("USERPROFILE");
+        const QString programFiles = qEnvironmentVariable("PROGRAMFILES");
+        if (!appData.isEmpty()) searchDirs << QDir(appData).filePath(QStringLiteral("npm"));
+        if (!localAppData.isEmpty()) {
+            searchDirs << QDir(localAppData).filePath(QStringLiteral("agy/bin"));
+            searchDirs << QDir(localAppData).filePath(QStringLiteral("Programs/%1").arg(candBase));
+            searchDirs << QDir(localAppData).filePath(QStringLiteral("Microsoft/WinGet/Links"));
+        }
+        if (!userProfile.isEmpty()) {
+            searchDirs << QDir(userProfile).filePath(QStringLiteral(".local/bin"));
+            searchDirs << QDir(userProfile).filePath(QStringLiteral(".local/node"));
+            searchDirs << QDir(userProfile).filePath(QStringLiteral(".claude/local"));
+        }
+        if (!programFiles.isEmpty()) {
+            searchDirs << QDir(programFiles).filePath(QStringLiteral("nodejs"));
+        }
 #else
-    const QString home = QDir::homePath();
-    searchDirs << QDir(home).filePath(QStringLiteral(".local/bin"))
-               << QDir(home).filePath(QStringLiteral(".npm-global/bin"))
-               << QStringLiteral("/usr/local/bin")
-               << QStringLiteral("/opt/homebrew/bin");
+        const QString home = QDir::homePath();
+        searchDirs << QDir(home).filePath(QStringLiteral(".local/bin"))
+                   << QDir(home).filePath(QStringLiteral(".npm-global/bin"))
+                   << QStringLiteral("/usr/local/bin")
+                   << QStringLiteral("/opt/homebrew/bin");
 #endif
 
-    for (const QString &dir : searchDirs) {
-        const QString found = QStandardPaths::findExecutable(base, QStringList{dir});
-        if (!found.isEmpty()) {
-            return found;
+        for (const QString &dir : searchDirs) {
+            const QString found = QStandardPaths::findExecutable(candBase, QStringList{dir});
+            if (!found.isEmpty()) {
+                return found;
+            }
         }
     }
 
@@ -770,8 +777,8 @@ QString AiCliSubscriptionBackend::cliInstallHint(AiProviderType type)
             "Затем выполните вход по подписке ChatGPT Plus/Pro в терминале: codex login");
     case AiProviderType::GeminiCli:
         return QStringLiteral(
-            "Установите Gemini CLI: npm install -g @google/gemini-cli\n"
-            "Затем запустите «gemini» в терминале и войдите через свой Google-аккаунт.");
+            "Установите Google Antigravity CLI (agy): https://antigravity.google/docs/getting-started\n"
+            "Затем выполните вход через Google-аккаунт в терминале: agy login");
     default:
         return QString();
     }
@@ -782,9 +789,43 @@ QString AiCliSubscriptionBackend::loginCommandHint(AiProviderType type)
     switch (type) {
     case AiProviderType::ClaudeCli: return QStringLiteral("claude login");
     case AiProviderType::CodexCli:  return QStringLiteral("codex login");
-    case AiProviderType::GeminiCli: return QStringLiteral("gemini");
+    case AiProviderType::GeminiCli: return QStringLiteral("agy login");
     default:                        return QString();
     }
+}
+
+QByteArray AiCliSubscriptionBackend::formatStdinPayload(AiProviderType type, const QString &prompt)
+{
+    if (type == AiProviderType::GeminiCli) {
+        const QJsonObject frame{
+            {QStringLiteral("event"), QStringLiteral("user")},
+            {QStringLiteral("message"), QJsonObject{
+                {QStringLiteral("content"), prompt}
+            }}
+        };
+        return QJsonDocument(frame).toJson(QJsonDocument::Compact) + "\n";
+    }
+    return prompt.toUtf8();
+}
+
+QList<AiModelInfo> AiCliSubscriptionBackend::parseAntigravityModelsOutput(const QString &stdoutText)
+{
+    QList<AiModelInfo> out;
+    QSet<QString> seenLower;
+    const QStringList lines = stdoutText.split(QLatin1Char('\n'));
+    for (const QString &rawLine : lines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1String("Fetching"), Qt::CaseInsensitive)) {
+            continue;
+        }
+        const int tabPos = line.indexOf(QLatin1Char('\t'));
+        if (tabPos <= 0) {
+            continue;
+        }
+        const QString slug = line.left(tabPos).trimmed();
+        appendUniqueCliModel(out, seenLower, slug, AiProviderType::GeminiCli);
+    }
+    return out;
 }
 
 QList<AiModelInfo> AiCliSubscriptionBackend::loadCodexModelsCache(const QString &overrideCachePath,
@@ -941,6 +982,7 @@ QList<AiModelInfo> AiCliSubscriptionBackend::loadGeminiModelsCache(const QString
         if (!envCfgDir.isEmpty()) dirs << envCfgDir;
         const QString envCliHome = qEnvironmentVariable("GEMINI_CLI_HOME").trimmed();
         if (!envCliHome.isEmpty()) dirs << QDir(envCliHome).filePath(QStringLiteral(".gemini"));
+        dirs << QDir(QDir::homePath()).filePath(QStringLiteral(".gemini/antigravity-cli"));
         dirs << QDir(QDir::homePath()).filePath(QStringLiteral(".gemini"));
         QSet<QString> seenDirs;
         for (const QString &d : dirs) {
@@ -1066,9 +1108,20 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
             res.discoveredCount++;
         }
         static const QList<AiModelInfo> curatedGemini{
-            {QStringLiteral("gemini-2.5-pro"), false, 1000000},
-            {QStringLiteral("gemini-2.5-flash"), false, 1000000},
-            {QStringLiteral("gemini-2.5-flash-lite"), false, 1000000}
+            {QStringLiteral("gemini-4-neon-high"), true, 1000000},
+            {QStringLiteral("gemini-4-neon-medium"), true, 1000000},
+            {QStringLiteral("gemini-4-neon-low"), true, 1000000},
+            {QStringLiteral("gemini-4-neon-xhigh"), true, 1000000},
+            {QStringLiteral("gemini-helium-high"), true, 1000000},
+            {QStringLiteral("gemini-helium-medium"), true, 1000000},
+            {QStringLiteral("gemini-helium-low"), true, 1000000},
+            {QStringLiteral("gemini-4-carbon-high"), true, 1000000},
+            {QStringLiteral("gemini-4-carbon-medium"), true, 1000000},
+            {QStringLiteral("gemini-4-hydrogen-high"), true, 1000000},
+            {QStringLiteral("gemini-pro-orchestrator-neon"), true, 1000000},
+            {QStringLiteral("gemini-pro-orchestrator"), true, 1000000},
+            {QStringLiteral("claude-opus-5-5-high"), true, 200000},
+            {QStringLiteral("claude-sonnet-5-5-high"), true, 200000}
         };
         for (const auto &mi : curatedGemini) {
             const QString key = mi.id.toLower();
@@ -1112,7 +1165,7 @@ AiCliSubscriptionBackend::TerminalLoginSpec AiCliSubscriptionBackend::buildTermi
     if (spec.cliFound) {
         const QString nativeExe = QDir::toNativeSeparators(exe);
         QString invokeLine = QStringLiteral("& ") + psSingleQuote(nativeExe);
-        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli) {
+        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli || type == AiProviderType::GeminiCli) {
             invokeLine += QStringLiteral(" login");
         }
         psScript = QStringLiteral("Write-Host ") +
@@ -1136,7 +1189,7 @@ AiCliSubscriptionBackend::TerminalLoginSpec AiCliSubscriptionBackend::buildTermi
     QString shellBody;
     if (spec.cliFound) {
         QString runCmd = shSingleQuote(exe);
-        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli) {
+        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli || type == AiProviderType::GeminiCli) {
             runCmd += QStringLiteral(" login");
         }
         shellBody = QStringLiteral("printf '%s\\n' ") +
@@ -1369,12 +1422,30 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
         args << QStringLiteral("-");
         break;
     case AiProviderType::GeminiCli:
+        args << QStringLiteral("--input-format") << QStringLiteral("stream-json")
+             << QStringLiteral("--output-format") << QStringLiteral("stream-json")
+             << QStringLiteral("--disable-slash-commands");
         if (!vision.isEmpty()) {
-            args << QStringLiteral("--include-directories") << QDir::toNativeSeparators(vision.directory());
+            args << QStringLiteral("--add-dir") << QDir::toNativeSeparators(vision.directory());
         }
-        args << QStringLiteral("--output-format") << QStringLiteral("stream-json");
+        if (resume) {
+            args << QStringLiteral("--conversation") << resumeId;
+        }
+        if (reasoningEffort != AiReasoningEffort::Auto) {
+            QString eff;
+            switch (reasoningEffort) {
+            case AiReasoningEffort::Off:    eff = QStringLiteral("none"); break;
+            case AiReasoningEffort::Low:    eff = QStringLiteral("low"); break;
+            case AiReasoningEffort::Medium: eff = QStringLiteral("medium"); break;
+            case AiReasoningEffort::High:   eff = QStringLiteral("high"); break;
+            default: break;
+            }
+            if (!eff.isEmpty()) {
+                args << QStringLiteral("--effort") << eff;
+            }
+        }
         if (!model.isEmpty()) {
-            args << QStringLiteral("-m") << model;
+            args << QStringLiteral("--model") << model;
         }
         args.append(extra);
         break;
@@ -2098,8 +2169,9 @@ void AiCliSubscriptionBackend::StreamAccumulator::mergeUsageObject(const QJsonOb
     const int outTok = u.value(QStringLiteral("output_tokens")).toInt(
         u.value(QStringLiteral("completion_tokens")).toInt(0));
     const int cacheRead = u.value(QStringLiteral("cache_read_input_tokens")).toInt(
-        u.value(QStringLiteral("cached_input_tokens")).toInt(
-            u.value(QStringLiteral("cached")).toInt(0)));
+        u.value(QStringLiteral("cache_read_tokens")).toInt(
+            u.value(QStringLiteral("cached_input_tokens")).toInt(
+                u.value(QStringLiteral("cached")).toInt(0))));
     const int totalTok = u.value(QStringLiteral("total_tokens")).toInt(0);
 
     if (inTok > 0) usage.promptTokens = inTok;
@@ -2182,6 +2254,63 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
 
     sawStructuredJson = true;
     const QJsonObject obj = doc.object();
+
+    // 0. Google Antigravity CLI (agy) stream-json events ("event": "init" | "step_update" | "result")
+    const QString agyEvent = obj.value(QStringLiteral("event")).toString();
+    if (!agyEvent.isEmpty()) {
+        const QString topConvId = obj.value(QStringLiteral("conversation_id")).toString().trimmed();
+        if (!topConvId.isEmpty()) cliSessionId = topConvId;
+        if (agyEvent == QLatin1String("init")) {
+            return delta;
+        }
+        if (agyEvent == QLatin1String("step_update")) {
+            const QJsonObject su = obj.value(QStringLiteral("step_update")).toObject();
+            const QString convId = su.value(QStringLiteral("conversation_id")).toString().trimmed();
+            if (!convId.isEmpty()) cliSessionId = convId;
+            if (su.contains(QStringLiteral("usage")) && su.value(QStringLiteral("usage")).isObject()) {
+                mergeUsageObject(su.value(QStringLiteral("usage")).toObject());
+            }
+            if (su.value(QStringLiteral("step_type")).toString() == QLatin1String("agent_response")) {
+                const QString th = su.value(QStringLiteral("thinking_delta")).toString(
+                    su.value(QStringLiteral("thought_delta")).toString());
+                if (!th.isEmpty()) {
+                    sawReasoningDelta = true;
+                    accumulatedReasoning.append(th);
+                    delta.reasoningDelta = th;
+                }
+                const QString txt = su.value(QStringLiteral("text_delta")).toString();
+                if (!txt.isEmpty()) {
+                    sawTextDelta = true;
+                    accumulatedText.append(txt);
+                    delta.textDelta = filterStreamingToolTags(txt);
+                }
+            }
+            return delta;
+        }
+        if (agyEvent == QLatin1String("result")) {
+            const QJsonObject res = obj.value(QStringLiteral("result")).toObject();
+            const QString convId = res.value(QStringLiteral("conversation_id")).toString().trimmed();
+            if (!convId.isEmpty()) cliSessionId = convId;
+            if (res.contains(QStringLiteral("usage")) && res.value(QStringLiteral("usage")).isObject()) {
+                mergeUsageObject(res.value(QStringLiteral("usage")).toObject());
+            }
+            const bool isErr = res.value(QStringLiteral("status")).toString().compare(QLatin1String("ERROR"), Qt::CaseInsensitive) == 0;
+            const QString resResp = res.value(QStringLiteral("response")).toString();
+            if (isErr) {
+                const QString errMsg = res.value(QStringLiteral("error")).toString(resResp);
+                if (!errMsg.isEmpty()) errorText = errMsg;
+            } else {
+                errorText.clear();
+                if (accumulatedText.isEmpty() && !resResp.isEmpty()) {
+                    accumulatedText = resResp;
+                    delta.textDelta = filterStreamingToolTags(resResp);
+                }
+            }
+            return delta;
+        }
+        return delta;
+    }
+
     const QString type = obj.value(QStringLiteral("type")).toString();
 
     // QUOTA01: remember the remote CLI session id so the next turn can resume statefully.
