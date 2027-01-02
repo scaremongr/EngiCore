@@ -5469,6 +5469,42 @@ QJsonObject AiDwgEngine::extractDwgTemplate(const QJsonObject &args)
 
 QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
 {
+    // Route a single local Office document directly to convertToPdf without requiring AiDwgCore.
+    {
+        static const QSet<QString> kOfficeExts = {
+            QStringLiteral("docx"), QStringLiteral("doc"),
+            QStringLiteral("xlsx"), QStringLiteral("xls"),
+            QStringLiteral("rtf"), QStringLiteral("odt")
+        };
+        const QJsonArray drawingsArr = args.value(QStringLiteral("drawings")).toArray();
+        const QJsonArray sourcesArr = args.value(QStringLiteral("sources")).toArray();
+        const bool hasDir = !args.value(QStringLiteral("input_dir")).toString().trimmed().isEmpty() ||
+                            !args.value(QStringLiteral("folder_path")).toString().trimmed().isEmpty();
+        QString singleOfficePath;
+        auto extractPathFromEntry = [](const QJsonValue &v) -> QString {
+            if (v.isString()) return v.toString().trimmed();
+            if (v.isObject()) return v.toObject().value(QStringLiteral("file_path")).toString().trimmed();
+            return QString();
+        };
+        if (!hasDir) {
+            const QString topFp = args.value(QStringLiteral("file_path")).toString().trimmed();
+            if (!topFp.isEmpty() && drawingsArr.isEmpty() && sourcesArr.isEmpty()) {
+                singleOfficePath = topFp;
+            } else if (drawingsArr.size() == 1 && sourcesArr.isEmpty() && topFp.isEmpty()) {
+                singleOfficePath = extractPathFromEntry(drawingsArr.at(0));
+            } else if (sourcesArr.size() == 1 && drawingsArr.isEmpty() && topFp.isEmpty()) {
+                singleOfficePath = extractPathFromEntry(sourcesArr.at(0));
+            }
+        }
+        if (!singleOfficePath.isEmpty() && kOfficeExts.contains(QFileInfo(singleOfficePath).suffix().toLower())) {
+            QJsonObject conv = args;
+            conv.insert(QStringLiteral("file_path"), singleOfficePath);
+            if (!conv.contains(QStringLiteral("output_path")) && conv.contains(QStringLiteral("output_pdf"))) {
+                conv.insert(QStringLiteral("output_path"), conv.value(QStringLiteral("output_pdf")));
+            }
+            return AiCadOfficeEngine::convertToPdf(conv);
+        }
+    }
     // Ready PDFs and scans are stitched as they are, without a drawing engine.
     if (!args.value(QStringLiteral("sources")).toArray().isEmpty()) {
         for (const char *k : {"drawings", "input_dir", "folder_path"}) {

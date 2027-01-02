@@ -971,6 +971,32 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         ++errorCount;
         issues.append(QJsonObject{{"severity", "error"}, {"code", "damaged_file"}, {"message", d}});
     }
+
+    AiExcelWorkbookEvalReport evalReport;
+    QString evalErr;
+    int evaluatedFormulasCount = 0;
+    if (AiExcelFormulaEvaluator::evaluateFile(filePath, evalReport, &evalErr) && evalReport.ok) {
+        for (auto it = evalReport.cellsByAddress.constBegin(); it != evalReport.cellsByAddress.constEnd(); ++it) {
+            if (it.value().status == QLatin1String("evaluated")) ++evaluatedFormulasCount;
+        }
+        QStringList staleAddrs = evalReport.staleCacheAddresses;
+        staleAddrs.sort();
+        for (const QString &addr : staleAddrs) {
+            const AiExcelEvalCellResult cr = evalReport.cellsByAddress.value(addr);
+            addIssue(QStringLiteral("warning"),
+                     QStringLiteral("stale_cached_value"),
+                     cr.sheetName,
+                     cr.cellRef,
+                     QStringLiteral("Устаревший кэш формулы в %1!%2: сохранено «%3», вычислено «%4».")
+                         .arg(cr.sheetName, cr.cellRef, cr.cachedValue, cr.computed.toDisplayString()),
+                     QJsonObject{
+                         {QStringLiteral("cached_value"), cr.cachedValue},
+                         {QStringLiteral("computed_value"), cr.computed.toDisplayString()},
+                         {QStringLiteral("formula"), cr.formula}
+                     });
+        }
+    }
+
     const QString status = errorCount > 0 ? QStringLiteral("errors")
                          : (warningCount > 0 ? QStringLiteral("warnings") : QStringLiteral("ok"));
 
@@ -980,16 +1006,20 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         {"status", status},
         {"sheets_audited", sheets.size()},
         {"formulas_checked", formulasChecked},
+        {"evaluated_formulas_count", evaluatedFormulasCount},
+        {"stale_cache_count", evalReport.staleCacheAddresses.size()},
         {"warnings", QJsonArray::fromStringList(damaged)},
         {"sum_formulas_verified", sumFormulasVerified},
         {"error_count", errorCount},
         {"warning_count", warningCount},
         {"issues", issues},
-        {"summary", QStringLiteral("Аудит Excel (%1): листов %2, формул %3 (SUM проверено: %4), ошибок: %5, предупреждений: %6.")
+        {"summary", QStringLiteral("Аудит Excel (%1): листов %2, формул %3 (SUM проверено: %4, вычислено: %5, устаревший кэш: %6), ошибок: %7, предупреждений: %8.")
                         .arg(QFileInfo(filePath).fileName())
                         .arg(sheets.size())
                         .arg(formulasChecked)
                         .arg(sumFormulasVerified)
+                        .arg(evaluatedFormulasCount)
+                        .arg(evalReport.staleCacheAddresses.size())
                         .arg(errorCount)
                         .arg(warningCount)}
     });

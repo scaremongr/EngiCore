@@ -1404,6 +1404,7 @@ void AiChatSessionPane::setupUi()
     mUndoTurnLabel->setWordWrap(true);
     mUndoTurnFilesBtn = new QPushButton(tr("↶ Откатить файлы"), mUndoTurnBar);
     mUndoTurnFilesBtn->setObjectName(QStringLiteral("aiUndoTurnFilesBtn"));
+    mUndoTurnFilesBtn->setMinimumWidth(142);
     mUndoTurnFilesBtn->setCursor(Qt::PointingHandCursor);
     mUndoTurnFilesBtn->setToolTip(tr("Побайтово восстановить изменённые файлы и удалить вновь созданные за последний ход агента"));
     connect(mUndoTurnFilesBtn, &QPushButton::clicked, this, &AiChatSessionPane::onUndoLastTurnFilesClicked);

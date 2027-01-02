@@ -582,7 +582,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj /Od)
     endif()
-    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt)
+    add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreContractTests
         tests/tst_AiTestFixtures.cpp
@@ -593,7 +593,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests -v1 -o -,txt)
+    add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreAgentTests
         tests/tst_AiAgentRuntime.cpp
@@ -604,7 +604,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests -v1 -o -,txt)
+    add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreLlmTransportTests
         tests/tst_AiLlmTransport.cpp
@@ -613,7 +613,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreLlmTransportTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreLlmTransportTests COMMAND AiCoreLlmTransportTests -v1 -o -,txt)
+    add_test(NAME AiCoreLlmTransportTests COMMAND AiCoreLlmTransportTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreSecurityTests
         tests/tst_AiSecurity.cpp
@@ -628,7 +628,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests -v1 -o -,txt)
+    add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreIntlTests
         tests/tst_AiIntl.cpp
@@ -639,7 +639,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreIntlTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests -v1 -o -,txt)
+    add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreEngTests
         tests/tst_AiEng.cpp
@@ -650,7 +650,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreEngTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests -v1 -o -,txt)
+    add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreTwinTests
         tests/tst_AiTwin.cpp
@@ -661,7 +661,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreTwinTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests -v1 -o -,txt)
+    add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/tst_W1Office.cpp")
         add_executable(AiCoreW1OfficeTests
@@ -678,7 +678,7 @@ if(AICORE_BUILD_TESTS)
                 $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
             )
         endif()
-        add_test(NAME AiCoreW1OfficeTests COMMAND AiCoreW1OfficeTests -v1 -o -,txt)
+        add_test(NAME AiCoreW1OfficeTests COMMAND AiCoreW1OfficeTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif()
 
     add_executable(AiCorePdfExcelTests
@@ -695,7 +695,7 @@ if(AICORE_BUILD_TESTS)
             $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
         )
     endif()
-    add_test(NAME AiCorePdfExcelTests COMMAND AiCorePdfExcelTests -v1 -o -,txt)
+    add_test(NAME AiCorePdfExcelTests COMMAND AiCorePdfExcelTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreScanCadTests
         tests/tst_AiScanAndPointCloud.cpp
@@ -711,7 +711,7 @@ if(AICORE_BUILD_TESTS)
             $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
         )
     endif()
-    add_test(NAME AiCoreScanCadTests COMMAND AiCoreScanCadTests -v1 -o -,txt)
+    add_test(NAME AiCoreScanCadTests COMMAND AiCoreScanCadTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreSystemSolversTests
         tests/tst_AiSystemSolversAndSchematics.cpp
@@ -727,7 +727,7 @@ if(AICORE_BUILD_TESTS)
             $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
         )
     endif()
-    add_test(NAME AiCoreSystemSolversTests COMMAND AiCoreSystemSolversTests -v1 -o -,txt)
+    add_test(NAME AiCoreSystemSolversTests COMMAND AiCoreSystemSolversTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(AiCoreWave3Tests
         tests/tst_AiWave3Aci.cpp
@@ -742,7 +742,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreWave3Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreWave3Tests COMMAND AiCoreWave3Tests -v1 -o -,txt)
+    add_test(NAME AiCoreWave3Tests COMMAND AiCoreWave3Tests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreWave3Tests AiCoreCheck)
     endif()
@@ -760,7 +760,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreWave4Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreWave4Tests COMMAND AiCoreWave4Tests -v1 -o -,txt)
+    add_test(NAME AiCoreWave4Tests COMMAND AiCoreWave4Tests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreWave4Tests AiCoreCheck)
     endif()
@@ -778,7 +778,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreV101Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreV101Tests COMMAND AiCoreV101Tests -v1 -o -,txt)
+    add_test(NAME AiCoreV101Tests COMMAND AiCoreV101Tests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreV101Tests AiCoreCheck)
     endif()
@@ -796,7 +796,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreProjectGraphTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreProjectGraphTests COMMAND AiCoreProjectGraphTests -v1 -o -,txt)
+    add_test(NAME AiCoreProjectGraphTests COMMAND AiCoreProjectGraphTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreProjectGraphTests AiCoreCheck)
     endif()
@@ -825,7 +825,7 @@ if(AICORE_BUILD_TESTS)
         if(MSVC)
             target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
         endif()
-        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt)
+        add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
         add_executable(AiCoreWorkbenchTests
             tests/tst_AiWorkbenchUi.cpp
@@ -850,7 +850,7 @@ if(AICORE_BUILD_TESTS)
         if(MSVC)
             target_compile_options(AiCoreWorkbenchTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
         endif()
-        add_test(NAME AiCoreWorkbenchTests COMMAND AiCoreWorkbenchTests -v1 -o -,txt)
+        add_test(NAME AiCoreWorkbenchTests COMMAND AiCoreWorkbenchTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endif()
 
     add_executable(AiCoreSdkTests
@@ -865,7 +865,7 @@ if(AICORE_BUILD_TESTS)
     if(MSVC)
         target_compile_options(AiCoreSdkTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
-    add_test(NAME AiCoreSdkTests COMMAND AiCoreSdkTests -v1 -o -,txt)
+    add_test(NAME AiCoreSdkTests COMMAND AiCoreSdkTests -v1 -o -,txt WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     # Tests never read or change the settings of the person who runs them.
     get_property(_test_tgts DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

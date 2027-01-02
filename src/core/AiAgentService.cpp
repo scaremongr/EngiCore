@@ -6388,9 +6388,28 @@ QJsonObject AiAgentService::finalizeBackgroundTool(const AiBackgroundToolTask &t
         if (silentGuard && silentGuard->hasErrors()) {
             finalRes.insert("error", silentGuard->appendToError(finalRes.value("error").toString()));
         }
-        const QString fp = task.originalArgs.value(QStringLiteral("file_path")).toString().trimmed();
-        const QString wsDir = fp.isEmpty() ? QString() : QFileInfo(fp).absolutePath();
-        finalRes = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(task.toolName, task.originalArgs, finalRes, wsDir);
+        QString wsDir = task.originalArgs.value(QStringLiteral("project_dir")).toString().trimmed();
+        if (wsDir.isEmpty()) {
+            const QString fp = task.originalArgs.value(QStringLiteral("file_path")).toString().trimmed();
+            if (!fp.isEmpty()) wsDir = QFileInfo(fp).absolutePath();
+        }
+        QString graphDb = task.originalArgs.value(QStringLiteral("graph_db_path")).toString().trimmed();
+        if (graphDb.isEmpty() && !wsDir.isEmpty()) {
+            const QString localDb = AiProjectSemanticGraph::defaultDbPathForProjectRoot(wsDir);
+            if (QFileInfo::exists(localDb)) {
+                graphDb = localDb;
+            } else {
+                const QString hash = QString::fromLatin1(
+                    QCryptographicHash::hash(AiProjectSemanticGraph::canonicalDocKeyForFile(wsDir).toUtf8(),
+                                             QCryptographicHash::Sha1).toHex().left(16));
+                QString baseTmp = AiHostRegistry::host() ? AiHostRegistry::host()->tempDataDir().trimmed() : QString();
+                if (baseTmp.isEmpty()) baseTmp = QDir::tempPath();
+                const QString cachedDb = QDir(QDir(baseTmp).filePath(QStringLiteral("aicore_project_graph_cache")))
+                                             .filePath(QStringLiteral("graph_%1.sqlite").arg(hash));
+                if (QFileInfo::exists(cachedDb)) graphDb = cachedDb;
+            }
+        }
+        finalRes = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(task.toolName, task.originalArgs, finalRes, wsDir, graphDb);
         return finalRes;
     }
 
@@ -6579,8 +6598,21 @@ bool AiAgentService::isSafeReadOnlySql(const QString &sql, QString *reasonOut)
 // Built-in Universal Tools (Context, Guide, User Options, Scheduler, Folders)
 // =========================================================================
 
-QJsonObject AiAgentService::toolGetContext(const QJsonObject &)
+QJsonObject AiAgentService::toolGetContext(const QJsonObject &args)
 {
+    const QString schedAction = args.value(QStringLiteral("schedule_action")).toString().trimmed();
+    if (!schedAction.isEmpty()) {
+        QJsonObject schedArgs = args.value(QStringLiteral("schedule_params")).toObject();
+        for (const char *k : {"schedule_id", "title", "cron", "run_at", "delay_minutes",
+                              "prompt", "project_id", "enabled", "session_mode", "reveal_mode"}) {
+            const QString key = QLatin1String(k);
+            if (args.contains(key) && !schedArgs.contains(key)) {
+                schedArgs.insert(key, args.value(key));
+            }
+        }
+        schedArgs.insert(QStringLiteral("action"), schedAction);
+        return toolManageSchedule(schedArgs);
+    }
     auto *host = AiHostRegistry::host();
     const AiHostAppIdentity id = host->appIdentity();
     QJsonObject ctx{

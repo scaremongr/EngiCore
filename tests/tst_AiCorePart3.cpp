@@ -2636,14 +2636,20 @@ void tst_AiCore::testSoftLoopBreakerAndPlanModeTwinPackageStaging()
         }
         const QString twinPath = QDir(attachedDir).filePath(QStringLiteral("project_twin.json"));
         QString examplePath;
-        QDir searchDir(QCoreApplication::applicationDirPath());
-        for (int i = 0; i < 7; ++i) {
-            const QString cand = searchDir.filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json"));
-            if (QFileInfo::exists(cand)) {
-                examplePath = cand;
-                break;
+        const QString cwdCand = QDir::current().filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json"));
+        if (QFileInfo::exists(cwdCand)) {
+            examplePath = cwdCand;
+        }
+        if (examplePath.isEmpty()) {
+            QDir searchDir(QCoreApplication::applicationDirPath());
+            for (int i = 0; i < 7; ++i) {
+                const QString cand = searchDir.filePath(QStringLiteral("examples/house_2f_pilot/00_Brief/project_twin.example.json"));
+                if (QFileInfo::exists(cand)) {
+                    examplePath = cand;
+                    break;
+                }
+                if (!searchDir.cdUp()) break;
             }
-            if (!searchDir.cdUp()) break;
         }
         QVERIFY2(!examplePath.isEmpty(), "Pilot project_twin.example.json not found");
         QVERIFY2(QFile::copy(examplePath, twinPath), "Failed to copy pilot project_twin.example.json");
@@ -9193,4 +9199,160 @@ void tst_AiCore::testW7TelemetryPipelineTel01To08()
     }
     QVERIFY2(totalObservedMs > 0, qPrintable(QStringLiteral("Expected gui_observation.observed_ms > 0, got %1").arg(totalObservedMs)));
     tel.unregisterTelemetrySink(multiTok);
+}
+
+void tst_AiCore::testW10BWiredContractsExcelAuditRegisterAndLegacyDecode()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. All 10 unblocked DwgGeometryModifier.cs actions pass AiContractValidator
+    const QStringList newActions = {
+        QStringLiteral("insert_vertex"), QStringLiteral("move_vertex"), QStringLiteral("delete_vertex"),
+        QStringLiteral("set_bulge"), QStringLiteral("break"), QStringLiteral("boolean_contours"),
+        QStringLiteral("edit_data_table"), QStringLiteral("edit_table"),
+        QStringLiteral("edit_table_cell"), QStringLiteral("update_table_cell")
+    };
+    for (const QString &act : newActions) {
+        QString err;
+        QVERIFY2(AiContractValidator::validateWriteActionRequest(
+                     QStringLiteral("modify_dwg_geometry"), act, QJsonObject{}, &err),
+                 qPrintable(QStringLiteral("Expected action '%1' allowed, got: %2").arg(act, err)));
+    }
+    {
+        QString err;
+        QVERIFY(!AiContractValidator::validateWriteActionRequest(
+            QStringLiteral("modify_dwg_geometry"), QStringLiteral("bogus_action_xyz"), QJsonObject{}, &err));
+    }
+
+    // 2. Host upload tools are exempt from plot_id/file_path mutex; non-upload tools stay rejected
+    QVERIFY(AiToolCatalog::mutualExclusionGroupsForTool(QStringLiteral("load_document_file")).isEmpty());
+    QVERIFY(AiToolCatalog::mutualExclusionGroupsForTool(QStringLiteral("create_document_version")).isEmpty());
+    QVERIFY(AiToolCatalog::mutualExclusionGroupsForTool(QStringLiteral("upload_plot_file")).isEmpty());
+    QVERIFY(AiToolCatalog::mutualExclusionGroupsForTool(QStringLiteral("attach_plot_add_file")).isEmpty());
+    QVERIFY(!AiToolCatalog::mutualExclusionGroupsForTool(QStringLiteral("inspect_dwg")).isEmpty());
+
+    AiAgentService svc;
+    const AiToolCatalog catalog(&svc);
+    const auto mutexReject = catalog.validateInvocation(
+        QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("plot_id"), 42}, {QStringLiteral("file_path"), QStringLiteral("a.dwg")}},
+        AiToolScope::All,
+        {});
+    QVERIFY(!mutexReject.ok);
+    QCOMPARE(mutexReject.denialCode, QStringLiteral("schema_validation_failed"));
+
+    // 3. AiExcelProEngine::auditExcelFormulas detects stale cached formula value via AiExcelFormulaEvaluator
+    {
+        const QString xlsxPath = tmp.filePath(QStringLiteral("stale_cache_audit.xlsx"));
+        const QJsonObject buildRes = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), xlsxPath},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("Spec")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("Item"), QStringLiteral("Qty")}},
+                    {QStringLiteral("rows"), QJsonArray{
+                        QJsonArray{QStringLiteral("Pump"), 10},
+                        QJsonArray{QStringLiteral("Valve"), 20}
+                    }},
+                    {QStringLiteral("totals_row"), QJsonArray{QStringLiteral("Total"), QStringLiteral("=SUM(B2:B3)")}}
+                }
+            }}
+        });
+        QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+
+        // Corrupt cached <v> value in sheet1.xml so B4 claims 99 while =SUM(B2:B3) evaluates to 30
+        AiOoxmlPackage pkg;
+        QString err;
+        QVERIFY2(pkg.open(xlsxPath, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+        const QString sheetKey = QStringLiteral("xl/worksheets/sheet1.xml");
+        QVERIFY(pkg.hasPart(sheetKey));
+        QString sheetXml = QString::fromUtf8(pkg.partBytes(sheetKey));
+        const QRegularExpression reFormulaVal(QStringLiteral("(<f>\\s*(?:=)?SUM\\(B2:B3\\)\\s*</f>)(?:<v>[^<]*</v>)?"));
+        QVERIFY2(reFormulaVal.match(sheetXml).hasMatch(), qPrintable(sheetXml.left(1200)));
+        sheetXml.replace(reFormulaVal, QStringLiteral("\\1<v>99</v>"));
+        const QString stalePath = tmp.filePath(QStringLiteral("stale_cache_corrupted.xlsx"));
+        AiOoxmlDraftCommitReport crep;
+        QHash<QString, QByteArray> modParts;
+        modParts.insert(sheetKey, sheetXml.toUtf8());
+        QVERIFY2(pkg.commitDraftToFile(stalePath, modParts, QSet<QString>{sheetKey}, {}, true, true, crep),
+                 qPrintable(crep.error));
+
+        const QJsonObject auditRes = AiExcelProEngine::auditExcelFormulas(QJsonObject{
+            {QStringLiteral("file_path"), stalePath}
+        });
+        QVERIFY2(auditRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(auditRes).toJson(QJsonDocument::Compact))));
+        const QJsonObject ar = auditRes.value(QStringLiteral("result")).toObject();
+        QVERIFY2(ar.value(QStringLiteral("evaluated_formulas_count")).toInt(0) >= 1,
+                 "Expected evaluated_formulas_count >= 1");
+        QCOMPARE(ar.value(QStringLiteral("stale_cache_count")).toInt(0), 1);
+        bool foundStale = false;
+        for (const QJsonValue &iv : ar.value(QStringLiteral("issues")).toArray()) {
+            if (iv.toObject().value(QStringLiteral("code")).toString() == QLatin1String("stale_cached_value")) {
+                foundStale = true;
+            }
+        }
+        QVERIFY2(foundStale, "Expected stale_cached_value warning issue in auditExcelFormulas()");
+    }
+
+    // 4. Cached AiIncrementalDisciplineRegister preserves untouchedRows and manual remarks across calls
+    {
+        const QString regId = QStringLiteral("w10b_reg_%1").arg(QFileInfo(tmp.path()).fileName());
+        const QJsonObject r1 = AiBimEngine::linkCrossSourceRevisions(QJsonObject{
+            {QStringLiteral("register_id"), regId},
+            {QStringLiteral("force_full_rebuild"), true},
+            {QStringLiteral("discipline_rows"), QJsonArray{
+                QJsonObject{{QStringLiteral("row_key"), QStringLiteral("P-1")}, {QStringLiteral("measured_quantity"), 10.0}, {QStringLiteral("spec_quantity"), 10.0}, {QStringLiteral("revision_id"), QStringLiteral("r1")}},
+                QJsonObject{{QStringLiteral("row_key"), QStringLiteral("P-2")}, {QStringLiteral("measured_quantity"), 20.0}, {QStringLiteral("spec_quantity"), 20.0}, {QStringLiteral("revision_id"), QStringLiteral("r1")}}
+            }},
+            {QStringLiteral("manual_remarks"), QJsonObject{{QStringLiteral("P-1"), QStringLiteral("Проверено ГИПом")}}}
+        });
+        QVERIFY(r1.value(QStringLiteral("ok")).toBool());
+        const QJsonObject r2 = AiBimEngine::linkCrossSourceRevisions(QJsonObject{
+            {QStringLiteral("register_id"), regId},
+            {QStringLiteral("discipline_rows"), QJsonArray{
+                QJsonObject{{QStringLiteral("row_key"), QStringLiteral("P-2")}, {QStringLiteral("measured_quantity"), 25.0}, {QStringLiteral("spec_quantity"), 20.0}, {QStringLiteral("revision_id"), QStringLiteral("r2")}}
+            }}
+        });
+        QVERIFY(r2.value(QStringLiteral("ok")).toBool());
+        const QJsonObject stats2 = r2.value(QStringLiteral("result")).toObject().value(QStringLiteral("discipline_stats")).toObject();
+        QVERIFY2(stats2.value(QStringLiteral("untouched_rows")).toInt(0) >= 1,
+                 qPrintable(QString::fromUtf8(QJsonDocument(stats2).toJson(QJsonDocument::Compact))));
+        const QString regJson = QString::fromUtf8(QJsonDocument(r2.value(QStringLiteral("result")).toObject().value(QStringLiteral("discipline_register")).toObject()).toJson(QJsonDocument::Compact));
+        QVERIFY2(regJson.contains(QStringLiteral("Проверено ГИПом")), "Expected manual remark preserved across incremental update");
+    }
+
+    // 5. Cross-platform CP1251 decoding via AiComplexScriptEngine::decodeLegacyBytes
+    {
+        const QString cpPath = tmp.filePath(QStringLiteral("legacy_ru_cp1251.txt"));
+        // "Привет" in Windows-1251: CF F0 E8 E2 E5 F2
+        const QByteArray cpBytes = QByteArray::fromHex("CFF0E8E2E5F22032303237");
+        QFile f(cpPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(cpBytes);
+        f.close();
+        const QJsonObject readRes = AiCadOfficeEngine::readDocumentContent(QJsonObject{
+            {QStringLiteral("file_path"), cpPath}
+        });
+        QVERIFY2(readRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(readRes).toJson(QJsonDocument::Compact))));
+        const QString txt = readRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString();
+        QVERIFY2(txt.contains(QStringLiteral("Привет 2027")),
+                 qPrintable(QStringLiteral("Expected decoded CP1251 text, got: %1").arg(txt)));
+        QVERIFY(!txt.contains(QChar(0xFFFD)));
+    }
+
+    // 6. get_context routes schedule_action="list" to scheduler
+    {
+        const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+        const QJsonObject schedRes = svc.executeTool(
+            QStringLiteral("get_context"),
+            QJsonObject{{QStringLiteral("schedule_action"), QStringLiteral("list")}},
+            trustedCtx);
+        QVERIFY2(schedRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(schedRes).toJson(QJsonDocument::Compact))));
+        QVERIFY(schedRes.value(QStringLiteral("result")).toObject().contains(QStringLiteral("schedules")));
+    }
 }

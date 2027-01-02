@@ -31,6 +31,8 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSet>
 #include <QtMath>
@@ -1958,10 +1960,50 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
             ri.revisionId = o.value(QStringLiteral("revision_id")).toString();
             inputs.append(ri);
         }
-        AiIncrementalDisciplineRegister reg;
-        const AiDisciplineUpdateStats stats = reg.fullRebuild(inputs);
-        res.insert(QStringLiteral("discipline_register"), reg.toJson());
-        res.insert(QStringLiteral("discipline_stats"), stats.toJson());
+        const QString registerId = [&args]() {
+            const QString rid = args.value(QStringLiteral("register_id")).toString().trimmed();
+            return rid.isEmpty() ? args.value(QStringLiteral("project_dir")).toString().trimmed() : rid;
+        }();
+        QStringList removedKeys;
+        for (const QJsonValue &rv : args.value(QStringLiteral("removed_row_keys")).toArray()) {
+            const QString rk = rv.toString().trimmed();
+            if (!rk.isEmpty()) removedKeys.append(rk);
+        }
+        const bool forceFull = args.value(QStringLiteral("force_full_rebuild")).toBool(false);
+        const QJsonObject remarksObj = args.value(QStringLiteral("manual_remarks")).toObject();
+
+        if (!registerId.isEmpty()) {
+            static QMutex sRegisterMutex;
+            static QHash<QString, AiIncrementalDisciplineRegister> sRegisterCache;
+            static QStringList sRegisterLru;
+            QMutexLocker lock(&sRegisterMutex);
+            if (!sRegisterCache.contains(registerId) && sRegisterLru.size() >= 32) {
+                const QString evict = sRegisterLru.takeFirst();
+                sRegisterCache.remove(evict);
+            }
+            sRegisterLru.removeAll(registerId);
+            sRegisterLru.append(registerId);
+            AiIncrementalDisciplineRegister &reg = sRegisterCache[registerId];
+            const AiDisciplineUpdateStats stats = (reg.rows().isEmpty() || forceFull)
+                ? reg.fullRebuild(inputs)
+                : reg.incrementalUpdate(inputs, removedKeys);
+            for (auto it = remarksObj.constBegin(); it != remarksObj.constEnd(); ++it) {
+                const QString remark = it.value().toString().trimmed();
+                if (!remark.isEmpty()) reg.addManualRemark(it.key(), remark);
+            }
+            res.insert(QStringLiteral("register_id"), registerId);
+            res.insert(QStringLiteral("discipline_register"), reg.toJson());
+            res.insert(QStringLiteral("discipline_stats"), stats.toJson());
+        } else {
+            AiIncrementalDisciplineRegister reg;
+            const AiDisciplineUpdateStats stats = reg.fullRebuild(inputs);
+            for (auto it = remarksObj.constBegin(); it != remarksObj.constEnd(); ++it) {
+                const QString remark = it.value().toString().trimmed();
+                if (!remark.isEmpty()) reg.addManualRemark(it.key(), remark);
+            }
+            res.insert(QStringLiteral("discipline_register"), reg.toJson());
+            res.insert(QStringLiteral("discipline_stats"), stats.toJson());
+        }
     }
 
     return makeOk(res);

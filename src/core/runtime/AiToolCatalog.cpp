@@ -161,7 +161,15 @@ QJsonArray AiToolCatalog::openAiDefinitions(bool compact,
 
 QList<QStringList> AiToolCatalog::mutualExclusionGroupsForTool(const QString &toolName)
 {
-    Q_UNUSED(toolName);
+    static const QSet<QString> kHostUploadTools = {
+        QStringLiteral("load_document_file"),
+        QStringLiteral("create_document_version"),
+        QStringLiteral("upload_plot_file"),
+        QStringLiteral("attach_plot_add_file")
+    };
+    if (kHostUploadTools.contains(toolName)) {
+        return {};
+    }
     return {
         {QStringLiteral("plot_id"), QStringLiteral("file_path")}
     };

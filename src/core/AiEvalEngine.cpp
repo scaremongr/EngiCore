@@ -7865,9 +7865,11 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
     rCfg.compactTools = mConfig.compactTools;
     rCfg.reasoningEffort = mConfig.reasoningEffort;
     rCfg.maxSteps = spec.maxSteps;
-    rCfg.contextWindowTokens = (spec.contextWindowOverrideTokens > 0)
-        ? spec.contextWindowOverrideTokens
-        : AiLlmClient::effectiveContextWindow(mConfig.profile);
+    if (spec.contextWindowOverrideTokens > 0) {
+        rCfg.contextWindowTokens = spec.contextWindowOverrideTokens;
+    } else if (mConfig.profile.contextWindowTokens > 0 || mConfig.profile.discoveredContextWindowTokens > 0) {
+        rCfg.contextWindowTokens = AiLlmClient::effectiveContextWindow(mConfig.profile);
+    }
     rCfg.attachedExtensions = ext0.isEmpty() ? QStringList{} : QStringList{ext0};
     rCfg.readOnlyAttachments = false;
     rCfg.initialActiveGroups = mCaseActiveGroups;

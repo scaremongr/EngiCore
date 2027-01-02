@@ -1109,6 +1109,7 @@ void AiAgentRunner::pumpLoop()
         });
 
         mAwaitingAsyncTransport = true;
+        mLastResponseWasDuplicate = false;
         auto completedSynchronously = std::make_shared<bool>(false);
         const quint64 dispatchVersion = mStateVersion;
 
@@ -1130,6 +1131,12 @@ void AiAgentRunner::pumpLoop()
 
         if (!*completedSynchronously) {
             // Asynchronous transport (e.g. WinHTTP in UI); callback will drive handleModelResponse
+            return;
+        }
+        if (mLastResponseWasDuplicate) {
+            mLastError = QStringLiteral("Транспорт синхронно вернул дублирующийся response_id — цикл остановлен.");
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("failed"), stepId,
+                         QJsonObject{{QStringLiteral("error"), mLastError}});
             return;
         }
         // Loop continues if state moved back to Checking / Planning (e.g. after tool execution)
@@ -1372,6 +1379,7 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     // Deduplicate duplicate model response deliveries (e.g. transport retry replay)
     if (!responseId.isEmpty()) {
         if (mSeenResponseIds.contains(responseId)) {
+            mLastResponseWasDuplicate = true;
             emitEvent(QStringLiteral("duplicate_response_ignored"), stepId,
                       QJsonObject{{QStringLiteral("response_id"), responseId}});
             return;

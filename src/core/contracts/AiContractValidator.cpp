@@ -22,7 +22,11 @@ const QSet<QString> &allowedDwgModifyActions()
         QStringLiteral("run_script"), QStringLiteral("cad_script"), QStringLiteral("script"),
         QStringLiteral("explode"), QStringLiteral("burst"), QStringLiteral("join"), QStringLiteral("pedit_join"),
         QStringLiteral("fillet"), QStringLiteral("chamfer"), QStringLiteral("trim"), QStringLiteral("extend"),
-        QStringLiteral("align")
+        QStringLiteral("align"),
+        QStringLiteral("insert_vertex"), QStringLiteral("move_vertex"), QStringLiteral("delete_vertex"),
+        QStringLiteral("set_bulge"), QStringLiteral("break"), QStringLiteral("boolean_contours"),
+        QStringLiteral("edit_data_table"), QStringLiteral("edit_table"),
+        QStringLiteral("edit_table_cell"), QStringLiteral("update_table_cell")
     };
     return kActions;
 }

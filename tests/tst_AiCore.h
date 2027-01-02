@@ -78,6 +78,7 @@ private slots:
     void testDirtyKeyNormalizationAndEmptyOfficeRefusal();
     void testUniversalWordFormattingAndEditing();
     void testW7TelemetryPipelineTel01To08();
+    void testW10BWiredContractsExcelAuditRegisterAndLegacyDecode();
 #ifdef AICORE_HAS_UI
     void testCorporateProfilesMergeAndPersistence();
     void testSettingsDialogResponsiveLayout();

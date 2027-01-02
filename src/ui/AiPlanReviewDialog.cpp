@@ -3933,8 +3933,12 @@ void AiPlanReviewDialog::showActionDetails(int row)
     const QString visFp = a.previewFilePath.trimmed();
     const bool visHasFile = !visFp.isEmpty() && QFileInfo::exists(visFp);
     const QString visExt = visHasFile ? QFileInfo(visFp).suffix().toLower() : QString();
+    const bool hasBeforePdf = (visExt == QLatin1String("pdf")) &&
+        (a.arguments.value(QStringLiteral("plot_id")).toInt(0) > 0 ||
+         !resolveBeforeLocalFileForAction(a).isEmpty());
     const bool needsAsyncVisual = !mVisualCache.contains(visCacheKey) && visHasFile &&
-        (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf"));
+        (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf") ||
+         (visExt == QLatin1String("pdf") && !hasBeforePdf));
 
     if (needsAsyncVisual) {
         const quint64 gen = ++mVisualLoadGen;
@@ -3942,7 +3946,9 @@ void AiPlanReviewDialog::showActionDetails(int row)
         mFullscreenBtn->setVisible(false);
         mPreviewStack->setCurrentWidget(mFilePreviewView);
         mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
-        mFilePreviewView->setHtml(tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа…</div>")
+        mFilePreviewView->setHtml((visExt == QLatin1String("pdf")
+                                       ? tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью PDF…</div>")
+                                       : tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа…</div>"))
                                       .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
         mDetailsTabs->setTabText(0, tr("Превью…"));
         mDetailsTabs->setTabText(1, tr("Было → Станет (%1)").arg(diffRows.size()));
@@ -4014,13 +4020,7 @@ void AiPlanReviewDialog::showActionDetails(int row)
             auto renderPdfToPages = [&tempRoot](const QString &pdfPath, const QString &tag) -> QList<QPair<QString, QString>> {
                 QList<QPair<QString, QString>> out;
                 if (tempRoot.isEmpty()) return out;
-#ifdef _DEBUG
-                const QString pdfDll = QStringLiteral("Qt6Pdfd");
-#else
-                const QString pdfDll = QStringLiteral("Qt6Pdf");
-#endif
-                QLibrary pdfLib(pdfDll);
-                if (!pdfLib.load()) return out;
+                if (!AiPdfDocumentReader::ensurePdfRuntime()) return out;
                 QPdfDocument pdf;
                 if (pdf.load(pdfPath) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
                     const int cnt = qMin(pdf.pageCount(), 16);

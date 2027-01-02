@@ -24,6 +24,7 @@
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
 #include "engineering/AiParametric3dEngine.h"
+#include "intl/AiComplexScriptEngine.h"
 #include "intl/AiDrawingProfile.h"
 
 #include <QBuffer>
@@ -2311,24 +2312,14 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         text = QString::fromUtf8(rawBytes.mid(3));
     } else {
         const QString utf8Candidate = QString::fromUtf8(rawBytes);
-#ifdef Q_OS_WIN
-        // If UTF-8 decoding produced replacement chars U+FFFD, decode as Windows-1251
+        // If UTF-8 decoding produced replacement chars U+FFFD, decode as Windows-1251 cross-platform
         if (utf8Candidate.contains(QChar(0xFFFD))) {
-            const int wLen = MultiByteToWideChar(1251, 0, rawBytes.constData(), static_cast<int>(rawBytes.size()), nullptr, 0);
-            if (wLen > 0) {
-                QString wStr(wLen, Qt::Uninitialized);
-                MultiByteToWideChar(1251, 0, rawBytes.constData(), static_cast<int>(rawBytes.size()),
-                                    reinterpret_cast<LPWSTR>(wStr.data()), wLen);
-                text = wStr;
-            } else {
-                text = utf8Candidate;
-            }
+            const AiLegacyDecodeResult leg =
+                AiComplexScriptEngine::decodeLegacyBytes(rawBytes, QStringLiteral("windows-1251"));
+            text = (leg.ok && !leg.decodedText.isEmpty()) ? leg.decodedText : utf8Candidate;
         } else {
             text = utf8Candidate;
         }
-#else
-        text = utf8Candidate;
-#endif
     }
     const QString slice = text.mid(offsetChars, maxChars);
     const bool truncated = (offsetChars + slice.size()) < text.size();

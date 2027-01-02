@@ -199,7 +199,10 @@ QJsonArray AiAgentService::coreToolDefinitions()
     tools.append(makeToolDef(
         "get_context",
         "Get current AI session context: application identity, temp directory, CAD/Office engine capabilities, and active host metadata.",
-        true, "context", QJsonObject{}));
+        true, "context", QJsonObject{
+            {"schedule_action", propString("Optional local schedule op: list|create|update|delete|run_now.")},
+            {"schedule_params", propObject("Optional schedule params (schedule_id, title, cron, run_at, delay_minutes, prompt, project_id, enabled).")}
+        }));
 
     tools.append(makeToolDef(
         "get_domain_guide",
@@ -661,7 +664,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"plot_id", propInt("Source Host document/plot ID (.dwg / .dxf).")},
             {"file_path", propString("Optional local .dwg / .dxf path.")},
-        {"operations", propArray("Array of geometric, script, 2D-edit & XRef operations (mutually exclusive with top-level cad_script; for sequential script + edits, put action:'run_script' inside operations; replaced handles are auto-remapped across steps and returned in handle_remap): [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'stretch'|'offset'|'clip_to_polygon'|'match_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths'|'explode'|'burst'|'join'|'pedit_join'|'fillet'|'chamfer'|'trim'|'extend'|'align'|'insert_vertex'|'move_vertex'|'delete_vertex'|'set_bulge'|'break'|'boolean_contours'|'edit_data_table', code?, handle?, handles?:['1A4'], target_handles?, filter_layer?, filter_type?, filter_text?, filter_block?, filter_bbox?:[x1,y1,x2,y2], select_all?, entities?:[...], delta?:[dx,dy], window?:[x1,y1,x2,y2], polygon?:[[x,y],...], vertices?:[[x,y],...], distance?, outside?, clip_mode?:'geometry'|'center', source_handle?, properties?:[...], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?:name|'*' (filters touch the model only by default), include_locked?, include_frozen?, recursive?:true|false, tolerance_mm?:0.5, close?:true|false, radius?:number, dist1?, dist2?, boundary_handles?:['AA','BB'], pick_point?:[x,y], pick_points?:[[x,y],...], trim_mode?:'cut_picked'|'keep_picked', vertex_index?, segment_index?, bulge?, boolean_op?:'union'|'subtract'|'intersect', handle_a?, handle_b?, updates?:[{row,col,value}], add_rows?:[[...]], delete_rows?:[0], src1?:[x,y], src2?:[x,y], dst1?:[x,y], dst2?:[x,y], scale?:true|false}].",
+        {"operations", propArray("Array of geometric, script, 2D-edit & XRef operations (mutually exclusive with top-level cad_script; for sequential script + edits, put action:'run_script' inside operations; replaced handles are auto-remapped across steps and returned in handle_remap): [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'stretch'|'offset'|'clip_to_polygon'|'match_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths'|'explode'|'burst'|'join'|'pedit_join'|'fillet'|'chamfer'|'trim'|'extend'|'align'|'insert_vertex'|'move_vertex'|'delete_vertex'|'set_bulge'|'break'|'boolean_contours'|'edit_data_table'|'edit_table'|'edit_table_cell'|'update_table_cell', code?, handle?, handles?:['1A4'], target_handles?, filter_layer?, filter_type?, filter_text?, filter_block?, filter_bbox?:[x1,y1,x2,y2], select_all?, entities?:[...], delta?:[dx,dy], window?:[x1,y1,x2,y2], polygon?:[[x,y],...], vertices?:[[x,y],...], distance?, outside?, clip_mode?:'geometry'|'center', source_handle?, properties?:[...], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?:name|'*' (filters touch the model only by default), include_locked?, include_frozen?, recursive?:true|false, tolerance_mm?:0.5, close?:true|false, radius?:number, dist1?, dist2?, boundary_handles?:['AA','BB'], pick_point?:[x,y], pick_points?:[[x,y],...], trim_mode?:'cut_picked'|'keep_picked', vertex_index?, segment_index?, bulge?, boolean_op?:'union'|'subtract'|'intersect', handle_a?, handle_b?, updates?:[{row,col,value}], add_rows?:[[...]], delete_rows?:[0], src1?:[x,y], src2?:[x,y], dst1?:[x,y], dst2?:[x,y], scale?:true|false}].",
                                      propObjectItems(QJsonObject{
                                          {"action", itemStr()}, {"code", itemStr()},
                                          {"handle", itemStr()}, {"handles", itemArrStr()}, {"target_handles", itemArrStr()},
@@ -863,6 +866,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         "Publish one or more DWG/DXF drawings (accepts drawings[], top-level plot_id for a single DB document, input_dir, or project_id; including multi-layout DWGs with configured AutoCAD PlotSettings frames, paper sizes, rotations, Window areas, and CTB stylesheets) into Vector PDF 1.4: either ONE stitched multi-page heterogeneous-format album ('merged'), separate per-layout PDFs into output_dir ('per_layout'), or 'both'. Supports A4-A0/Custom sizes, OCG layers, clickable PDF bookmarks, optional GOST Form 1 Sheet List page, stamp, visual Contact Sheet PNG, and optional use_autocad_plot=true via AutoCAD Core Console.",
         false, "cad_office",
         QJsonObject{
+            {"file_path", propString("Optional single local .dwg/.dxf or Office (.docx/.doc/.xlsx/.xls/.rtf/.odt) path to publish/convert to PDF.")},
             {"drawings", propArray("Array of sheets: [{plot_id?, file_path?, sheet?, code?, name?, layout?, paper_format?, scale?, rotation_deg?, plot_style?, plot_style_path?}]. Leave paper_format/scale omitted to preserve each layout's saved AutoCAD PlotSettings.",
                                    propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"sheet", itemStr()}, {"name", itemStr()}, {"layout", itemStr()}, {"paper_format", itemStr()}, {"scale", itemStr()}, {"rotation_deg", QJsonObject{{"type", "integer"}}}, {"plot_style", itemStr()}, {"plot_style_path", itemStr()}}))},
             {"sources", propArray("Alternative: stitch ready PDFs and scans (PNG/JPG/TIF/BMP) into output_pdf keeping vectors and page sizes: [{file_path, page_range?, label?}].",
@@ -1150,7 +1154,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"expected_revisions", propObject("Optional source_id->expected_revision_id map to flag stale bindings.")},
             {"confirmed_mappings", propArray("Optional confirmed mappings {source_instance_key, target_canonical_key, bound_revision_id, confirmed_by}.")},
             {"quantity_tolerance", propNumber("Quantity match tolerance (default 0.001).")},
-            {"discipline_rows", propArray("Optional rows for AiIncrementalDisciplineRegister {row_key, ifc_global_id?, dwg_region_handle?, xlsx_cell_ref?, discipline?, measured_quantity, spec_quantity, calc_procedure_id?, calc_inputs?, calc_profile_id?, revision_id?}.")}
+            {"discipline_rows", propArray("Optional rows for AiIncrementalDisciplineRegister {row_key, ifc_global_id?, dwg_region_handle?, xlsx_cell_ref?, discipline?, measured_quantity, spec_quantity, calc_procedure_id?, calc_inputs?, calc_profile_id?, revision_id?}.")},
+            {"register_id", propString("Optional cache key for incremental discipline register updates across calls (falls back to project_dir).")},
+            {"removed_row_keys", propArray("Optional row keys to delete during incremental update.", itemStr())},
+            {"manual_remarks", propObject("Optional row_key->remark strings preserved across incremental updates.")},
+            {"force_full_rebuild", propBool("Force fullRebuild even when register_id is cached (default false).")}
         }));
 
     tools.append(makeToolDef(

@@ -320,6 +320,7 @@ private:
     QJsonArray mMessages;
     QSet<QString> mActiveGroups;
     QSet<QString> mSeenResponseIds;
+    bool mLastResponseWasDuplicate = false;
     QList<AiAgentEvent> mEvents;
     QList<AiAgentToolExecutionRecord> mToolTrace;
     QList<ObserverEntry> mObservers;
