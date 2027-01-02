@@ -140,6 +140,7 @@ HEADERS += \
     $$PWD/security/AiUnifiedPolicyEngine.h \
     $$PWD/security/AiVisionPrivacyGate.h \
     $$PWD/twin/AiBuildingIr.h \
+    $$PWD/twin/AiAnnotationDeconflictor.h \
     $$PWD/twin/AiLayout2dEngine.h \
     $$PWD/twin/AiTwinDomainPack.h \
     $$PWD/twin/AiTwinGeometryChecks.h \
@@ -283,6 +284,7 @@ SOURCES += \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
     $$PWD/security/AiVisionPrivacyGate.cpp \
     $$PWD/twin/AiBuildingIr.cpp \
+    $$PWD/twin/AiAnnotationDeconflictor.cpp \
     $$PWD/twin/AiLayout2dEngine.cpp \
     $$PWD/twin/AiTwinDomainPack.cpp \
     $$PWD/twin/AiTwinGeometryChecks.cpp \

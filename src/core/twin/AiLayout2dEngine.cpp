@@ -1854,3 +1854,98 @@ bool AiLayout2dEngine::compose(AiLayout2dScene &scene,
 
     return true;
 }
+
+bool AiLayout2dEngine::solveZonePlacement(QList<AiLayoutZoneSpec2d> &zones,
+                                          const AiRectMm &container,
+                                          double defaultGapMm,
+                                          QString *errOut)
+{
+    if (!container.isValid() || container.widthMm() <= kGeomEps || container.depthMm() <= kGeomEps) {
+        if (errOut) {
+            *errOut = QStringLiteral("solveZonePlacement: некорректные границы контейнера.");
+        }
+        return false;
+    }
+    if (zones.isEmpty()) {
+        return true;
+    }
+
+    const double baseGap = std::max(0.0, defaultGapMm);
+    QList<int> order;
+    order.reserve(zones.size());
+    for (int i = 0; i < zones.size(); ++i) {
+        if (zones[i].widthMm <= 0.0 || zones[i].heightMm <= 0.0) {
+            if (errOut) {
+                *errOut = QStringLiteral("solveZonePlacement: зона '%1' имеет неположительные размеры.")
+                              .arg(zones[i].id);
+            }
+            return false;
+        }
+        order.append(i);
+    }
+
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        if (zones[a].rowHint != zones[b].rowHint) {
+            return zones[a].rowHint < zones[b].rowHint;
+        }
+        return a < b;
+    });
+
+    double cursorX = container.minX;
+    double cursorY = container.minY;
+    double rowHeight = 0.0;
+    double prevRowClear = 0.0;
+    int prevIdxInRow = -1;
+    int prevRowHint = zones[order.first()].rowHint;
+
+    for (int oi = 0; oi < order.size(); ++oi) {
+        const int idx = order[oi];
+        AiLayoutZoneSpec2d &z = zones[idx];
+        const double zClear = std::max(0.0, z.clearanceMm);
+
+        if (z.widthMm > container.widthMm() + kGeomEps || z.heightMm > container.depthMm() + kGeomEps) {
+            if (errOut) {
+                *errOut = QStringLiteral("solveZonePlacement: зона '%1' (%2x%3) превышает контейнер (%4x%5).")
+                              .arg(z.id)
+                              .arg(z.widthMm)
+                              .arg(z.heightMm)
+                              .arg(container.widthMm())
+                              .arg(container.depthMm());
+            }
+            return false;
+        }
+
+        const bool forceNewRow = (prevIdxInRow >= 0 && z.rowHint != prevRowHint);
+        const double gapX = (prevIdxInRow >= 0 && !forceNewRow)
+            ? std::max(baseGap, std::max(zClear, std::max(0.0, zones[prevIdxInRow].clearanceMm)))
+            : 0.0;
+
+        if (forceNewRow || (prevIdxInRow >= 0 && cursorX + gapX + z.widthMm > container.maxX + kGeomEps)) {
+            const double gapY = std::max(baseGap, std::max(prevRowClear, zClear));
+            cursorX = container.minX;
+            cursorY += rowHeight + gapY;
+            rowHeight = 0.0;
+            prevRowClear = 0.0;
+            prevIdxInRow = -1;
+        }
+
+        const double placeX = (prevIdxInRow >= 0) ? (cursorX + gapX) : cursorX;
+        if (placeX + z.widthMm > container.maxX + kGeomEps ||
+            cursorY + z.heightMm > container.maxY + kGeomEps) {
+            if (errOut) {
+                *errOut = QStringLiteral("solveZonePlacement: зона '%1' не помещается в контейнер с заданными зазорами.")
+                              .arg(z.id);
+            }
+            return false;
+        }
+
+        z.placedBoundsMm = AiRectMm{placeX, cursorY, placeX + z.widthMm, cursorY + z.heightMm};
+        cursorX = placeX + z.widthMm;
+        rowHeight = std::max(rowHeight, z.heightMm);
+        prevRowClear = std::max(prevRowClear, zClear);
+        prevIdxInRow = idx;
+        prevRowHint = z.rowHint;
+    }
+
+    return true;
+}

@@ -12,6 +12,7 @@
 #include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
+#include "twin/AiAnnotationDeconflictor.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiLayout2dEngine.h"
 #include "twin/AiProjectTwinSync.h"
@@ -78,6 +79,7 @@ private slots:
     void testW9R102InterfaceRequestsLifecycleAndBcf();
     void testW9R103Layer1PortsConstraintsAndDual3dProjections();
     void testW9R201Spatial3dRouterAndToolOnB1AndB2();
+    void testW9R202Universal3dTo2dProjectionClosingT4AndDeconflictor();
 };
 
 namespace {
@@ -5744,6 +5746,238 @@ void tst_AiTwin::testW9R201Spatial3dRouterAndToolOnB1AndB2()
         {QStringLiteral("connections"), QJsonArray{}}
     }, chatCtx);
     QVERIFY(!outside.value(QStringLiteral("ok")).toBool());
+}
+
+void tst_AiTwin::testW9R202Universal3dTo2dProjectionClosingT4AndDeconflictor()
+{
+    QString err;
+    QString exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    // 1. Domain-neutral AiAnnotationDeconflictor: 8 overlapping labels + 4 crossing pos_leaders -> 0 overlaps
+    {
+        QList<AiAnnotationItem2d> anns;
+        for (int i = 0; i < 8; ++i) {
+            AiAnnotationItem2d a;
+            a.id = QStringLiteral("LBL_%1").arg(i + 1);
+            a.text = QStringLiteral("Node-%1").arg(i + 1);
+            a.preferredPosMm = AiPoint2dMm{500.0 + (i % 2) * 10.0, 500.0 + (i / 2) * 5.0};
+            a.textHeightPaperMm = 2.5;
+            a.estimatedWidthMm = 120.0;
+            a.estimatedHeightMm = 40.0;
+            anns.append(a);
+        }
+        const QList<AiRectMm> obs{AiRectMm{450.0, 480.0, 540.0, 530.0}};
+        const AiAnnotationDeconflictReport drep = AiAnnotationDeconflictor::deconflictAnnotations(anns, obs, 10.0);
+        QCOMPARE(drep.remainingOverlaps, 0);
+        QVERIFY(drep.movedCount >= 6);
+
+        QList<AiLayoutSpecialElement2d> leaders;
+        const double targetsX[4] = {900.0, 300.0, 700.0, 100.0};
+        for (int i = 0; i < 4; ++i) {
+            AiLayoutSpecialElement2d sp;
+            sp.id = QStringLiteral("pos_leader_%1").arg(i + 1);
+            sp.kind = QStringLiteral("pos_leader");
+            sp.layer = QStringLiteral("IR_Выноски");
+            sp.props = QJsonObject{
+                {QStringLiteral("target"), QJsonArray{targetsX[i], 200.0}},
+                {QStringLiteral("shelf"), QJsonArray{200.0 + i * 50.0, 600.0}},
+                {QStringLiteral("pos"), QString::number(i + 1)},
+                {QStringLiteral("shelf_length_mm"), 75.0}
+            };
+            leaders.append(sp);
+        }
+        const int fixedLeaders = AiAnnotationDeconflictor::deconflictLeaderShelves(leaders, 10.0);
+        QVERIFY(fixedLeaders >= 1);
+        double prevShelfX = -1e18;
+        double prevTargetX = -1e18;
+        for (const auto &sp : leaders) {
+            const double tx = sp.props.value(QStringLiteral("target")).toArray().at(0).toDouble();
+            const double sx = sp.props.value(QStringLiteral("shelf")).toArray().at(0).toDouble();
+            QVERIFY(tx >= prevTargetX - 1e-3);
+            QVERIFY(sx >= prevShelfX + 80.0 || prevShelfX < -1e17);
+            prevTargetX = tx;
+            prevShelfX = sx;
+        }
+    }
+
+    // 2. AiLayout2dEngine::solveZonePlacement: 4 zones inside container with clearance and 0 overlaps
+    {
+        QList<AiLayoutZoneSpec2d> zones{
+            {QStringLiteral("PMP"), 350.0, 300.0, 60.0, 0, {}},
+            {QStringLiteral("HX"),  450.0, 300.0, 60.0, 0, {}},
+            {QStringLiteral("TNK"), 400.0, 400.0, 60.0, 0, {}},
+            {QStringLiteral("MAN"), 500.0, 180.0, 60.0, 0, {}}
+        };
+        const AiRectMm frame{0.0, 0.0, 2200.0, 1100.0};
+        QVERIFY2(AiLayout2dEngine::solveZonePlacement(zones, frame, 60.0, &err), qPrintable(err));
+        for (int i = 0; i < zones.size(); ++i) {
+            QVERIFY(zones[i].placedBoundsMm.isValid());
+            QVERIFY(zones[i].placedBoundsMm.minX >= frame.minX - 1e-3);
+            QVERIFY(zones[i].placedBoundsMm.maxX <= frame.maxX + 1e-3);
+            for (int j = i + 1; j < zones.size(); ++j) {
+                const bool overlap =
+                    (zones[i].placedBoundsMm.maxX - zones[j].placedBoundsMm.minX > 1.0) &&
+                    (zones[j].placedBoundsMm.maxX - zones[i].placedBoundsMm.minX > 1.0) &&
+                    (zones[i].placedBoundsMm.maxY - zones[j].placedBoundsMm.minY > 1.0) &&
+                    (zones[j].placedBoundsMm.maxY - zones[i].placedBoundsMm.minY > 1.0);
+                QVERIFY2(!overlap, "Placed zones must not overlap");
+            }
+        }
+    }
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString qaDir = QDir::current().filePath(QStringLiteral("artifacts/qa/w9_r2_02"));
+    QDir().mkpath(qaDir);
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 3. B1 (aec_building_v1): closing T4 on VK & projecting structural on KR while keeping AR warning intact
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    QFile exFile(exPath);
+    QVERIFY(exFile.open(QIODevice::ReadOnly));
+    QJsonObject b1Obj = QJsonDocument::fromJson(exFile.readAll()).object();
+    QJsonObject dd = b1Obj.value(QStringLiteral("domain_data")).toObject();
+    dd.insert(QStringLiteral("mep"), QJsonObject{
+        {QStringLiteral("systems"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("V1")}, {QStringLiteral("name"), QStringLiteral("ХВС")}, {QStringLiteral("kind"), QStringLiteral("water_supply")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("K1")}, {QStringLiteral("name"), QStringLiteral("Канализация")}, {QStringLiteral("kind"), QStringLiteral("sewerage")}}
+        }},
+        {QStringLiteral("segments"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P1")}, {QStringLiteral("system"), QStringLiteral("V1")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("kind"), QStringLiteral("pipe")}, {QStringLiteral("diameter_mm"), 32}, {QStringLiteral("start_mm"), QJsonArray{1200, 1800, 2100}}, {QStringLiteral("end_mm"), QJsonArray{6200, 1800, 2100}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P2")}, {QStringLiteral("system"), QStringLiteral("K1")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("kind"), QStringLiteral("pipe")}, {QStringLiteral("diameter_mm"), 110}, {QStringLiteral("start_mm"), QJsonArray{6200, 1800, 600}}, {QStringLiteral("end_mm"), QJsonArray{6200, 5200, 500}}}
+        }}
+    });
+    dd.insert(QStringLiteral("structural"), QJsonObject{
+        {QStringLiteral("footings"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("FTG-1")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("position_mm"), QJsonArray{4200, 4500, -400}}, {QStringLiteral("size_mm"), QJsonArray{900, 900, 400}}}
+        }},
+        {QStringLiteral("columns"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("COL-1")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("position_mm"), QJsonArray{4200, 4500, 0}}, {QStringLiteral("size_mm"), QJsonArray{300, 300, 2800}}}
+        }},
+        {QStringLiteral("beams"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("BM-1")}, {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("start_mm"), QJsonArray{0, 4500, 2600}}, {QStringLiteral("end_mm"), QJsonArray{10000, 4500, 2600}}, {QStringLiteral("width_mm"), 250}, {QStringLiteral("height_mm"), 400}}
+        }}
+    });
+    b1Obj.insert(QStringLiteral("domain_data"), dd);
+
+    // AR keeps warning about unprojected MEP networks
+    const QString arDwg = tmp.filePath(QStringLiteral("AR_L1_Plan.dwg"));
+    const QJsonObject arRes = svc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+        {QStringLiteral("twin_json"), b1Obj},
+        {QStringLiteral("level"), QStringLiteral("L1")},
+        {QStringLiteral("discipline"), QStringLiteral("AR")},
+        {QStringLiteral("output_path"), arDwg},
+        {QStringLiteral("also_render_preview"), false}
+    }, trusted);
+    QVERIFY2(arRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(arRes).toJson(QJsonDocument::Compact)));
+    QVERIFY(QString::fromUtf8(QJsonDocument(arRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("warnings")).toArray()).toJson()).contains(QStringLiteral("P1")));
+
+    // VK draws actual pipe geometry on IR_Сети / IR_Трассы (closing T4)
+    const QString vkDwg = tmp.filePath(QStringLiteral("VK_L1_Plan.dwg"));
+    const QJsonObject vkRes = svc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+        {QStringLiteral("twin_json"), b1Obj},
+        {QStringLiteral("level"), QStringLiteral("L1")},
+        {QStringLiteral("discipline"), QStringLiteral("VK")},
+        {QStringLiteral("output_path"), vkDwg},
+        {QStringLiteral("also_render_preview"), false}
+    }, trusted);
+    QVERIFY2(vkRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(vkRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject vkQr = vkRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(vkQr.value(QStringLiteral("score")).toInt(0) >= 85, qPrintable(QJsonDocument(vkQr).toJson(QJsonDocument::Compact)));
+    QCOMPARE(vkQr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+
+    const QJsonObject vkEx = AiDwgEngine::extractDwgData(QJsonObject{
+        {QStringLiteral("file_path"), vkDwg},
+        {QStringLiteral("entity_types"), QJsonArray{QStringLiteral("line"), QStringLiteral("polyline")}}
+    });
+    const QString vkDump = QString::fromUtf8(QJsonDocument(vkEx).toJson(QJsonDocument::Compact));
+    QVERIFY2(vkDump.contains(QStringLiteral("IR_Сети")) || vkDump.contains(QStringLiteral("IR_Трассы")),
+             "VK plan must contain drawn pipe entities on IR_Сети / IR_Трассы (T4 closure)");
+
+    // KR projects structural columns/beams/footings on IR_Конструкции
+    const QString krDwg = tmp.filePath(QStringLiteral("KR_L1_Plan.dwg"));
+    const QJsonObject krRes = svc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+        {QStringLiteral("twin_json"), b1Obj},
+        {QStringLiteral("level"), QStringLiteral("L1")},
+        {QStringLiteral("discipline"), QStringLiteral("KR")},
+        {QStringLiteral("output_path"), krDwg},
+        {QStringLiteral("also_render_preview"), false}
+    }, trusted);
+    QVERIFY2(krRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(krRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject krEx = AiDwgEngine::extractDwgData(QJsonObject{
+        {QStringLiteral("file_path"), krDwg},
+        {QStringLiteral("entity_types"), QJsonArray{QStringLiteral("line"), QStringLiteral("polyline")}}
+    });
+    QVERIFY(QString::fromUtf8(QJsonDocument(krEx).toJson(QJsonDocument::Compact)).contains(QStringLiteral("IR_Конструкции")));
+
+    // 4. B2 (mech_assembly_v1) true 3D multi-view ESKD skid with routes_3d[] & ports[]
+    QJsonObject b2Obj{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("MPM-01")},
+            {QStringLiteral("name"), QStringLiteral("Модуль насосный")},
+            {QStringLiteral("stage"), QStringLiteral("РКД")},
+            {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")}
+        }},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("pos"), 1}, {QStringLiteral("kind"), QStringLiteral("frame")}, {QStringLiteral("name"), QStringLiteral("Рама опорная")}, {QStringLiteral("material"), QStringLiteral("Ст3сп")}, {QStringLiteral("origin_mm"), QJsonArray{0, 0, 0}}, {QStringLiteral("dx_mm"), 2400}, {QStringLiteral("dy_mm"), 1200}, {QStringLiteral("dz_mm"), 120}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("PMP-1")}, {QStringLiteral("pos"), 2}, {QStringLiteral("kind"), QStringLiteral("pump")}, {QStringLiteral("name"), QStringLiteral("Насос центробежный")}, {QStringLiteral("material"), QStringLiteral("СЧ20")}, {QStringLiteral("origin_mm"), QJsonArray{200, 350, 120}}, {QStringLiteral("dx_mm"), 400}, {QStringLiteral("dy_mm"), 320}, {QStringLiteral("dz_mm"), 350}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("HX-1")}, {QStringLiteral("pos"), 3}, {QStringLiteral("kind"), QStringLiteral("heat_exchanger")}, {QStringLiteral("name"), QStringLiteral("Теплообменник кожухотрубный")}, {QStringLiteral("material"), QStringLiteral("09Г2С")}, {QStringLiteral("origin_mm"), QJsonArray{950, 350, 120}}, {QStringLiteral("dx_mm"), 650}, {QStringLiteral("dy_mm"), 340}, {QStringLiteral("dz_mm"), 380}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("TNK-1")}, {QStringLiteral("pos"), 4}, {QStringLiteral("kind"), QStringLiteral("tank")}, {QStringLiteral("name"), QStringLiteral("Бак буферный")}, {QStringLiteral("material"), QStringLiteral("12Х18Н10Т")}, {QStringLiteral("origin_mm"), QJsonArray{1820, 300, 120}}, {QStringLiteral("dx_mm"), 420}, {QStringLiteral("dy_mm"), 420}, {QStringLiteral("dz_mm"), 720}}
+        }},
+        {QStringLiteral("ports"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P1")}, {QStringLiteral("node_id"), QStringLiteral("PMP-1")}, {QStringLiteral("position_mm"), QJsonArray{600, 510, 300}}, {QStringLiteral("direction"), QJsonArray{1, 0, 0}}, {QStringLiteral("diameter_mm"), 50}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P2")}, {QStringLiteral("node_id"), QStringLiteral("HX-1")}, {QStringLiteral("position_mm"), QJsonArray{950, 510, 300}}, {QStringLiteral("direction"), QJsonArray{-1, 0, 0}}, {QStringLiteral("diameter_mm"), 50}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P3")}, {QStringLiteral("node_id"), QStringLiteral("HX-1")}, {QStringLiteral("position_mm"), QJsonArray{1600, 510, 300}}, {QStringLiteral("direction"), QJsonArray{1, 0, 0}}, {QStringLiteral("diameter_mm"), 50}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P4")}, {QStringLiteral("node_id"), QStringLiteral("TNK-1")}, {QStringLiteral("position_mm"), QJsonArray{1820, 510, 300}}, {QStringLiteral("direction"), QJsonArray{-1, 0, 0}}, {QStringLiteral("diameter_mm"), 50}}
+        }},
+        {QStringLiteral("routes_3d"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("RT_1")}, {QStringLiteral("from_port_id"), QStringLiteral("P1")}, {QStringLiteral("to_port_id"), QStringLiteral("P2")}, {QStringLiteral("kind"), QStringLiteral("pipe")}, {QStringLiteral("diameter_mm"), 50}, {QStringLiteral("waypoints_mm"), QJsonArray{QJsonArray{600, 510, 300}, QJsonArray{950, 510, 300}}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("RT_2")}, {QStringLiteral("from_port_id"), QStringLiteral("P3")}, {QStringLiteral("to_port_id"), QStringLiteral("P4")}, {QStringLiteral("kind"), QStringLiteral("pipe")}, {QStringLiteral("diameter_mm"), 50}, {QStringLiteral("waypoints_mm"), QJsonArray{QJsonArray{1600, 510, 300}, QJsonArray{1820, 510, 300}}}}
+        }}
+    };
+    const QString b2Dwg = tmp.filePath(QStringLiteral("MPM-01_SB_3D.dwg"));
+    const QJsonObject b2Res = svc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+        {QStringLiteral("twin_json"), b2Obj},
+        {QStringLiteral("output_path"), b2Dwg},
+        {QStringLiteral("also_render_preview"), false}
+    }, trusted);
+    QVERIFY2(b2Res.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(b2Res).toJson(QJsonDocument::Compact)));
+    const QJsonObject b2Qr = b2Res.value(QStringLiteral("result")).toObject().value(QStringLiteral("quality_report")).toObject();
+    QVERIFY2(b2Qr.value(QStringLiteral("score")).toInt(0) >= 85, qPrintable(QJsonDocument(b2Qr).toJson(QJsonDocument::Compact)));
+    QCOMPARE(b2Qr.value(QStringLiteral("paper_space_collisions")).toInt(-1), 0);
+    QCOMPARE(b2Qr.value(QStringLiteral("overlapping_dimensions")).toInt(-1), 0);
+    QCOMPARE(b2Qr.value(QStringLiteral("geometry_text_crossings")).toInt(-1), 0);
+
+    const QJsonObject b2Ex = AiDwgEngine::extractDwgData(QJsonObject{
+        {QStringLiteral("file_path"), b2Dwg},
+        {QStringLiteral("entity_types"), QJsonArray{QStringLiteral("line"), QStringLiteral("polyline")}}
+    });
+    QVERIFY2(QString::fromUtf8(QJsonDocument(b2Ex).toJson(QJsonDocument::Compact)).contains(QStringLiteral("IR_Трассы")),
+             "B2 3D skid assembly drawing must project routes_3d[] on IR_Трассы");
+
+    // Save PNG previews for visual inspection via view_file
+    auto savePng = [&](const QString &dwg, const QString &name) {
+        const QJsonObject prev = AiDwgEngine::renderDwgPreview(QJsonObject{
+            {QStringLiteral("file_path"), dwg},
+            {QStringLiteral("skip_vision_base64"), true},
+            {QStringLiteral("max_layouts"), 1}
+        });
+        const QJsonArray imgs = prev.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+        if (!imgs.isEmpty()) {
+            const QString src = imgs.first().toObject().value(QStringLiteral("image_path")).toString();
+            const QString dst = QDir(qaDir).filePath(name);
+            QFile::remove(dst);
+            QFile::copy(src, dst);
+        }
+    };
+    savePng(vkDwg, QStringLiteral("VK_L1_Plan.png"));
+    savePng(krDwg, QStringLiteral("KR_L1_Plan.png"));
+    savePng(b2Dwg, QStringLiteral("MPM-01_SB_3D.png"));
 }
 
 QTEST_MAIN(tst_AiTwin)

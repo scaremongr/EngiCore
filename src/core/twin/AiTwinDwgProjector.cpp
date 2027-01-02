@@ -1,4 +1,5 @@
 #include "twin/AiTwinDwgProjector.h"
+#include "twin/AiAnnotationDeconflictor.h"
 #include "twin/AiTwinGeometryChecks.h"
 #include "AiDomainGuide.h"
 
@@ -501,7 +502,235 @@ QString firstIds(const QStringList &ids)
     return ids.mid(0, 15).join(QStringLiteral(", ")) + (ids.size() > 15 ? QStringLiteral(" и ещё %1").arg(ids.size() - 15) : QString());
 }
 
-void addPlanWarnings(const AiBuildingIr &ir, const QString &levelId, AiLayout2dScene &scene)
+bool shouldProjectMepNetworks(const AiTwinProjectionOptions &opts)
+{
+    if (opts.includeMepNetworks) {
+        return true;
+    }
+    const QString d = opts.discipline.trimmed().toUpper();
+    return d == QLatin1String("VK") || d == QLatin1String("ВК") ||
+           d == QLatin1String("OV") || d == QLatin1String("ОВ") ||
+           d == QLatin1String("EOM") || d == QLatin1String("ЭОМ") ||
+           d == QLatin1String("MEP") ||
+           d == QLatin1String("SS") || d == QLatin1String("СС") ||
+           d == QLatin1String("TX") || d == QLatin1String("ТХ");
+}
+
+bool shouldProjectStructuralOverlay(const AiTwinProjectionOptions &opts)
+{
+    if (opts.includeStructuralOverlay) {
+        return true;
+    }
+    const QString d = opts.discipline.trimmed().toUpper();
+    return d == QLatin1String("KR") || d == QLatin1String("КР") ||
+           d == QLatin1String("KJ") || d == QLatin1String("КЖ") ||
+           d == QLatin1String("KM") || d == QLatin1String("КМ");
+}
+
+int mepColorForKind(const QString &kindLow, const QString &sysLow)
+{
+    if (sysLow.contains(QLatin1String("sewer")) || sysLow.contains(QLatin1String("k1")) ||
+        sysLow.contains(QLatin1String("к1")) || sysLow.contains(QLatin1String("drain"))) {
+        return 30;
+    }
+    if (sysLow.contains(QLatin1String("hot")) || sysLow.contains(QLatin1String("heat")) ||
+        sysLow.contains(QLatin1String("t1")) || sysLow.contains(QLatin1String("т1")) ||
+        sysLow.contains(QLatin1String("ov"))) {
+        return 1;
+    }
+    if (kindLow == QLatin1String("duct")) {
+        return 3;
+    }
+    if (kindLow == QLatin1String("cable_tray") || kindLow == QLatin1String("conduit")) {
+        return 2;
+    }
+    return 5;
+}
+
+void emitLineSp(AiLayout2dScene &scene,
+                const QString &id,
+                const QString &layer,
+                double x0,
+                double y0,
+                double x1,
+                double y1,
+                int color,
+                double lwMm,
+                const QString &linetype = QStringLiteral("Continuous"))
+{
+    if (std::hypot(x1 - x0, y1 - y0) <= 0.1) {
+        return;
+    }
+    AiLayoutSpecialElement2d sp;
+    sp.id = id;
+    sp.kind = QStringLiteral("line");
+    sp.layer = layer;
+    sp.boundsMm = AiRectMm{std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
+    sp.props = QJsonObject{
+        {QStringLiteral("start"), QJsonArray{x0, y0}},
+        {QStringLiteral("end"), QJsonArray{x1, y1}},
+        {QStringLiteral("color"), color},
+        {QStringLiteral("lineweight_mm"), lwMm},
+        {QStringLiteral("linetype"), linetype}
+    };
+    scene.specialElements.append(sp);
+}
+
+void emitRectOutlineSp(AiLayout2dScene &scene,
+                       const QString &idPrefix,
+                       const QString &layer,
+                       const AiRectMm &r,
+                       int color,
+                       double lwMm,
+                       const QString &linetype)
+{
+    if (!r.isValid()) {
+        return;
+    }
+    emitLineSp(scene, idPrefix + QStringLiteral("_b"), layer, r.minX, r.minY, r.maxX, r.minY, color, lwMm, linetype);
+    emitLineSp(scene, idPrefix + QStringLiteral("_r"), layer, r.maxX, r.minY, r.maxX, r.maxY, color, lwMm, linetype);
+    emitLineSp(scene, idPrefix + QStringLiteral("_t"), layer, r.maxX, r.maxY, r.minX, r.maxY, color, lwMm, linetype);
+    emitLineSp(scene, idPrefix + QStringLiteral("_l"), layer, r.minX, r.maxY, r.minX, r.minY, color, lwMm, linetype);
+}
+
+void projectUniversal3dNetworksAndStructuralToPlan(const AiBuildingIr &ir,
+                                                   const QString &effLevelKey,
+                                                   bool drawMep,
+                                                   bool drawStruct,
+                                                   AiLayout2dScene &scene)
+{
+    if (drawMep) {
+        QHash<QString, QString> sysKind;
+        for (const AiMepSystem &sys : ir.mep.systems) {
+            sysKind.insert(normKey(sys.id), normKey(sys.kind));
+        }
+        for (const AiMepSegment &seg : ir.mep.segments) {
+            if (!seg.level.trimmed().isEmpty() && normKey(seg.level) != effLevelKey) {
+                continue;
+            }
+            const QString sKey = normKey(seg.system);
+            const QString sk = sysKind.value(sKey, sKey);
+            const QString kLow = normKey(seg.kind);
+            const int col = mepColorForKind(kLow, sk);
+            const double lw = std::max(0.35, std::min(0.70, (seg.diameterMm > 0.0 ? seg.diameterMm : seg.widthMm) / 220.0));
+            const QString lt = (kLow == QLatin1String("cable_tray") || kLow == QLatin1String("conduit"))
+                ? QStringLiteral("DASHED")
+                : QStringLiteral("Continuous");
+            emitLineSp(scene,
+                       QStringLiteral("mep_seg_%1").arg(seg.id),
+                       QStringLiteral("IR_Сети"),
+                       seg.startMm[0], seg.startMm[1],
+                       seg.endMm[0], seg.endMm[1],
+                       col, lw, lt);
+        }
+        for (const AiMepTerminal &term : ir.mep.terminals) {
+            if (!term.level.trimmed().isEmpty() && normKey(term.level) != effLevelKey) {
+                continue;
+            }
+            const double hw = std::max(100.0, term.sizeMm[0] * 0.5);
+            const double hd = std::max(100.0, term.sizeMm[1] * 0.5);
+            const AiRectMm r{
+                term.positionMm[0] - hw, term.positionMm[1] - hd,
+                term.positionMm[0] + hw, term.positionMm[1] + hd
+            };
+            emitRectOutlineSp(scene, QStringLiteral("mep_term_%1").arg(term.id), QStringLiteral("IR_Сети"),
+                              r, 5, 0.30, QStringLiteral("Continuous"));
+        }
+        for (const AiTwinRoute3d &rt : ir.routes3d) {
+            const QString kLow = normKey(rt.kind);
+            const QString mLow = normKey(rt.medium.isEmpty() ? rt.system : rt.medium);
+            const int col = mepColorForKind(kLow, mLow);
+            const QString lt = (kLow == QLatin1String("cable_tray") || kLow == QLatin1String("conduit"))
+                ? QStringLiteral("DASHED")
+                : QStringLiteral("Continuous");
+            for (int i = 0; i + 1 < rt.waypointsMm.size(); ++i) {
+                emitLineSp(scene,
+                           QStringLiteral("route3d_%1_%2").arg(rt.id).arg(i),
+                           QStringLiteral("IR_Трассы"),
+                           rt.waypointsMm[i][0], rt.waypointsMm[i][1],
+                           rt.waypointsMm[i + 1][0], rt.waypointsMm[i + 1][1],
+                           col, 0.45, lt);
+            }
+        }
+        for (const AiTwinPort3d &pt : ir.ports) {
+            const double r = std::max(45.0, pt.diameterMm > 0.0 ? pt.diameterMm * 0.6 : 60.0);
+            AiLayoutSpecialElement2d sp;
+            sp.id = QStringLiteral("port_%1").arg(pt.id);
+            sp.kind = QStringLiteral("circle");
+            sp.layer = QStringLiteral("IR_Трассы");
+            sp.boundsMm = AiRectMm{pt.positionMm[0] - r, pt.positionMm[1] - r,
+                                   pt.positionMm[0] + r, pt.positionMm[1] + r};
+            sp.props = QJsonObject{
+                {QStringLiteral("center"), QJsonArray{pt.positionMm[0], pt.positionMm[1]}},
+                {QStringLiteral("radius_mm"), r},
+                {QStringLiteral("color"), 4},
+                {QStringLiteral("lineweight_mm"), 0.25},
+                {QStringLiteral("center_mark"), false}
+            };
+            scene.specialElements.append(sp);
+        }
+    }
+
+    if (drawStruct) {
+        for (const AiStructuralBoxItem &ftg : ir.structural.footings) {
+            if (!ftg.level.trimmed().isEmpty() && normKey(ftg.level) != effLevelKey) {
+                continue;
+            }
+            const double hw = std::max(50.0, ftg.sizeMm[0] * 0.5);
+            const double hd = std::max(50.0, ftg.sizeMm[1] * 0.5);
+            const double cx = ftg.isOriginCorner ? (ftg.positionMm[0] + hw) : ftg.positionMm[0];
+            const double cy = ftg.isOriginCorner ? (ftg.positionMm[1] + hd) : ftg.positionMm[1];
+            const AiRectMm r{cx - hw, cy - hd, cx + hw, cy + hd};
+            emitRectOutlineSp(scene, QStringLiteral("str_ftg_%1").arg(ftg.id), QStringLiteral("IR_Конструкции"),
+                              r, 8, 0.30, QStringLiteral("DASHED"));
+        }
+        for (const AiStructuralBoxItem &col : ir.structural.columns) {
+            if (!col.level.trimmed().isEmpty() && normKey(col.level) != effLevelKey) {
+                continue;
+            }
+            const double hw = std::max(50.0, col.sizeMm[0] * 0.5);
+            const double hd = std::max(50.0, col.sizeMm[1] * 0.5);
+            const double cx = col.isOriginCorner ? (col.positionMm[0] + hw) : col.positionMm[0];
+            const double cy = col.isOriginCorner ? (col.positionMm[1] + hd) : col.positionMm[1];
+            AiBoundaryElement2d bel;
+            bel.id = QStringLiteral("str_col_%1").arg(col.id);
+            bel.kind = QStringLiteral("rect");
+            bel.layer = QStringLiteral("IR_Конструкции");
+            bel.hatchPattern = QStringLiteral("ANSI31");
+            bel.hatchLayer = QStringLiteral("IR_Штриховка");
+            bel.boundsMm = AiRectMm{cx - hw, cy - hd, cx + hw, cy + hd};
+            bel.meta = QJsonObject{{QStringLiteral("lineweight_mm"), 0.50}};
+            scene.boundaries.append(bel);
+        }
+        for (const AiStructuralLinearItem &bm : ir.structural.beams) {
+            if (!bm.level.trimmed().isEmpty() && normKey(bm.level) != effLevelKey) {
+                continue;
+            }
+            emitLineSp(scene,
+                       QStringLiteral("str_bm_%1").arg(bm.id),
+                       QStringLiteral("IR_Конструкции"),
+                       bm.startMm[0], bm.startMm[1],
+                       bm.endMm[0], bm.endMm[1],
+                       1, 0.35, QStringLiteral("DASHED"));
+        }
+        for (const AiStructuralLinearItem &mb : ir.structural.members) {
+            if (!mb.level.trimmed().isEmpty() && normKey(mb.level) != effLevelKey) {
+                continue;
+            }
+            emitLineSp(scene,
+                       QStringLiteral("str_mb_%1").arg(mb.id),
+                       QStringLiteral("IR_Конструкции"),
+                       mb.startMm[0], mb.startMm[1],
+                       mb.endMm[0], mb.endMm[1],
+                       6, 0.30, QStringLiteral("DASHED"));
+        }
+    }
+}
+
+void addPlanWarnings(const AiBuildingIr &ir,
+                     const QString &levelId,
+                     bool mepNetworksProjected,
+                     AiLayout2dScene &scene)
 {
     QStringList segments, terminals, noSwing;
     for (const AiMepSegment &g : ir.mep.segments) {
@@ -510,7 +739,7 @@ void addPlanWarnings(const AiBuildingIr &ir, const QString &levelId, AiLayout2dS
     for (const AiMepTerminal &t : ir.mep.terminals) {
         if (t.level.trimmed().isEmpty() || normKey(t.level) == normKey(levelId)) terminals << t.id;
     }
-    if (!segments.isEmpty() || !terminals.isEmpty()) {
+    if (!mepNetworksProjected && (!segments.isEmpty() || !terminals.isEmpty())) {
         QStringList parts;
         if (!segments.isEmpty()) parts << QStringLiteral("участки %1").arg(firstIds(segments));
         if (!terminals.isEmpty()) parts << QStringLiteral("приборы %1").arg(firstIds(terminals));
@@ -651,7 +880,9 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
     const QString effLevelKey = normKey(effLevelId);
 
     sceneOut = AiLayout2dScene{};
-    addPlanWarnings(ir, effLevelId, sceneOut);
+    const bool drawMep = shouldProjectMepNetworks(opts);
+    const bool drawStruct = shouldProjectStructuralOverlay(opts);
+    addPlanWarnings(ir, effLevelId, drawMep, sceneOut);
 
     // 1. Datum grid (axes + level metadata)
     sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
@@ -1023,6 +1254,11 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
             };
             sceneOut.specialElements.append(panelSym);
         }
+    }
+
+    // 8b. Universal 3D MEP networks, routes_3d[], ports[], and structural elements projection (W9-R2-02 / T4 closure)
+    if (drawMep || drawStruct) {
+        projectUniversal3dNetworksAndStructuralToPlan(ir, effLevelKey, drawMep, drawStruct, sceneOut);
     }
 
     // Non-architectural disciplines get a docked element/panel schedule in the free sheet zone:
@@ -2457,6 +2693,7 @@ struct MechPart
     bool hasExplicitY = false;
     bool hasExplicitZ = false;
     bool hasBounds = false;
+    bool isSpatial3d = false;
     QString mountSide;
     QString clearanceSide;
     double serviceClearanceMm = 0.0;
@@ -2711,6 +2948,50 @@ bool parseMechModel(const AiBuildingIr &ir,
             if (readOptDouble(node, props, "center_z_mm", val) || readOptDouble(node, props, "z_mm", val)) {
                 p.cz = val;
                 p.hasExplicitZ = true;
+            }
+
+            const QJsonArray sizeArr = node.contains(QStringLiteral("size_mm"))
+                ? node.value(QStringLiteral("size_mm")).toArray()
+                : props.value(QStringLiteral("size_mm")).toArray();
+            const QJsonArray originArr = node.contains(QStringLiteral("origin_mm"))
+                ? node.value(QStringLiteral("origin_mm")).toArray()
+                : props.value(QStringLiteral("origin_mm")).toArray();
+            const QJsonArray posArr = node.contains(QStringLiteral("position_mm"))
+                ? node.value(QStringLiteral("position_mm")).toArray()
+                : props.value(QStringLiteral("position_mm")).toArray();
+
+            if (originArr.size() >= 3 || posArr.size() >= 3) {
+                const double sx = (sizeArr.size() >= 3 && sizeArr.at(0).toDouble() > 0.0)
+                    ? sizeArr.at(0).toDouble()
+                    : (p.dx > 0.0 ? p.dx : 160.0);
+                const double sy = (sizeArr.size() >= 3 && sizeArr.at(1).toDouble() > 0.0)
+                    ? sizeArr.at(1).toDouble()
+                    : (p.dy > 0.0 ? p.dy : 120.0);
+                const double sz = (sizeArr.size() >= 3 && sizeArr.at(2).toDouble() > 0.0)
+                    ? sizeArr.at(2).toDouble()
+                    : (p.dz > 0.0 ? p.dz : 100.0);
+
+                const double worldCx = (originArr.size() >= 3)
+                    ? (originArr.at(0).toDouble() + sx * 0.5)
+                    : posArr.at(0).toDouble();
+                const double worldCy = (originArr.size() >= 3)
+                    ? (originArr.at(1).toDouble() + sy * 0.5)
+                    : posArr.at(1).toDouble();
+                const double worldCz = (originArr.size() >= 3)
+                    ? (originArr.at(2).toDouble() + sz * 0.5)
+                    : posArr.at(2).toDouble();
+
+                // Map world (X, Y, Z) -> Front View (X, Z) and Side View (Y, Z)
+                p.cx = worldCx;
+                p.cy = worldCz;
+                p.cz = worldCy;
+                p.dx = sx;
+                p.dy = sz;
+                p.dz = sy;
+                p.hasExplicitX = true;
+                p.hasExplicitY = true;
+                p.hasExplicitZ = true;
+                p.isSpatial3d = true;
             }
         }
 
@@ -2979,18 +3260,25 @@ bool buildMechScene(const AiBuildingIr &ir,
     }
 
     // Compute aggregate Front View and Side/Section extents
+    bool isSpatial3dAssembly = !ir.routes3d.isEmpty() || !ir.ports.isEmpty();
     double frontMinX = 1e12, frontMaxX = -1e12;
     double frontMinY = 1e12, frontMaxY = -1e12;
+    double sideRawMinZ = 1e12, sideRawMaxZ = -1e12;
     double maxDz = 0.0;
     double mainCy = parts.first().cy;
     double mainCx = parts.first().cx;
     double mainCz = parts.first().cz;
     for (int i = 0; i < parts.size(); ++i) {
         const MechPart &p = parts.at(i);
+        if (p.isSpatial3d) {
+            isSpatial3dAssembly = true;
+        }
         frontMinX = std::min(frontMinX, p.cx - p.dx * 0.5);
         frontMaxX = std::max(frontMaxX, p.cx + p.dx * 0.5);
         frontMinY = std::min(frontMinY, p.cy - p.dy * 0.5);
         frontMaxY = std::max(frontMaxY, p.cy + p.dy * 0.5);
+        sideRawMinZ = std::min(sideRawMinZ, p.cz - p.dz * 0.5);
+        sideRawMaxZ = std::max(sideRawMaxZ, p.cz + p.dz * 0.5);
         maxDz = std::max(maxDz, p.dz);
         if (p.kind == QLatin1String("housing") || p.kind == QLatin1String("casing") || p.kind == QLatin1String("body")) {
             mainCx = p.cx;
@@ -2998,9 +3286,12 @@ bool buildMechScene(const AiBuildingIr &ir,
             mainCz = p.cz;
         }
     }
+    if (isSpatial3dAssembly) {
+        mainCz = 0.5 * (sideRawMinZ + sideRawMaxZ);
+    }
     const double frontW = std::max(10.0, frontMaxX - frontMinX);
     const double viewH = std::max(10.0, frontMaxY - frontMinY);
-    const double sideW = std::max(10.0, maxDz);
+    const double sideW = std::max(10.0, isSpatial3dAssembly ? (sideRawMaxZ - sideRawMinZ) : maxDz);
     const double gapX = (includeFront && includeSideSection)
         ? std::max(75.0, std::max(frontW, sideW) * 0.35)
         : 0.0;
@@ -3111,9 +3402,34 @@ bool buildMechScene(const AiBuildingIr &ir,
             }
         }
 
-        frontYRaw << mainCy;
-        addCenterlineSp(QStringLiteral("cl_front_axis_h"), frontMinX, mainCy, frontMaxX, mainCy, 5.0 * estScale);
-        addCenterlineSp(QStringLiteral("cl_front_sym_v"), mainCx, frontMinY, mainCx, frontMaxY, 4.5 * estScale);
+        if (!isSpatial3dAssembly) {
+            frontYRaw << mainCy;
+            addCenterlineSp(QStringLiteral("cl_front_axis_h"), frontMinX, mainCy, frontMaxX, mainCy, 5.0 * estScale);
+            addCenterlineSp(QStringLiteral("cl_front_sym_v"), mainCx, frontMinY, mainCx, frontMaxY, 4.5 * estScale);
+        } else {
+            for (const AiTwinRoute3d &rt : ir.routes3d) {
+                const QString kLow = normKey(rt.kind);
+                const QString mLow = normKey(rt.medium.isEmpty() ? rt.system : rt.medium);
+                const int col = mepColorForKind(kLow, mLow);
+                const QString lt = (kLow == QLatin1String("cable_tray") || kLow == QLatin1String("conduit"))
+                    ? QStringLiteral("DASHED")
+                    : QStringLiteral("Continuous");
+                for (int i = 0; i + 1 < rt.waypointsMm.size(); ++i) {
+                    emitLineSp(sceneOut,
+                               QStringLiteral("front_route3d_%1_%2").arg(rt.id).arg(i),
+                               QStringLiteral("IR_Трассы"),
+                               rt.waypointsMm[i][0], rt.waypointsMm[i][2],
+                               rt.waypointsMm[i + 1][0], rt.waypointsMm[i + 1][2],
+                               col, 0.45, lt);
+                }
+            }
+            for (const AiTwinPort3d &pt : ir.ports) {
+                const double r = std::max(18.0, pt.diameterMm > 0.0 ? pt.diameterMm * 0.55 : 22.0);
+                addCircleSp(QStringLiteral("front_port_%1").arg(pt.id),
+                            pt.positionMm[0], pt.positionMm[2], r,
+                            QStringLiteral("IR_Трассы"), QStringLiteral("Continuous"), 0.25, 4, false);
+            }
+        }
     }
 
     // 2. Emit Side / Section View A-A (Z vs Y cross-section perpendicular to main X axis)
@@ -3196,13 +3512,15 @@ bool buildMechScene(const AiBuildingIr &ir,
                 sideXRaw << (partSideCx - rOut) << (partSideCx + rOut);
                 sideYRaw << (p.cy - rOut) << (p.cy + rOut);
             } else {
-                // Solid sectioned housing block / bracket
+                // Solid sectioned housing block / bracket (unhatched exterior silhouette in 3D skid Side View)
                 AiBoundaryElement2d secBox;
                 secBox.id = QStringLiteral("sec_%1").arg(p.id);
                 secBox.kind = QStringLiteral("rect");
                 secBox.layer = QStringLiteral("IR_Мех_Контуры");
-                secBox.hatchPattern = QStringLiteral("ANSI31");
-                secBox.hatchLayer = QStringLiteral("IR_Мех_Штриховка");
+                if (!isSpatial3dAssembly) {
+                    secBox.hatchPattern = QStringLiteral("ANSI31");
+                    secBox.hatchLayer = QStringLiteral("IR_Мех_Штриховка");
+                }
                 secBox.boundsMm = AiRectMm{sx0, sy0, sx1, sy1};
                 secBox.meta = QJsonObject{{QStringLiteral("lineweight_mm"), 0.50}};
                 sceneOut.boundaries.append(secBox);
@@ -3223,15 +3541,40 @@ bool buildMechScene(const AiBuildingIr &ir,
             }
         }
 
-        addCenterlineSp(QStringLiteral("cl_side_h"), sideMinX, mainCy, sideMaxX, mainCy, 5.0 * estScale);
-        addCenterlineSp(QStringLiteral("cl_side_v"), sideCenterX, sideMinY, sideCenterX, sideMaxY, 4.5 * estScale);
+        if (!isSpatial3dAssembly) {
+            addCenterlineSp(QStringLiteral("cl_side_h"), sideMinX, mainCy, sideMaxX, mainCy, 5.0 * estScale);
+            addCenterlineSp(QStringLiteral("cl_side_v"), sideCenterX, sideMinY, sideCenterX, sideMaxY, 4.5 * estScale);
+        } else {
+            for (const AiTwinRoute3d &rt : ir.routes3d) {
+                const QString kLow = normKey(rt.kind);
+                const QString mLow = normKey(rt.medium.isEmpty() ? rt.system : rt.medium);
+                const int col = mepColorForKind(kLow, mLow);
+                const QString lt = (kLow == QLatin1String("cable_tray") || kLow == QLatin1String("conduit"))
+                    ? QStringLiteral("DASHED")
+                    : QStringLiteral("Continuous");
+                for (int i = 0; i + 1 < rt.waypointsMm.size(); ++i) {
+                    emitLineSp(sceneOut,
+                               QStringLiteral("side_route3d_%1_%2").arg(rt.id).arg(i),
+                               QStringLiteral("IR_Трассы"),
+                               sideCenterX + (rt.waypointsMm[i][1] - mainCz), rt.waypointsMm[i][2],
+                               sideCenterX + (rt.waypointsMm[i + 1][1] - mainCz), rt.waypointsMm[i + 1][2],
+                               col, 0.45, lt);
+                }
+            }
+            for (const AiTwinPort3d &pt : ir.ports) {
+                const double r = std::max(18.0, pt.diameterMm > 0.0 ? pt.diameterMm * 0.55 : 22.0);
+                addCircleSp(QStringLiteral("side_port_%1").arg(pt.id),
+                            sideCenterX + (pt.positionMm[1] - mainCz), pt.positionMm[2], r,
+                            QStringLiteral("IR_Трассы"), QStringLiteral("Continuous"), 0.25, 4, false);
+            }
+        }
     }
 
     const double globalMaxY = std::max(includeFront ? frontMaxY : -1e12, includeSideSection ? sideMaxY : -1e12);
     const double globalMinY = std::min(includeFront ? frontMinY : 1e12, includeSideSection ? sideMinY : 1e12);
 
-    // 3. Section Cut plane A-A on Front View when both views are shown
-    if (includeFront && includeSideSection) {
+    // 3. Section Cut plane A-A on Front View when both views are shown (legacy coaxial assemblies only)
+    if (includeFront && includeSideSection && !isSpatial3dAssembly) {
         AiLayoutSpecialElement2d cutSp;
         cutSp.id = QStringLiteral("section_cut_A");
         cutSp.kind = QStringLiteral("section_cut");
@@ -3420,6 +3763,7 @@ bool buildMechScene(const AiBuildingIr &ir,
             };
             sceneOut.specialElements.append(sp);
         }
+        AiAnnotationDeconflictor::deconflictLeaderShelves(sceneOut.specialElements, 5.5 * estScale);
     }
 
     // 7. View Title Annotations strictly above callout shelves
@@ -3427,9 +3771,11 @@ bool buildMechScene(const AiBuildingIr &ir,
     const QString frontTitle = isRu
         ? QStringLiteral("Главный вид")
         : (isAsme ? QStringLiteral("FRONT VIEW") : QStringLiteral("Front View"));
-    const QString sideTitle = isRu
-        ? QStringLiteral("Разрез %1").arg(secPair)
-        : (isAsme ? QStringLiteral("SECTION %1").arg(secPair) : QStringLiteral("Section %1").arg(secPair));
+    const QString sideTitle = isSpatial3dAssembly
+        ? (isRu ? QStringLiteral("Вид слева")
+                : (isAsme ? QStringLiteral("SIDE VIEW") : QStringLiteral("Side View")))
+        : (isRu ? QStringLiteral("Разрез %1").arg(secPair)
+                : (isAsme ? QStringLiteral("SECTION %1").arg(secPair) : QStringLiteral("Section %1").arg(secPair)));
 
     if (includeFront) {
         AiAnnotationItem2d ann;
@@ -3474,13 +3820,13 @@ bool buildMechScene(const AiBuildingIr &ir,
             bom.title = QStringLiteral("Parts List");
             bom.headers = {QStringLiteral("Item"), QStringLiteral("Description"), QStringLiteral("Qty"), QStringLiteral("Material")};
         }
-        bom.colWidthsMm = {12.0, 44.0, 12.0, 26.0};
+        bom.colWidthsMm = {12.0, 58.0, 12.0, 26.0};
         for (const MechPart &p : parts) {
             bom.rows.append(QStringList{
                 QString::number(p.pos),
-                truncateForCell(p.name, 20),
+                truncateForCell(p.name, 32),
                 QString::number(p.qty),
-                truncateForCell(p.material, 11)
+                truncateForCell(p.material, 13)
             });
         }
         sceneOut.sheetTables.append(bom);
