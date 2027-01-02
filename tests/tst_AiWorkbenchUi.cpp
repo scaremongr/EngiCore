@@ -9,6 +9,7 @@
 #include "AiQualityBar.h"
 #include "AiRuntimeTelemetry.h"
 #include "AiSettingsDialog.h"
+#include "AiStageProgressPanel.h"
 #include "AiStandaloneHostBridge.h"
 #include "AiStandaloneMainWindow.h"
 #include "AiStandaloneQualityMonitor.h"
@@ -346,6 +347,7 @@ private slots:
     void testS603ClashPipeThroughBeam();
     void testS603PreviewPaneStlLiveReload();
     void testW8StandaloneQualityMonitoringUserJourneyAndVisualAudit();
+    void testW9R303DomainNeutralStageProgressPanelLightDarkAndWatchdog();
 
 private:
     TestHost m_host;
@@ -1584,6 +1586,161 @@ void tst_AiWorkbenchUi::testW8StandaloneQualityMonitoringUserJourneyAndVisualAud
     }
 
     AiRuntimeTelemetry::instance().resetTelemetryStateForTests();
+}
+
+void tst_AiWorkbenchUi::testW9R303DomainNeutralStageProgressPanelLightDarkAndWatchdog()
+{
+    const QString qaDir = QDir(QStringLiteral(QT_TESTCASE_SOURCEDIR)).filePath(QStringLiteral("artifacts/qa/w9_r3_03"));
+    QDir().mkpath(qaDir);
+
+    // 1. Source hygiene: zero hardcoded construction discipline labels in AiStageProgressPanel
+    const QString hdrPath = QDir(QStringLiteral(QT_TESTCASE_SOURCEDIR)).filePath(QStringLiteral("src/ui/AiStageProgressPanel.h"));
+    const QString cppPath = QDir(QStringLiteral(QT_TESTCASE_SOURCEDIR)).filePath(QStringLiteral("src/ui/AiStageProgressPanel.cpp"));
+    for (const QString &fp : {hdrPath, cppPath}) {
+        QFile f(fp);
+        QVERIFY2(f.open(QIODevice::ReadOnly), qPrintable(fp));
+        const QString src = QString::fromUtf8(f.readAll());
+        for (const QString &forbidden : {QStringLiteral("\"АР\""), QStringLiteral("\"КР\""),
+                                         QStringLiteral("\"ОВ\""), QStringLiteral("\"ВК\""),
+                                         QStringLiteral("\"ЭОМ\"")}) {
+            QVERIFY2(!src.contains(forbidden),
+                     qPrintable(QStringLiteral("%1 contains hardcoded AEC label %2").arg(fp, forbidden)));
+        }
+    }
+
+    // Helper: B1 & B2 synthetic work_packages[] covering all 6 statuses
+    auto makePackages = [](bool isB2) -> QList<AiWorkPackageSpec> {
+        QList<AiWorkPackageSpec> pkgs;
+        const QStringList statuses{
+            QStringLiteral("verified"),
+            QStringLiteral("running"),
+            QStringLiteral("needs_fix"),
+            QStringLiteral("clash"),
+            QStringLiteral("stale"),
+            QStringLiteral("pending")
+        };
+        const QStringList titles = isB2
+            ? QStringList{QStringLiteral("Base Frame"), QStringLiteral("Equipment Placement"),
+                          QStringLiteral("3D Piping Routes"), QStringLiteral("Thermal Envelope"),
+                          QStringLiteral("ESKD Assembly Sheet"), QStringLiteral("STEP & BOM Export")}
+            : QStringList{QStringLiteral("Envelope & Levels"), QStringLiteral("Load-Bearing Grid"),
+                          QStringLiteral("Water & Drain Loops"), QStringLiteral("Thermal & Airflow"),
+                          QStringLiteral("Power Distribution"), QStringLiteral("IFC4 & Album Pack")};
+        for (int i = 0; i < statuses.size(); ++i) {
+            AiWorkPackageSpec wp;
+            wp.id = QStringLiteral("pkg_%1").arg(i + 1);
+            wp.title = titles.at(i);
+            wp.ownerScope = isB2 ? QStringLiteral("module/s%1").arg(i + 1) : QStringLiteral("stage/s%1").arg(i + 1);
+            wp.status = statuses.at(i);
+            wp.openRequestsCount = (statuses.at(i) == QLatin1String("needs_fix") || statuses.at(i) == QLatin1String("clash")) ? (i) : 0;
+            pkgs.append(wp);
+        }
+        return pkgs;
+    };
+
+    // 2. Light theme (B1) + restart signal + collapsible toggle
+    {
+        QWidget host;
+        host.setWindowTitle(QStringLiteral("W9-R3-03 Light"));
+        auto *lay = new QVBoxLayout(&host);
+        lay->setContentsMargins(8, 8, 8, 8);
+        auto *panel = new AiStageProgressPanel(&host);
+        panel->applyTheme(false);
+        panel->setWorkPackages(makePackages(false), 5);
+        lay->addWidget(panel);
+        lay->addStretch(1);
+        host.resize(640, 420);
+        host.show();
+        QTest::qWait(30);
+
+        QVERIFY(!panel->isCollapsed());
+        QCOMPARE(panel->packageCount(), 6);
+        QCOMPARE(panel->openRequestsTotal(), 5);
+
+        QSignalSpy spy(panel, &AiStageProgressPanel::restartStageRequested);
+        auto *restartBtn = panel->findChild<QPushButton *>(QStringLiteral("aiStageRestartBtn_pkg_3"));
+        QVERIFY(restartBtn != nullptr);
+        restartBtn->click();
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.first().first().toString(), QStringLiteral("pkg_3"));
+
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&host, QStringLiteral("stage_panel_b1_light"));
+        QVERIFY2(lint.ok, qPrintable(lint.summary()));
+        QVERIFY(host.grab().save(QDir(qaDir).filePath(QStringLiteral("stage_panel_b1_light.png"))));
+
+        panel->setCollapsed(true);
+        QTest::qWait(20);
+        QVERIFY(panel->isCollapsed());
+        panel->setCollapsed(false);
+        QTest::qWait(20);
+        QVERIFY(!panel->isCollapsed());
+    }
+
+    // 3. Dark theme (B2)
+    {
+        QWidget host;
+        host.setStyleSheet(QStringLiteral("background-color: #181a20;"));
+        auto *lay = new QVBoxLayout(&host);
+        lay->setContentsMargins(8, 8, 8, 8);
+        auto *panel = new AiStageProgressPanel(&host);
+        panel->applyTheme(true);
+        panel->setWorkPackages(makePackages(true), 5);
+        lay->addWidget(panel);
+        lay->addStretch(1);
+        host.resize(640, 420);
+        host.show();
+        QTest::qWait(30);
+
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&host, QStringLiteral("stage_panel_b2_dark"));
+        QVERIFY2(lint.ok, qPrintable(lint.summary()));
+        QVERIFY(host.grab().save(QDir(qaDir).filePath(QStringLiteral("stage_panel_b2_dark.png"))));
+    }
+
+    // 4. Narrow 480x720 + rapid update watchdog (maxStallMs < 350) + AiChatSessionPane hidden-by-default check
+    {
+        QWidget host;
+        auto *lay = new QVBoxLayout(&host);
+        lay->setContentsMargins(6, 6, 6, 6);
+        auto *panel = new AiStageProgressPanel(&host);
+        panel->applyTheme(false);
+        auto pkgs = makePackages(true);
+        panel->setWorkPackages(pkgs, 5);
+        lay->addWidget(panel);
+        lay->addStretch(1);
+        host.resize(480, 720);
+        host.show();
+        QTest::qWait(30);
+
+        qint64 maxStallMs = 0;
+        const QStringList cycle{QStringLiteral("pending"), QStringLiteral("running"), QStringLiteral("verified"),
+                                QStringLiteral("needs_fix"), QStringLiteral("clash"), QStringLiteral("stale")};
+        for (int i = 0; i < 50; ++i) {
+            QElapsedTimer t;
+            t.start();
+            pkgs[i % pkgs.size()].status = cycle.at(i % cycle.size());
+            panel->setWorkPackages(pkgs, i % 7);
+            QCoreApplication::processEvents();
+            maxStallMs = std::max(maxStallMs, t.elapsed());
+        }
+        QVERIFY2(maxStallMs < 350, qPrintable(QStringLiteral("maxStallMs=%1").arg(maxStallMs)));
+
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&host, QStringLiteral("stage_panel_narrow_480x720"));
+        QVERIFY2(lint.ok, qPrintable(lint.summary()));
+        QVERIFY(host.grab().save(QDir(qaDir).filePath(QStringLiteral("stage_panel_narrow_480x720.png"))));
+    }
+
+    // Verify optional panel inside AiChatSessionPane is hidden when no work_packages[] exist
+    {
+        AiStandaloneMainWindow win;
+        win.resize(960, 720);
+        win.show();
+        QTest::qWait(30);
+        AiChatSessionPane *pane = win.chatDock()->activeSessionPane();
+        QVERIFY(pane != nullptr);
+        QVERIFY(pane->stageProgressPanel() != nullptr);
+        QVERIFY(!pane->stageProgressPanel()->isVisible());
+        win.close();
+    }
 }
 
 QTEST_MAIN(tst_AiWorkbenchUi)

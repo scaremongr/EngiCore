@@ -405,6 +405,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiCoreUi_global.h
         src/ui/AiAgentTelemetryBar.h
         src/ui/AiQualityBar.h
+        src/ui/AiStageProgressPanel.h
         src/ui/AiQualityObserver.h
         src/ui/AiQualityTrendChartWidget.h
         src/ui/AiArtifactPreviewPane.h
@@ -434,6 +435,7 @@ if(AICORE_BUILD_UI)
     set(AICORE_UI_SOURCES
         src/ui/AiAgentTelemetryBar.cpp
         src/ui/AiQualityBar.cpp
+        src/ui/AiStageProgressPanel.cpp
         src/ui/AiQualityObserver.cpp
         src/ui/AiQualityTrendChartWidget.cpp
         src/ui/AiArtifactPreviewPane.cpp
