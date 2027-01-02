@@ -100,8 +100,42 @@ AiVisualReviewReport AiArtifactVisualReviewer::reviewArtifact(const AiVisualRevi
     rep.imageWidth = img.width();
     rep.imageHeight = img.height();
 
-    // Sample corner background color (top-left pixel is deterministic for both white sheets and studio 3D renders).
-    const QColor bg = img.pixelColor(0, 0);
+    // Sample all 4 corners to handle both flat white sheets and vertical studio backdrop gradients
+    // emitted by AiIfc3dSceneRenderer, while still catching clipped foreground at any edge/corner.
+    const QColor c00 = img.pixelColor(0, 0);
+    const QColor c10 = img.pixelColor(img.width() - 1, 0);
+    const QColor c01 = img.pixelColor(0, img.height() - 1);
+    const QColor c11 = img.pixelColor(img.width() - 1, img.height() - 1);
+    const bool useVerticalGradient = isNearColor(c00, c10, 14) &&
+                                     isNearColor(c01, c11, 14) &&
+                                     isNearColor(c00, c01, 40);
+    QColor bgTop = c00;
+    QColor bgBot = c00;
+    if (useVerticalGradient) {
+        bgTop = QColor((c00.red() + c10.red()) / 2,
+                       (c00.green() + c10.green()) / 2,
+                       (c00.blue() + c10.blue()) / 2);
+        bgBot = QColor((c01.red() + c11.red()) / 2,
+                       (c01.green() + c11.green()) / 2,
+                       (c01.blue() + c11.blue()) / 2);
+    } else {
+        const QColor corners[4] = {c00, c10, c01, c11};
+        QColor majorityBg = c00;
+        int bestMatches = 0;
+        for (int i = 0; i < 4; ++i) {
+            int matches = 0;
+            for (int j = 0; j < 4; ++j) {
+                if (isNearColor(corners[i], corners[j], 14)) ++matches;
+            }
+            if (matches > bestMatches) {
+                bestMatches = matches;
+                majorityBg = corners[i];
+            }
+        }
+        bgTop = majorityBg;
+        bgBot = majorityBg;
+    }
+
     const int stepX = std::max(1, img.width() / 240);
     const int stepY = std::max(1, img.height() / 180);
     qint64 totalSamples = 0;
@@ -111,10 +145,17 @@ AiVisualReviewReport AiArtifactVisualReviewer::reviewArtifact(const AiVisualRevi
     bool touchesLeft = false, touchesRight = false, touchesTop = false, touchesBottom = false;
 
     for (int y = 0; y < img.height(); y += stepY) {
+        const double t = (img.height() > 1)
+            ? (static_cast<double>(y) / static_cast<double>(img.height() - 1))
+            : 0.0;
+        const QColor bgRow(
+            static_cast<int>(std::lround((1.0 - t) * bgTop.red() + t * bgBot.red())),
+            static_cast<int>(std::lround((1.0 - t) * bgTop.green() + t * bgBot.green())),
+            static_cast<int>(std::lround((1.0 - t) * bgTop.blue() + t * bgBot.blue())));
         for (int x = 0; x < img.width(); x += stepX) {
             ++totalSamples;
             const QColor px = img.pixelColor(x, y);
-            if (!isNearColor(px, bg, 14)) {
+            if (!isNearColor(px, bgRow, 14)) {
                 ++fgSamples;
                 minFgX = std::min(minFgX, x);
                 maxFgX = std::max(maxFgX, x);

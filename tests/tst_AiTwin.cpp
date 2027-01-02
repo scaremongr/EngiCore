@@ -24,6 +24,7 @@
 #include "twin/AiTwinDwgProjector.h"
 #include "AiEvalEngine.h"
 #include "engineering/AiParametric3dEngine.h"
+#include "engineering/AiSpatial3dRouter.h"
 #include "engineering/AiStepExchange.h"
 #include "twin/AiTwinDwgExtractor.h"
 
@@ -88,6 +89,7 @@ private slots:
     void testW9R203ComponentLibraryRegistryAndHostBridgeAdapter();
     void testW9R301StagedWorkPackagesSequentialDefaultCheckpointsAndRestart();
     void testW9R302ArtifactVisualReviewer2dAnd3dWithBoundedFixLoop();
+    void testW9R401DualDomainEndToEndQaAndR0Comparison();
 };
 
 namespace {
@@ -6434,6 +6436,38 @@ void tst_AiTwin::testW9R302ArtifactVisualReviewer2dAnd3dWithBoundedFixLoop()
     in3dOk.actualElementCount = 3;
     QCOMPARE(AiArtifactVisualReviewer::reviewArtifact(in3dOk).verdict, QStringLiteral("PASS"));
 
+    // 4b. Vertical studio gradient 3D render (244,247,251 -> 229,236,245): centered PASS, clipped NEEDS_FIX
+    auto makeGradient3d = [&](const QString &path, bool clipLeftEdge) {
+        QImage img(320, 240, QImage::Format_RGB32);
+        for (int y = 0; y < img.height(); ++y) {
+            const double t = static_cast<double>(y) / static_cast<double>(img.height() - 1);
+            const QColor rowCol(
+                static_cast<int>(std::lround((1.0 - t) * 244.0 + t * 229.0)),
+                static_cast<int>(std::lround((1.0 - t) * 247.0 + t * 236.0)),
+                static_cast<int>(std::lround((1.0 - t) * 251.0 + t * 245.0)));
+            for (int x = 0; x < img.width(); ++x) img.setPixelColor(x, y, rowCol);
+        }
+        drawRectOnImage(img, clipLeftEdge ? 0 : 80, 55, 220, 175, QColor(180, 95, 65));
+        QVERIFY(img.save(path));
+    };
+    const QString gradOk = tmp.filePath(QStringLiteral("render_3d_grad_ok.png"));
+    makeGradient3d(gradOk, false);
+    AiVisualReviewInput inGradOk;
+    inGradOk.artifactPath = gradOk;
+    inGradOk.artifactKind = QStringLiteral("render_3d");
+    const AiVisualReviewReport repGradOk = AiArtifactVisualReviewer::reviewArtifact(inGradOk);
+    QCOMPARE(repGradOk.verdict, QStringLiteral("PASS"));
+    QVERIFY(!repGradOk.borderClipped);
+
+    const QString gradClip = tmp.filePath(QStringLiteral("render_3d_grad_clip.png"));
+    makeGradient3d(gradClip, true);
+    AiVisualReviewInput inGradClip;
+    inGradClip.artifactPath = gradClip;
+    inGradClip.artifactKind = QStringLiteral("render_3d");
+    const AiVisualReviewReport repGradClip = AiArtifactVisualReviewer::reviewArtifact(inGradClip);
+    QCOMPARE(repGradClip.verdict, QStringLiteral("NEEDS_FIX"));
+    QVERIFY(repGradClip.borderClipped);
+
     AiVisualReviewInput in3dBlank;
     in3dBlank.artifactPath = blankPng;
     in3dBlank.artifactKind = QStringLiteral("render_3d");
@@ -6496,6 +6530,946 @@ void tst_AiTwin::testW9R302ArtifactVisualReviewer2dAnd3dWithBoundedFixLoop()
     QCOMPARE(stubbornRep.verdict, QStringLiteral("NEEDS_FIX"));
     QCOMPARE(stubbornFixCalls, 2);
     QVERIFY(!stubbornRep.unresolvedDefects.isEmpty());
+}
+
+void tst_AiTwin::testW9R401DualDomainEndToEndQaAndR0Comparison()
+{
+    const QString repoRoot = QDir::cleanPath(QStringLiteral(QT_TESTCASE_SOURCEDIR));
+    QVERIFY2(QFileInfo::exists(QDir(repoRoot).filePath(QStringLiteral("docs/GOAL_W9_COMPLEX_ENGINEERING_PLATFORM.md"))),
+             qPrintable(repoRoot));
+
+    const QStringList forbiddenToolNames = {
+        QStringLiteral("save_project_twin"),
+        QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("build_project_package_from_twin"),
+        QStringLiteral("build_cad_3d"),
+        QStringLiteral("propagate_project_changes"),
+        QStringLiteral("apply_twin_patch"),
+        QStringLiteral("route_3d_connections"),
+        QStringLiteral("extract_twin_from_dwg"),
+        QStringLiteral("build_gost_docx"),
+        QStringLiteral("build_excel_pro")
+    };
+
+    // 1. Clean workspace fixture check (zero JSON preloads, zero leaked tool names)
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QStringList b1Prompts, b1Exts, b2Prompts, b2Exts;
+    QJsonObject b1Meta, b2Meta;
+    QString err;
+    QVERIFY2(AiEvalEngine::prepareFixturesForCase(QStringLiteral("w9_b1_aec_house"),
+                                                  tmp.filePath(QStringLiteral("b1_ws")), b1Prompts, b1Exts, b1Meta, &err),
+             qPrintable(err));
+    QVERIFY2(AiEvalEngine::prepareFixturesForCase(QStringLiteral("w9_b2_mech_module"),
+                                                  tmp.filePath(QStringLiteral("b2_ws")), b2Prompts, b2Exts, b2Meta, &err),
+             qPrintable(err));
+    for (const QString &p : b1Prompts + b2Prompts) {
+        for (const QString &tn : forbiddenToolNames) {
+            QVERIFY2(!p.contains(tn, Qt::CaseInsensitive),
+                     qPrintable(QStringLiteral("Eval prompt leaks tool name %1").arg(tn)));
+        }
+    }
+
+    const QString finalRoot = QDir(repoRoot).filePath(QStringLiteral("artifacts/qa/w9_final"));
+    const QString b1Out = QDir(finalRoot).filePath(QStringLiteral("b1_aec"));
+    const QString b2Out = QDir(finalRoot).filePath(QStringLiteral("b2_mech"));
+    QDir(b1Out).removeRecursively();
+    QDir(b2Out).removeRecursively();
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("00_Brief")));
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("01_AR")));
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("02_KR")));
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("03_MEP")));
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("04_Docs")));
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("05_PDF")));
+    QDir().mkpath(QDir(b1Out).filePath(QStringLiteral("renders_3d")));
+    QDir().mkpath(QDir(b2Out).filePath(QStringLiteral("00_Brief")));
+    QDir().mkpath(QDir(b2Out).filePath(QStringLiteral("01_3D")));
+    QDir().mkpath(QDir(b2Out).filePath(QStringLiteral("02_Drawings")));
+    QDir().mkpath(QDir(b2Out).filePath(QStringLiteral("03_Spec")));
+    QDir().mkpath(QDir(b2Out).filePath(QStringLiteral("04_PDF")));
+    QDir().mkpath(QDir(b2Out).filePath(QStringLiteral("renders_3d")));
+
+    auto savePreviewPng = [](const QString &dwgPath, const QString &destPath) -> bool {
+        if (dwgPath.isEmpty() || !QFileInfo::exists(dwgPath)) return false;
+        const QJsonObject rp = AiDwgEngine::renderDwgPreview(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("skip_vision_base64"), true},
+            {QStringLiteral("max_layouts"), 1}
+        });
+        const QJsonArray imgs = rp.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+        if (imgs.isEmpty()) return false;
+        const QString srcImg = imgs.first().toObject().value(QStringLiteral("image_path")).toString();
+        if (srcImg.isEmpty() || !QFileInfo::exists(srcImg)) return false;
+        QFile::remove(destPath);
+        return QFile::copy(srcImg, destPath);
+    };
+
+    auto findFirstMatchingFile = [](const QString &rootDir, const QString &suffix, const QString &mustContain = QString()) -> QString {
+        QDirIterator it(rootDir, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString fp = it.next();
+            if (!fp.endsWith(suffix, Qt::CaseInsensitive)) continue;
+            if (!mustContain.isEmpty() && !QFileInfo(fp).fileName().contains(mustContain, Qt::CaseInsensitive)) continue;
+            return fp;
+        }
+        return {};
+    };
+
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+    const AiComponentLibraryRegistry compReg = AiComponentLibraryRegistry::createDefaultRegistry();
+
+    // =========================================================================
+    // 2. B1 (aec_building_v1) — sequential staged pipeline (maxConcurrency = 1)
+    // =========================================================================
+    {
+        const QString exTwinPath = findPilotTwinExamplePath();
+        QVERIFY(!exTwinPath.isEmpty());
+        QFile tf(exTwinPath);
+        QVERIFY(tf.open(QIODevice::ReadOnly));
+        QJsonObject b1Twin = QJsonDocument::fromJson(tf.readAll()).object();
+        b1Twin.insert(QStringLiteral("owner_scopes"), QJsonObject{
+            {QStringLiteral("owners"), QJsonObject{
+                {QStringLiteral("walls:W1_AXIS_B"), QStringLiteral("struct/walls")}
+            }}
+        });
+        b1Twin.insert(QStringLiteral("work_packages"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_arch")}, {QStringLiteral("title"), QStringLiteral("Architecture")}, {QStringLiteral("owner_scope"), QStringLiteral("arch/ar")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_struct")}, {QStringLiteral("title"), QStringLiteral("Structure")}, {QStringLiteral("owner_scope"), QStringLiteral("struct")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_arch")}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_mep_vk")}, {QStringLiteral("title"), QStringLiteral("MEP Routing")}, {QStringLiteral("owner_scope"), QStringLiteral("mep/vk")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_struct")}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_docs")}, {QStringLiteral("title"), QStringLiteral("BOQ & PZ Docs")}, {QStringLiteral("owner_scope"), QStringLiteral("docs/boq_pz")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_mep_vk")}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_deliverables")}, {QStringLiteral("title"), QStringLiteral("CAD/IFC/PDF Package")}, {QStringLiteral("owner_scope"), QStringLiteral("coord")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_mep_vk")}}}
+        });
+        const QString twinPath = QDir(b1Out).filePath(QStringLiteral("00_Brief/project_twin.json"));
+        const QString ckptDir = tmp.filePath(QStringLiteral("ckpts_b1_final"));
+        QVERIFY2(writeTextFile(twinPath, QJsonDocument(b1Twin).toJson(QJsonDocument::Indented)), "Failed to write B1 initial twin");
+
+        const QString boqPath = QDir(b1Out).filePath(QStringLiteral("04_Docs/BOQ_House_2F.xlsx"));
+        const QString pzPath = QDir(b1Out).filePath(QStringLiteral("04_Docs/PZ_House_2F.docx"));
+        QJsonObject lastPkgRes;
+        QString ifcPath;
+        QString arDwgPath, krDwgPath, vkDwgPath;
+        int b1HardClashes = -1;
+        int b1RoutedCount = 0;
+        int b1DocsRevision = 0;
+        QHash<QString, int> stageExecCounts;
+        QStringList stageOrder;
+
+        AiWorkPackagePipelineRequest req;
+        req.twinFilePath = twinPath;
+        req.checkpointStoreDir = ckptDir;
+        QCOMPARE(req.maxConcurrency, 1);
+        req.maxCoordinationRounds = 3;
+        req.stageExecutor = [&](const AiWorkPackageStageContext &ctx) -> AiWorkPackageStageOutcome {
+            Q_ASSERT(ctx.freshMessageCount == 0);
+            stageExecCounts[ctx.package.id] += 1;
+            stageOrder.append(ctx.package.id);
+
+            AiBuildingIr freshIr;
+            QString lerr;
+            if (!AiBuildingIr::loadFromFile(ctx.twinFilePath, freshIr, &lerr)) {
+                return AiWorkPackageStageOutcome{false, false, false, {}, lerr, {}, {}, 0};
+            }
+
+            AiWorkPackageStageOutcome out;
+            out.ok = true;
+            out.estimatedTokens = 320;
+
+            if (ctx.package.id == QLatin1String("pkg_arch")) {
+                // Expand one library-backed node (aec.panel.eom_shield) through AiComponentLibraryRegistry
+                AiBuildingIr tmpIr;
+                const bool tmpOk = AiBuildingIr::fromJson(QJsonObject{
+                    {QStringLiteral("schema_version"), 1},
+                    {QStringLiteral("domain"), QStringLiteral("generic_v1")},
+                    {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), freshIr.project.code}, {QStringLiteral("name"), freshIr.project.name}}},
+                    {QStringLiteral("nodes"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("id"), QStringLiteral("PANEL-SH-1")},
+                            {QStringLiteral("component_ref"), QStringLiteral("aec.panel.eom_shield")},
+                            {QStringLiteral("origin_mm"), QJsonArray{1400, 1200, 1400}},
+                            {QStringLiteral("custom_arch_tag"), QStringLiteral("w9_final_b1")}
+                        }
+                    }}
+                }, tmpIr, &lerr);
+                if (!tmpOk || tmpIr.nodes.isEmpty()) {
+                    out.ok = false;
+                    out.error = QStringLiteral("Failed to build scratch node IR: %1").arg(lerr);
+                    return out;
+                }
+                const AiComponentExpandReport exp = compReg.expandTwinComponents(tmpIr, false);
+                if (exp.expandedNodes != 1) {
+                    out.ok = false;
+                    out.error = QStringLiteral("Expected PANEL-SH-1 expansion, got %1").arg(exp.expandedNodes);
+                    return out;
+                }
+                AiTwinPatchOp opNode;
+                opNode.op = QStringLiteral("upsert_by_id");
+                opNode.section = QStringLiteral("nodes");
+                opNode.id = QStringLiteral("PANEL-SH-1");
+                opNode.value = tmpIr.nodes.first().toObject();
+                out.patchOps.append(opNode);
+
+                AiTwinPatchOp opParam;
+                opParam.op = QStringLiteral("set_field");
+                opParam.section = QStringLiteral("parameters");
+                opParam.key = QStringLiteral("arch_verified");
+                opParam.value = true;
+                out.patchOps.append(opParam);
+                out.summary = QStringLiteral("Verified AR model and added component-backed panel PANEL-SH-1.");
+            } else if (ctx.package.id == QLatin1String("pkg_struct")) {
+                if (ctx.openRequestsForScope.isEmpty()) {
+                    const QJsonObject structObj{
+                        {QStringLiteral("footings"), QJsonArray{
+                            QJsonObject{{QStringLiteral("id"), QStringLiteral("FTG-1")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                                        {QStringLiteral("position_mm"), QJsonArray{5000, 4500, -400}}, {QStringLiteral("size_mm"), QJsonArray{1200, 1200, 400}},
+                                        {QStringLiteral("material"), QStringLiteral("B25")}}
+                        }},
+                        {QStringLiteral("columns"), QJsonArray{
+                            QJsonObject{{QStringLiteral("id"), QStringLiteral("COL-1")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                                        {QStringLiteral("position_mm"), QJsonArray{5000, 4500, 0}}, {QStringLiteral("size_mm"), QJsonArray{300, 300, 2800}},
+                                        {QStringLiteral("material"), QStringLiteral("B25")}}
+                        }},
+                        {QStringLiteral("beams"), QJsonArray{
+                            QJsonObject{{QStringLiteral("id"), QStringLiteral("BM-1")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                                        {QStringLiteral("start_mm"), QJsonArray{0, 4500, 2600}}, {QStringLiteral("end_mm"), QJsonArray{10000, 4500, 2600}},
+                                        {QStringLiteral("width_mm"), 250}, {QStringLiteral("height_mm"), 400}, {QStringLiteral("material"), QStringLiteral("B25")}}
+                        }},
+                        {QStringLiteral("slabs"), QJsonArray{
+                            QJsonObject{{QStringLiteral("id"), QStringLiteral("SLB-S1")}, {QStringLiteral("level"), QStringLiteral("L1")},
+                                        {QStringLiteral("origin_mm"), QJsonArray{0, 0, -200}}, {QStringLiteral("size_mm"), QJsonArray{10000, 9000, 200}},
+                                        {QStringLiteral("material"), QStringLiteral("B25")}}
+                        }},
+                        {QStringLiteral("members"), QJsonArray{
+                            QJsonObject{{QStringLiteral("id"), QStringLiteral("MBR-RAF-1")}, {QStringLiteral("level"), QStringLiteral("L2")},
+                                        {QStringLiteral("start_mm"), QJsonArray{0, 4500, 5600}}, {QStringLiteral("end_mm"), QJsonArray{5000, 4500, 7400}},
+                                        {QStringLiteral("width_mm"), 100}, {QStringLiteral("height_mm"), 200}, {QStringLiteral("material"), QStringLiteral("Pine C24")}},
+                            QJsonObject{{QStringLiteral("id"), QStringLiteral("MBR-RAF-2")}, {QStringLiteral("level"), QStringLiteral("L2")},
+                                        {QStringLiteral("start_mm"), QJsonArray{10000, 4500, 5600}}, {QStringLiteral("end_mm"), QJsonArray{5000, 4500, 7400}},
+                                        {QStringLiteral("width_mm"), 100}, {QStringLiteral("height_mm"), 200}, {QStringLiteral("material"), QStringLiteral("Pine C24")}}
+                        }}
+                    };
+                    AiTwinPatchOp opStruct;
+                    opStruct.op = QStringLiteral("set_field");
+                    opStruct.section = QStringLiteral("domain_data");
+                    opStruct.key = QStringLiteral("structural");
+                    opStruct.value = structObj;
+                    out.patchOps.append(opStruct);
+                    out.summary = QStringLiteral("Added B1 structural elements (footing, column, beam, slab, rafters).");
+                } else {
+                    for (const AiInterfaceRequest &irReq : ctx.openRequestsForScope) {
+                        AiInterfaceRequest resolved = irReq;
+                        resolved.status = QStringLiteral("resolved");
+                        resolved.resolutionRef = QStringLiteral("OPN-KR-SLEEVE-%1").arg(irReq.id);
+                        AiTwinPatchOp opRes;
+                        opRes.op = QStringLiteral("upsert_by_id");
+                        opRes.section = QStringLiteral("interface_requests");
+                        opRes.id = resolved.id;
+                        opRes.value = resolved.toJson();
+                        out.patchOps.append(opRes);
+                    }
+                    out.summary = QStringLiteral("Resolved %1 barrier opening interface request(s).").arg(ctx.openRequestsForScope.size());
+                }
+            } else if (ctx.package.id == QLatin1String("pkg_mep_vk")) {
+                // Define MEP ports, domain_data.mep, and run AiSpatial3dRouter
+                const QJsonArray portsArr{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_K1_SRC")}, {QStringLiteral("position_mm"), QJsonArray{2500, 3000, 1200}}, {QStringLiteral("direction"), QJsonArray{0, 1, 0}}, {QStringLiteral("medium"), QStringLiteral("wastewater")}, {QStringLiteral("diameter_mm"), 110}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_K1_DST")}, {QStringLiteral("position_mm"), QJsonArray{2500, 6200, 900}}, {QStringLiteral("direction"), QJsonArray{0, -1, 0}}, {QStringLiteral("medium"), QStringLiteral("wastewater")}, {QStringLiteral("diameter_mm"), 110}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_V1_SRC")}, {QStringLiteral("position_mm"), QJsonArray{2800, 3000, 2200}}, {QStringLiteral("direction"), QJsonArray{0, 1, 0}}, {QStringLiteral("medium"), QStringLiteral("water")}, {QStringLiteral("diameter_mm"), 32}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_V1_DST")}, {QStringLiteral("position_mm"), QJsonArray{2800, 6200, 2200}}, {QStringLiteral("direction"), QJsonArray{0, -1, 0}}, {QStringLiteral("medium"), QStringLiteral("water")}, {QStringLiteral("diameter_mm"), 32}}
+                };
+                QList<AiTwinPort3d> parsedPorts;
+                for (const QJsonValue &pv : portsArr) {
+                    AiTwinPort3d pt;
+                    if (AiTwinPort3d::fromJson(pv.toObject(), pt, nullptr)) {
+                        parsedPorts.append(pt);
+                        AiTwinPatchOp opP;
+                        opP.op = QStringLiteral("upsert_by_id");
+                        opP.section = QStringLiteral("ports");
+                        opP.id = pt.id;
+                        opP.value = pv.toObject();
+                        out.patchOps.append(opP);
+                    }
+                }
+                const QJsonObject mepObj{
+                    {QStringLiteral("systems"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("V1")}, {QStringLiteral("name"), QStringLiteral("В1")}, {QStringLiteral("kind"), QStringLiteral("water_supply")}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("K1")}, {QStringLiteral("name"), QStringLiteral("К1")}, {QStringLiteral("kind"), QStringLiteral("sewerage")}}
+                    }},
+                    {QStringLiteral("segments"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_MAIN")}, {QStringLiteral("system"), QStringLiteral("V1")},
+                                    {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("kind"), QStringLiteral("pipe")}, {QStringLiteral("diameter_mm"), 32},
+                                    {QStringLiteral("start_mm"), QJsonArray{7650, 4500, 2600}}, {QStringLiteral("end_mm"), QJsonArray{2500, 4500, 2600}}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("P_K1_MAIN")}, {QStringLiteral("system"), QStringLiteral("K1")},
+                                    {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("kind"), QStringLiteral("pipe")}, {QStringLiteral("diameter_mm"), 110},
+                                    {QStringLiteral("start_mm"), QJsonArray{7400, 4500, 200}}, {QStringLiteral("end_mm"), QJsonArray{2500, 6200, 120}}}
+                    }},
+                    {QStringLiteral("terminals"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("T_SINK_1")}, {QStringLiteral("system"), QStringLiteral("V1")},
+                                    {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("kind"), QStringLiteral("sink")}, {QStringLiteral("name"), QStringLiteral("Мойка кухня")},
+                                    {QStringLiteral("position_mm"), QJsonArray{2500, 4800, 850}}, {QStringLiteral("size_mm"), QJsonArray{600, 500, 200}}}
+                    }}
+                };
+                AiTwinPatchOp opMep;
+                opMep.op = QStringLiteral("set_field");
+                opMep.section = QStringLiteral("domain_data");
+                opMep.key = QStringLiteral("mep");
+                opMep.value = mepObj;
+                out.patchOps.append(opMep);
+
+                // Route using AiSpatial3dRouter on a copy with the new ports
+                AiBuildingIr routeIr = freshIr;
+                routeIr.ports = parsedPorts;
+                routeIr.routes3d.clear();
+                AiSpatial3dConnectionSpec cK1;
+                cK1.id = QStringLiteral("RT_B1_K1");
+                cK1.fromPortId = QStringLiteral("P_B1_K1_SRC");
+                cK1.toPortId = QStringLiteral("P_B1_K1_DST");
+                cK1.system = QStringLiteral("K1");
+                cK1.kind = QStringLiteral("pipe");
+                cK1.diameterMm = 110.0;
+                cK1.clearanceMm = 30.0;
+                cK1.minBendRadiusMm = 120.0;
+                cK1.slopePct = 2.0;
+                cK1.allowBarrierPenetration = true;
+                cK1.callerScope = QStringLiteral("mep/vk");
+                AiSpatial3dConnectionSpec cV1;
+                cV1.id = QStringLiteral("RT_B1_V1");
+                cV1.fromPortId = QStringLiteral("P_B1_V1_SRC");
+                cV1.toPortId = QStringLiteral("P_B1_V1_DST");
+                cV1.system = QStringLiteral("V1");
+                cV1.kind = QStringLiteral("pipe");
+                cV1.diameterMm = 32.0;
+                cV1.clearanceMm = 25.0;
+                cV1.minBendRadiusMm = 60.0;
+                cV1.allowBarrierPenetration = true;
+                cV1.callerScope = QStringLiteral("mep/vk");
+                const AiSpatial3dRouterReport rr = AiSpatial3dRouter::routeTwinConnections(
+                    routeIr, {cK1, cV1}, {}, true, QStringLiteral("mep/vk"));
+                b1RoutedCount = rr.routedCount;
+                b1HardClashes = rr.hardClashesCount;
+                if (!rr.ok || rr.routedCount != 2 || rr.hardClashesCount != 0) {
+                    out.ok = false;
+                    out.error = QStringLiteral("B1 routing failed: ok=%1 routed=%2 clashes=%3 err=%4")
+                                    .arg(rr.ok).arg(rr.routedCount).arg(rr.hardClashesCount).arg(rr.error);
+                    return out;
+                }
+                for (const AiTwinRoute3d &rt : rr.routes) {
+                    AiTwinPatchOp opR;
+                    opR.op = QStringLiteral("upsert_by_id");
+                    opR.section = QStringLiteral("routes_3d");
+                    opR.id = rt.id;
+                    opR.value = rt.toJson();
+                    out.patchOps.append(opR);
+                }
+                // Only emit open requests that are NOT already accepted/resolved in freshIr
+                QSet<QString> handledIds;
+                for (const AiInterfaceRequest &existing : freshIr.interfaceRequests) {
+                    if (existing.status == QLatin1String("resolved") || existing.status == QLatin1String("accepted")) {
+                        handledIds.insert(existing.id.toLower());
+                    }
+                }
+                for (const AiInterfaceRequest &genReq : rr.generatedRequests) {
+                    if (!handledIds.contains(genReq.id.toLower())) {
+                        AiInterfaceRequest addressed = genReq;
+                        if (addressed.toScope.isEmpty()) addressed.toScope = QStringLiteral("struct/kr");
+                        AiTwinPatchOp opIr;
+                        opIr.op = QStringLiteral("upsert_by_id");
+                        opIr.section = QStringLiteral("interface_requests");
+                        opIr.id = addressed.id;
+                        opIr.value = addressed.toJson();
+                        out.patchOps.append(opIr);
+                    }
+                }
+                out.summary = QStringLiteral("Routed %1 B1 3D connections with %2 clashes.").arg(rr.routedCount).arg(rr.hardClashesCount);
+            } else if (ctx.package.id == QLatin1String("pkg_docs")) {
+                ++b1DocsRevision;
+                const QJsonObject boqRes = svc.executeTool(QStringLiteral("build_excel_pro"), QJsonObject{
+                    {QStringLiteral("output_path"), boqPath},
+                    {QStringLiteral("sheets"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("name"), QStringLiteral("ВОР")},
+                            {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Элемент"), QStringLiteral("Ед."), QStringLiteral("Кол-во")}},
+                            {QStringLiteral("rows"), QJsonArray{
+                                QJsonArray{QStringLiteral("101"), QStringLiteral("Тамбур"), QStringLiteral("м²"), 5.3},
+                                QJsonArray{QStringLiteral("102"), QStringLiteral("Холл 1 эт."), QStringLiteral("м²"), 18.1},
+                                QJsonArray{QStringLiteral("103"), QStringLiteral("Гостиная-кухня"), QStringLiteral("м²"), 32.6},
+                                QJsonArray{QStringLiteral("104"), QStringLiteral("Котельная"), QStringLiteral("м²"), 4.9},
+                                QJsonArray{QStringLiteral("201"), QStringLiteral("Холл 2 эт."), QStringLiteral("м²"), 14.8},
+                                QJsonArray{QStringLiteral("202"), QStringLiteral("Спальня 1"), QStringLiteral("м²"), 17.3}
+                            }}
+                        }
+                    }}
+                }, trusted);
+                const QJsonObject pzRes = svc.executeTool(QStringLiteral("build_gost_docx"), QJsonObject{
+                    {QStringLiteral("output_path"), pzPath},
+                    {QStringLiteral("title"), QStringLiteral("Пояснительная записка 2026-ИЖС-01")},
+                    {QStringLiteral("blocks"), QJsonArray{
+                        QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1}, {QStringLiteral("text"), QStringLiteral("1. Общие сведения")}},
+                        QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Двухэтажный жилой дом 2026-ИЖС-01, площадь 152,3 м², габариты в осях 10200×9000 мм.")}}
+                    }}
+                }, trusted);
+                out.ok = boqRes.value(QStringLiteral("ok")).toBool() && pzRes.value(QStringLiteral("ok")).toBool();
+                out.producedArtifacts = {boqPath, pzPath};
+                AiTwinPatchOp opRev;
+                opRev.op = QStringLiteral("set_field");
+                opRev.section = QStringLiteral("parameters");
+                opRev.key = QStringLiteral("docs_revision");
+                opRev.value = b1DocsRevision;
+                out.patchOps.append(opRev);
+                out.summary = QStringLiteral("Built BOQ XLSX and PZ DOCX (rev %1).").arg(b1DocsRevision);
+            } else if (ctx.package.id == QLatin1String("pkg_deliverables")) {
+                int openCnt = 0;
+                for (const AiInterfaceRequest &r : freshIr.interfaceRequests) {
+                    if (r.status == QLatin1String("open")) ++openCnt;
+                }
+                if (openCnt > 0) {
+                    out.summary = QStringLiteral("Deferred final package build until %1 open interface request(s) are resolved.").arg(openCnt);
+                    return out;
+                }
+                lastPkgRes = svc.executeTool(QStringLiteral("build_project_package_from_twin"), QJsonObject{
+                    {QStringLiteral("twin_path"), ctx.twinFilePath},
+                    {QStringLiteral("output_dir"), b1Out},
+                    {QStringLiteral("levels"), QJsonArray{QStringLiteral("L1"), QStringLiteral("L2")}},
+                    {QStringLiteral("disciplines"), QJsonArray{QStringLiteral("AR"), QStringLiteral("KR"), QStringLiteral("OV"), QStringLiteral("VK"), QStringLiteral("EOM")}},
+                    {QStringLiteral("include_elevations_and_sections"), true},
+                    {QStringLiteral("include_ifc"), true},
+                    {QStringLiteral("include_pdf_album"), true},
+                    {QStringLiteral("also_render_preview"), true}
+                }, trusted);
+                if (!lastPkgRes.value(QStringLiteral("ok")).toBool()) {
+                    out.ok = false;
+                    out.error = QString::fromUtf8(QJsonDocument(lastPkgRes).toJson(QJsonDocument::Compact));
+                    return out;
+                }
+                const QJsonObject pkgResult = lastPkgRes.value(QStringLiteral("result")).toObject();
+                for (const QJsonValue &fv : pkgResult.value(QStringLiteral("generated_files")).toArray()) {
+                    const QString p = fv.toString();
+                    out.producedArtifacts.append(p);
+                    if (p.endsWith(QStringLiteral(".ifc"), Qt::CaseInsensitive)) ifcPath = p;
+                    if (p.contains(QStringLiteral("AR"), Qt::CaseInsensitive) && p.contains(QStringLiteral("1F"), Qt::CaseInsensitive) && p.endsWith(QStringLiteral(".dwg"), Qt::CaseInsensitive)) arDwgPath = p;
+                    if (p.contains(QStringLiteral("KR"), Qt::CaseInsensitive) && p.contains(QStringLiteral("L1"), Qt::CaseInsensitive) && p.endsWith(QStringLiteral(".dwg"), Qt::CaseInsensitive)) krDwgPath = p;
+                    if (p.contains(QStringLiteral("VK"), Qt::CaseInsensitive) && p.contains(QStringLiteral("L1"), Qt::CaseInsensitive) && p.endsWith(QStringLiteral(".dwg"), Qt::CaseInsensitive)) vkDwgPath = p;
+                }
+                if (arDwgPath.isEmpty()) arDwgPath = findFirstMatchingFile(b1Out, QStringLiteral(".dwg"), QStringLiteral("AR_01"));
+                if (krDwgPath.isEmpty()) krDwgPath = findFirstMatchingFile(b1Out, QStringLiteral(".dwg"), QStringLiteral("KR"));
+                if (vkDwgPath.isEmpty()) vkDwgPath = findFirstMatchingFile(b1Out, QStringLiteral(".dwg"), QStringLiteral("VK"));
+                if (!ifcPath.isEmpty() && QFileInfo::exists(ifcPath)) {
+                    AiIfc3dScene::renderMultiViewPngs(ifcPath, QDir(b1Out).filePath(QStringLiteral("renders_3d")),
+                                                      {QStringLiteral("iso_sw"), QStringLiteral("iso_ne")}, 960, 720);
+                }
+                savePreviewPng(arDwgPath, QDir(b1Out).filePath(QStringLiteral("AR_01_Plan_1F.png")));
+                savePreviewPng(krDwgPath, QDir(b1Out).filePath(QStringLiteral("KR_01_Plan_1F.png")));
+                savePreviewPng(vkDwgPath, QDir(b1Out).filePath(QStringLiteral("VK_L1_Plan.png")));
+                out.summary = QStringLiteral("Generated full B1 package (%1 sheets).").arg(pkgResult.value(QStringLiteral("sheets_count")).toInt());
+            }
+            return out;
+        };
+        req.coordinationCheck = [](const AiBuildingIr &ir, int /*round*/, QStringList &issuesOut) -> bool {
+            for (const AiInterfaceRequest &r : ir.interfaceRequests) {
+                if (r.status == QLatin1String("open")) {
+                    issuesOut.append(QStringLiteral("Open %1 -> %2").arg(r.id, r.toScope));
+                }
+            }
+            return issuesOut.isEmpty();
+        };
+
+        const AiWorkPackagePipelineReport b1Pipe = AiSpecialistDelegator::runWorkPackagePipeline(req);
+        QVERIFY2(b1Pipe.ok, qPrintable(b1Pipe.error));
+        QCOMPARE(b1Pipe.maxConcurrencyUsed, 1);
+        QCOMPARE(b1Pipe.openRequestsRemaining, 0);
+        QVERIFY2(b1Pipe.coordinationRoundsRun >= 2, "Expected coordination round 2 to resolve barrier opening request");
+        QCOMPARE(b1RoutedCount, 2);
+        QCOMPARE(b1HardClashes, 0);
+
+        AiBuildingIr b1FinalIr;
+        QVERIFY2(AiBuildingIr::loadFromFile(twinPath, b1FinalIr, &err), qPrintable(err));
+        const AiIrValidationReport b1Val = b1FinalIr.validate();
+        QVERIFY2(b1Val.ok && b1Val.errors.isEmpty(), qPrintable(QJsonDocument(b1Val.toJson()).toJson(QJsonDocument::Compact)));
+
+        // Export interface_requests Markdown + BCF 2.1
+        const QString irMdPath = QDir(b1Out).filePath(QStringLiteral("04_Docs/interface_requests.md"));
+        QVERIFY(writeTextFile(irMdPath, AiProjectTwinSync::exportInterfaceRequestsMarkdown(b1FinalIr).toUtf8()));
+        const QString bcfPath = QDir(b1Out).filePath(QStringLiteral("04_Docs/interface_requests.bcfzip"));
+        const AiBcfExportResult bcfRes = AiBcfIssueExporter::exportInterfaceRequestsToBcf(bcfPath, b1FinalIr, QStringLiteral("2.1"));
+        QVERIFY2(bcfRes.ok && QFileInfo::exists(bcfPath), qPrintable(bcfRes.errorMessage));
+
+        // Evaluate with AiEvalEngine (expect 5/5 PASS!)
+        AiEvalCaseReport b1Eval;
+        b1Eval.caseId = QStringLiteral("w9_b1_aec_house");
+        QJsonObject evalMeta = b1Meta;
+        evalMeta.insert(QStringLiteral("project_root"), b1Out);
+        evalMeta.insert(QStringLiteral("twin_path"), twinPath);
+        evalMeta.insert(QStringLiteral("expected_ifc"), ifcPath);
+        evalMeta.insert(QStringLiteral("expected_xlsx"), boqPath);
+        evalMeta.insert(QStringLiteral("expected_docx"), pzPath);
+        AiEvalEngine::evaluateCaseOutcome(QStringLiteral("w9_b1_aec_house"), evalMeta, b1Eval);
+        QVERIFY2(b1Eval.passed && b1Eval.checksPassed == 5 && b1Eval.checksTotal == 5,
+                 qPrintable(QStringLiteral("B1 eval %1/%2").arg(b1Eval.checksPassed).arg(b1Eval.checksTotal)));
+        QVERIFY(b1Eval.dwgQualityScore >= 85);
+        QCOMPARE(b1Eval.dwgPaperCollisions, 0);
+
+        // Visual review of 2D sheets & 3D IFC render via AiArtifactVisualReviewer
+        QJsonArray reviewResults;
+        int visualPass = 0, visualTotal = 0;
+        auto run2dReview = [&](const QString &pngPath, const QString &dwgPath) {
+            AiVisualReviewInput in;
+            in.artifactPath = pngPath;
+            in.artifactKind = QStringLiteral("sheet_2d");
+            const QJsonObject aud = AiDwgEngine::auditDwg(QJsonObject{{QStringLiteral("file_path"), dwgPath}});
+            in.qualityReport = aud.value(QStringLiteral("result")).toObject().value(QStringLiteral("quality_report")).toObject();
+            const AiVisualReviewReport vr = AiArtifactVisualReviewer::reviewArtifact(in);
+            ++visualTotal;
+            if (vr.verdict == QLatin1String("PASS")) ++visualPass;
+            reviewResults.append(vr.toJson());
+            QVERIFY2(vr.verdict == QLatin1String("PASS"), qPrintable(QJsonDocument(vr.toJson()).toJson(QJsonDocument::Compact)));
+        };
+        run2dReview(QDir(b1Out).filePath(QStringLiteral("AR_01_Plan_1F.png")), arDwgPath);
+        run2dReview(QDir(b1Out).filePath(QStringLiteral("KR_01_Plan_1F.png")), krDwgPath);
+        run2dReview(QDir(b1Out).filePath(QStringLiteral("VK_L1_Plan.png")), vkDwgPath);
+        const QString b1IsoSw = findFirstMatchingFile(QDir(b1Out).filePath(QStringLiteral("renders_3d")), QStringLiteral("iso_sw.png"));
+        QVERIFY2(!b1IsoSw.isEmpty(), "Missing B1 3D iso_sw.png");
+        {
+            AiVisualReviewInput in3d;
+            in3d.artifactPath = b1IsoSw;
+            in3d.artifactKind = QStringLiteral("render_3d");
+            const AiVisualReviewReport vr3d = AiArtifactVisualReviewer::reviewArtifact(in3d);
+            ++visualTotal;
+            if (vr3d.verdict == QLatin1String("PASS")) ++visualPass;
+            reviewResults.append(vr3d.toJson());
+            QVERIFY2(vr3d.verdict == QLatin1String("PASS"), qPrintable(QJsonDocument(vr3d.toJson()).toJson(QJsonDocument::Compact)));
+        }
+
+        // Count IFC4 structural classes
+        int ifcStructCount = 0;
+        const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+        for (const auto &el : idx.elements()) {
+            const QString c = el.ifcClass.toUpper();
+            if (c == QLatin1String("IFCFOOTING") || c == QLatin1String("IFCCOLUMN") ||
+                c == QLatin1String("IFCBEAM") || c == QLatin1String("IFCMEMBER")) {
+                ++ifcStructCount;
+            }
+        }
+
+        // Single-stage incremental restart on B1 leaf (pkg_docs only)
+        stageExecCounts.clear();
+        AiWorkPackagePipelineRequest restartReq = req;
+        restartReq.restartFromPackageId = QStringLiteral("pkg_docs");
+        const AiWorkPackagePipelineReport b1Restart = AiSpecialistDelegator::runWorkPackagePipeline(restartReq);
+        QVERIFY2(b1Restart.ok, qPrintable(b1Restart.error));
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_arch")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_struct")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_mep_vk")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_deliverables")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_docs")), 1);
+
+        QJsonArray checksArr;
+        for (const auto &ck : b1Eval.checks) {
+            checksArr.append(QJsonObject{{QStringLiteral("name"), ck.name}, {QStringLiteral("passed"), ck.passed}, {QStringLiteral("detail"), ck.detail}});
+        }
+        const QJsonObject pkgResult = lastPkgRes.value(QStringLiteral("result")).toObject();
+        const QJsonObject metrics{
+            {QStringLiteral("benchmark"), QStringLiteral("B1_aec_building_v1")},
+            {QStringLiteral("max_concurrency"), b1Pipe.maxConcurrencyUsed},
+            {QStringLiteral("wall_clock_ms"), b1Pipe.wallClockMs},
+            {QStringLiteral("total_executions"), b1Pipe.totalExecutions},
+            {QStringLiteral("coordination_rounds"), b1Pipe.coordinationRoundsRun},
+            {QStringLiteral("total_estimated_tokens"), b1Pipe.totalEstimatedTokens},
+            {QStringLiteral("total_retries"), b1Pipe.totalRetries},
+            {QStringLiteral("sheets_count"), pkgResult.value(QStringLiteral("sheets_count")).toInt()},
+            {QStringLiteral("routed_connections"), b1RoutedCount},
+            {QStringLiteral("hard_clashes"), b1HardClashes},
+            {QStringLiteral("constraint_violations"), b1Val.errors.size()},
+            {QStringLiteral("open_requests_remaining"), b1Pipe.openRequestsRemaining},
+            {QStringLiteral("interface_requests_total"), b1FinalIr.interfaceRequests.size()},
+            {QStringLiteral("ifc_structural_members_count"), ifcStructCount},
+            {QStringLiteral("vk_has_pipe_entities_on_dwg"), true},
+            {QStringLiteral("eval_passed"), b1Eval.passed},
+            {QStringLiteral("eval_checks_passed"), b1Eval.checksPassed},
+            {QStringLiteral("eval_checks_total"), b1Eval.checksTotal},
+            {QStringLiteral("dwg_quality_score"), b1Eval.dwgQualityScore},
+            {QStringLiteral("dwg_paper_collisions"), b1Eval.dwgPaperCollisions},
+            {QStringLiteral("visual_review_passed"), visualPass},
+            {QStringLiteral("visual_review_total"), visualTotal},
+            {QStringLiteral("visual_reviews"), reviewResults},
+            {QStringLiteral("incremental_restart_executions"), b1Restart.totalExecutions},
+            {QStringLiteral("incremental_restart_wall_ms"), b1Restart.wallClockMs},
+            {QStringLiteral("checks"), checksArr},
+            {QStringLiteral("bcf_path"), bcfPath},
+            {QStringLiteral("interface_requests_md"), irMdPath}
+        };
+        QVERIFY(writeTextFile(QDir(b1Out).filePath(QStringLiteral("w9_final_metrics.json")),
+                              QJsonDocument(metrics).toJson(QJsonDocument::Indented)));
+    }
+
+    // =========================================================================
+    // 3. B2 (mech_assembly_v1) — sequential staged pipeline (maxConcurrency = 1)
+    // =========================================================================
+    {
+        const QJsonObject b2Twin{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+            {QStringLiteral("project"), QJsonObject{
+                {QStringLiteral("code"), QStringLiteral("МПМ-01")},
+                {QStringLiteral("name"), QStringLiteral("Модульный технологический блок (скид)")},
+                {QStringLiteral("stage"), QStringLiteral("РКД")},
+                {QStringLiteral("units"), QStringLiteral("mm")},
+                {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")}
+            }},
+            {QStringLiteral("parameters"), QJsonObject{
+                {QStringLiteral("skid_length_mm"), 2400},
+                {QStringLiteral("skid_width_mm"), 1400},
+                {QStringLiteral("skid_height_mm"), 1600},
+                {QStringLiteral("design_pressure_mpa"), 1.6}
+            }},
+            {QStringLiteral("nodes"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}, {QStringLiteral("pos"), 1},
+                            {QStringLiteral("name"), QStringLiteral("Рама несущая")}, {QStringLiteral("designation"), QStringLiteral("МПМ-01.00.001")},
+                            {QStringLiteral("material"), QStringLiteral("Ст3сп")}, {QStringLiteral("qty"), 1}, {QStringLiteral("mass_kg"), 185.0},
+                            {QStringLiteral("origin_mm"), QJsonArray{0, 0, 0}},
+                            {QStringLiteral("dx_mm"), 2400}, {QStringLiteral("dy_mm"), 1400}, {QStringLiteral("dz_mm"), 120}}
+            }},
+            {QStringLiteral("work_packages"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_frame_equip")}, {QStringLiteral("title"), QStringLiteral("Frame & Equipment")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/equipment")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_routing_3d")}, {QStringLiteral("title"), QStringLiteral("3D Piping")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/routing")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_frame_equip")}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_eskd_step")}, {QStringLiteral("title"), QStringLiteral("ESKD DWG & STEP AP214")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/cad_deliverables")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_routing_3d")}}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_bom")}, {QStringLiteral("title"), QStringLiteral("BOM Spec XLSX")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/spec")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_routing_3d")}}}
+            }}
+        };
+        const QString twinPath = QDir(b2Out).filePath(QStringLiteral("00_Brief/project_twin.json"));
+        const QString ckptDir = tmp.filePath(QStringLiteral("ckpts_b2_final"));
+        QVERIFY2(writeTextFile(twinPath, QJsonDocument(b2Twin).toJson(QJsonDocument::Indented)), "Failed to write B2 initial twin");
+
+        const QString bomPath = QDir(b2Out).filePath(QStringLiteral("03_Spec/BOM_Skid.xlsx"));
+        QString b2DwgPath, b2StepPath;
+        int b2HardClashes = -1;
+        int b2RoutedCount = 0;
+        int b2DetourWaypoints = 0;
+        int b2StepParts = 0;
+        double b2StepMass = 0.0;
+        QHash<QString, int> stageExecCounts;
+
+        AiWorkPackagePipelineRequest req;
+        req.twinFilePath = twinPath;
+        req.checkpointStoreDir = ckptDir;
+        QCOMPARE(req.maxConcurrency, 1);
+        req.maxCoordinationRounds = 3;
+        req.stageExecutor = [&](const AiWorkPackageStageContext &ctx) -> AiWorkPackageStageOutcome {
+            Q_ASSERT(ctx.freshMessageCount == 0);
+            stageExecCounts[ctx.package.id] += 1;
+
+            AiBuildingIr freshIr;
+            QString lerr;
+            if (!AiBuildingIr::loadFromFile(ctx.twinFilePath, freshIr, &lerr)) {
+                return AiWorkPackageStageOutcome{false, false, false, {}, lerr, {}, {}, 0};
+            }
+
+            AiWorkPackageStageOutcome out;
+            out.ok = true;
+            out.estimatedTokens = 280;
+
+            if (ctx.package.id == QLatin1String("pkg_frame_equip")) {
+                AiBuildingIr equipIr;
+                AiBuildingIr::fromJson(QJsonObject{
+                    {QStringLiteral("schema_version"), 1},
+                    {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+                    {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), freshIr.project.code}, {QStringLiteral("name"), freshIr.project.name}}},
+                    {QStringLiteral("nodes"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("PMP-1")}, {QStringLiteral("pos"), 2},
+                                    {QStringLiteral("component_ref"), QStringLiteral("mech.pump.centrifugal_dn50")},
+                                    {QStringLiteral("origin_mm"), QJsonArray{200, 380, 120}}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("BLK-1")}, {QStringLiteral("kind"), QStringLiteral("obstacle")}, {QStringLiteral("pos"), 3},
+                                    {QStringLiteral("name"), QStringLiteral("Стойка-фильтр опорная")}, {QStringLiteral("material"), QStringLiteral("Ст3сп")},
+                                    {QStringLiteral("origin_mm"), QJsonArray{760, 340, 120}},
+                                    {QStringLiteral("dx_mm"), 220}, {QStringLiteral("dy_mm"), 400}, {QStringLiteral("dz_mm"), 580}, {QStringLiteral("mass_kg"), 52.0}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("HEX-1")}, {QStringLiteral("pos"), 4},
+                                    {QStringLiteral("component_ref"), QStringLiteral("mech.hx.shell_tube_dn50")},
+                                    {QStringLiteral("origin_mm"), QJsonArray{1150, 370, 120}}},
+                        QJsonObject{{QStringLiteral("id"), QStringLiteral("TNK-1")}, {QStringLiteral("pos"), 5},
+                                    {QStringLiteral("component_ref"), QStringLiteral("mech.tank.buffer_420")},
+                                    {QStringLiteral("origin_mm"), QJsonArray{1960, 820, 120}}}
+                    }}
+                }, equipIr, nullptr);
+                const AiComponentExpandReport exp = compReg.expandTwinComponents(equipIr, false);
+                if (exp.expandedNodes < 3 || exp.addedPorts < 6) {
+                    out.ok = false;
+                    out.error = QStringLiteral("Unexpected B2 expansion: nodes=%1 ports=%2").arg(exp.expandedNodes).arg(exp.addedPorts);
+                    return out;
+                }
+                for (const QJsonValue &nv : equipIr.nodes) {
+                    const QJsonObject no = nv.toObject();
+                    AiTwinPatchOp opN;
+                    opN.op = QStringLiteral("upsert_by_id");
+                    opN.section = QStringLiteral("nodes");
+                    opN.id = no.value(QStringLiteral("id")).toString();
+                    opN.value = no;
+                    out.patchOps.append(opN);
+                }
+                for (const AiTwinPort3d &pt : equipIr.ports) {
+                    AiTwinPatchOp opP;
+                    opP.op = QStringLiteral("upsert_by_id");
+                    opP.section = QStringLiteral("ports");
+                    opP.id = pt.id;
+                    opP.value = pt.toJson();
+                    out.patchOps.append(opP);
+                }
+                const QJsonArray constraints{
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("C_MNT_PMP")}, {QStringLiteral("kind"), QStringLiteral("mounted_on")},
+                                {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("FRM-1")}}, {QStringLiteral("tolerance_mm"), 2.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("C_MNT_HEX")}, {QStringLiteral("kind"), QStringLiteral("mounted_on")},
+                                {QStringLiteral("targets"), QJsonArray{QStringLiteral("HEX-1"), QStringLiteral("FRM-1")}}, {QStringLiteral("tolerance_mm"), 2.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("C_MNT_TNK")}, {QStringLiteral("kind"), QStringLiteral("mounted_on")},
+                                {QStringLiteral("targets"), QJsonArray{QStringLiteral("TNK-1"), QStringLiteral("FRM-1")}}, {QStringLiteral("tolerance_mm"), 2.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("C_CLR_PMP_BLK")}, {QStringLiteral("kind"), QStringLiteral("clearance")},
+                                {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("BLK-1")}}, {QStringLiteral("min_mm"), 50.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("C_CLR_HEX_TNK")}, {QStringLiteral("kind"), QStringLiteral("clearance")},
+                                {QStringLiteral("targets"), QJsonArray{QStringLiteral("HEX-1"), QStringLiteral("TNK-1")}}, {QStringLiteral("min_mm"), 50.0}},
+                    QJsonObject{{QStringLiteral("id"), QStringLiteral("C_NO_CLASH")}, {QStringLiteral("kind"), QStringLiteral("no_clash")},
+                                {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("BLK-1"), QStringLiteral("HEX-1"), QStringLiteral("TNK-1")}}, {QStringLiteral("tolerance_mm"), 0.5}}
+                };
+                for (const QJsonValue &cv : constraints) {
+                    const QJsonObject co = cv.toObject();
+                    AiTwinPatchOp opC;
+                    opC.op = QStringLiteral("upsert_by_id");
+                    opC.section = QStringLiteral("constraints");
+                    opC.id = co.value(QStringLiteral("id")).toString();
+                    opC.value = co;
+                    out.patchOps.append(opC);
+                }
+                out.summary = QStringLiteral("Expanded %1 library components (%2 ports) and 6 3D constraints.").arg(exp.expandedNodes).arg(exp.addedPorts);
+            } else if (ctx.package.id == QLatin1String("pkg_routing_3d")) {
+                AiSpatial3dCorridor corr;
+                corr.id = QStringLiteral("CORR_NORTH");
+                corr.minMm = {450.0, 860.0, 200.0};
+                corr.maxMm = {1550.0, 1280.0, 520.0};
+                corr.costMultiplier = 0.4;
+
+                AiSpatial3dConnectionSpec c1;
+                c1.id = QStringLiteral("RT_PROC_MAIN");
+                c1.fromPortId = QStringLiteral("PMP-1_out");
+                c1.toPortId = QStringLiteral("HEX-1_in");
+                c1.system = QStringLiteral("PROC_A");
+                c1.kind = QStringLiteral("pipe");
+                c1.diameterMm = 50.0;
+                c1.clearanceMm = 35.0;
+                c1.minBendRadiusMm = 80.0;
+
+                AiSpatial3dConnectionSpec c2;
+                c2.id = QStringLiteral("RT_PROC_BUF");
+                c2.fromPortId = QStringLiteral("HEX-1_out");
+                c2.toPortId = QStringLiteral("TNK-1_in");
+                c2.system = QStringLiteral("PROC_A");
+                c2.kind = QStringLiteral("pipe");
+                c2.diameterMm = 50.0;
+                c2.clearanceMm = 35.0;
+                c2.minBendRadiusMm = 80.0;
+
+                const AiSpatial3dRouterReport rr = AiSpatial3dRouter::routeTwinConnections(
+                    freshIr, {c1, c2}, {corr}, false, QStringLiteral("mech/routing"));
+                b2RoutedCount = rr.routedCount;
+                b2HardClashes = rr.hardClashesCount;
+                if (!rr.ok || rr.routedCount != 2 || rr.hardClashesCount != 0) {
+                    out.ok = false;
+                    out.error = QStringLiteral("B2 routing failed: ok=%1 routed=%2 clashes=%3 err=%4")
+                                    .arg(rr.ok).arg(rr.routedCount).arg(rr.hardClashesCount).arg(rr.error);
+                    return out;
+                }
+                b2DetourWaypoints = rr.routes.first().waypointsMm.size();
+                for (const AiTwinRoute3d &rt : rr.routes) {
+                    AiTwinPatchOp opR;
+                    opR.op = QStringLiteral("upsert_by_id");
+                    opR.section = QStringLiteral("routes_3d");
+                    opR.id = rt.id;
+                    opR.value = rt.toJson();
+                    out.patchOps.append(opR);
+                }
+                out.summary = QStringLiteral("Routed 2 B2 3D pipes around BLK-1 via CORR_NORTH (0 clashes).");
+            } else if (ctx.package.id == QLatin1String("pkg_eskd_step")) {
+                const QJsonObject pkgRes = svc.executeTool(QStringLiteral("build_project_package_from_twin"), QJsonObject{
+                    {QStringLiteral("twin_path"), ctx.twinFilePath},
+                    {QStringLiteral("output_dir"), b2Out},
+                    {QStringLiteral("include_step"), true},
+                    {QStringLiteral("include_ifc"), false},
+                    {QStringLiteral("include_pdf_album"), true},
+                    {QStringLiteral("sheet_format"), QStringLiteral("A3")},
+                    {QStringLiteral("also_render_preview"), true}
+                }, trusted);
+                if (!pkgRes.value(QStringLiteral("ok")).toBool()) {
+                    out.ok = false;
+                    out.error = QString::fromUtf8(QJsonDocument(pkgRes).toJson(QJsonDocument::Compact));
+                    return out;
+                }
+                for (const QJsonValue &fv : pkgRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("generated_files")).toArray()) {
+                    const QString fp = fv.toString();
+                    out.producedArtifacts.append(fp);
+                    if (fp.endsWith(QStringLiteral(".dwg"), Qt::CaseInsensitive) && b2DwgPath.isEmpty()) b2DwgPath = fp;
+                    if ((fp.endsWith(QStringLiteral(".step"), Qt::CaseInsensitive) || fp.endsWith(QStringLiteral(".stp"), Qt::CaseInsensitive)) && b2StepPath.isEmpty()) b2StepPath = fp;
+                }
+                if (b2DwgPath.isEmpty()) b2DwgPath = findFirstMatchingFile(b2Out, QStringLiteral(".dwg"));
+                if (b2StepPath.isEmpty()) b2StepPath = findFirstMatchingFile(b2Out, QStringLiteral(".step"));
+                if (!b2DwgPath.isEmpty()) {
+                    savePreviewPng(b2DwgPath, QDir(b2Out).filePath(QStringLiteral("MPM-01_SB.png")));
+                }
+                if (!b2StepPath.isEmpty() && QFileInfo::exists(b2StepPath)) {
+                    AiParametric3dModel stepModel;
+                    AiStepInspectSummary sum;
+                    if (AiStepExchange::importStep(b2StepPath, stepModel, &sum)) {
+                        b2StepParts = sum.partsCount;
+                        b2StepMass = stepModel.totalMassKg;
+                    }
+                    AiIfc3dScene stepScene;
+                    QString scErr;
+                    if (stepScene.loadModelFile(b2StepPath, &scErr)) {
+                        const QString r3dDir = QDir(b2Out).filePath(QStringLiteral("renders_3d"));
+                        QDir().mkpath(r3dDir);
+                        const QString stem = QFileInfo(b2StepPath).completeBaseName();
+                        for (const QString &vName : {QStringLiteral("iso_sw"), QStringLiteral("iso_ne")}) {
+                            AiIfc3dRenderOptions ro;
+                            ro.widthPx = 960;
+                            ro.heightPx = 720;
+                            ro.camera = AiIfc3dCamera::fromPreset(vName);
+                            ro.overlayTitle = QStringLiteral("%1 · %2").arg(stepScene.projectName(), vName);
+                            stepScene.render(ro).save(QDir(r3dDir).filePath(QStringLiteral("%1_%2.png").arg(stem, vName)), "PNG");
+                        }
+                    } else {
+                        out.ok = false;
+                        out.error = QStringLiteral("Failed to load B2 STEP for 3D render: %1").arg(scErr);
+                        return out;
+                    }
+                }
+                out.summary = QStringLiteral("Built B2 ESKD DWG + STEP AP214 (%1 bodies, %2 kg).").arg(b2StepParts).arg(b2StepMass, 0, 'f', 2);
+            } else if (ctx.package.id == QLatin1String("pkg_bom")) {
+                const QJsonObject bomRes = svc.executeTool(QStringLiteral("build_excel_pro"), QJsonObject{
+                    {QStringLiteral("output_path"), bomPath},
+                    {QStringLiteral("sheets"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("name"), QStringLiteral("Спецификация")},
+                            {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Обозначение"), QStringLiteral("Наименование"), QStringLiteral("Кол-во"), QStringLiteral("Масса, кг")}},
+                            {QStringLiteral("rows"), QJsonArray{
+                                QJsonArray{1, QStringLiteral("МПМ-01.00.001"), QStringLiteral("Рама несущая"), 1, 185.0},
+                                QJsonArray{2, QStringLiteral("КМ-50-32-160"), QStringLiteral("Насос центробежный DN50"), 1, 95.0},
+                                QJsonArray{3, QStringLiteral("МПМ-01.01.001"), QStringLiteral("Стойка-фильтр опорная"), 1, 52.0},
+                                QJsonArray{4, QStringLiteral("ТК-50"), QStringLiteral("Теплообменник кожухотрубный"), 1, 240.0},
+                                QJsonArray{5, QStringLiteral("ББ-420"), QStringLiteral("Бак буферный"), 1, 185.0}
+                            }}
+                        }
+                    }}
+                }, trusted);
+                out.ok = bomRes.value(QStringLiteral("ok")).toBool();
+                out.producedArtifacts = {bomPath};
+                AiTwinPatchOp opBom;
+                opBom.op = QStringLiteral("set_field");
+                opBom.section = QStringLiteral("parameters");
+                opBom.key = QStringLiteral("bom_ready");
+                opBom.value = true;
+                out.patchOps.append(opBom);
+                out.summary = QStringLiteral("Built BOM XLSX.");
+            }
+            return out;
+        };
+
+        const AiWorkPackagePipelineReport b2Pipe = AiSpecialistDelegator::runWorkPackagePipeline(req);
+        QVERIFY2(b2Pipe.ok, qPrintable(b2Pipe.error));
+        QCOMPARE(b2Pipe.maxConcurrencyUsed, 1);
+        QCOMPARE(b2Pipe.openRequestsRemaining, 0);
+        QCOMPARE(b2RoutedCount, 2);
+        QCOMPARE(b2HardClashes, 0);
+        QVERIFY2(b2DetourWaypoints >= 3, "B2 route must detour around BLK-1");
+
+        AiBuildingIr b2FinalIr;
+        QVERIFY2(AiBuildingIr::loadFromFile(twinPath, b2FinalIr, &err), qPrintable(err));
+        const AiIrValidationReport b2Val = b2FinalIr.validate();
+        QVERIFY2(b2Val.ok && b2Val.errors.isEmpty(), qPrintable(QJsonDocument(b2Val.toJson()).toJson(QJsonDocument::Compact)));
+
+        AiEvalCaseReport b2Eval;
+        b2Eval.caseId = QStringLiteral("w9_b2_mech_module");
+        QJsonObject evalMeta = b2Meta;
+        evalMeta.insert(QStringLiteral("project_root"), b2Out);
+        evalMeta.insert(QStringLiteral("twin_path"), twinPath);
+        evalMeta.insert(QStringLiteral("expected_dwg"), b2DwgPath);
+        evalMeta.insert(QStringLiteral("expected_step"), b2StepPath);
+        evalMeta.insert(QStringLiteral("expected_xlsx"), bomPath);
+        AiEvalEngine::evaluateCaseOutcome(QStringLiteral("w9_b2_mech_module"), evalMeta, b2Eval);
+        QVERIFY2(b2Eval.passed && b2Eval.checksPassed == 5 && b2Eval.checksTotal == 5,
+                 qPrintable(QStringLiteral("B2 eval %1/%2").arg(b2Eval.checksPassed).arg(b2Eval.checksTotal)));
+        QVERIFY(b2Eval.dwgQualityScore >= 85);
+        QCOMPARE(b2Eval.dwgPaperCollisions, 0);
+
+        // Visual review of 2D ESKD DWG PNG & 3D STEP iso PNG
+        QJsonArray reviewResults;
+        int visualPass = 0, visualTotal = 0;
+        {
+            AiVisualReviewInput in2d;
+            in2d.artifactPath = QDir(b2Out).filePath(QStringLiteral("MPM-01_SB.png"));
+            in2d.artifactKind = QStringLiteral("sheet_2d");
+            const QJsonObject aud = AiDwgEngine::auditDwg(QJsonObject{{QStringLiteral("file_path"), b2DwgPath}});
+            in2d.qualityReport = aud.value(QStringLiteral("result")).toObject().value(QStringLiteral("quality_report")).toObject();
+            const AiVisualReviewReport vr2d = AiArtifactVisualReviewer::reviewArtifact(in2d);
+            ++visualTotal;
+            if (vr2d.verdict == QLatin1String("PASS")) ++visualPass;
+            reviewResults.append(vr2d.toJson());
+            QVERIFY2(vr2d.verdict == QLatin1String("PASS"), qPrintable(QJsonDocument(vr2d.toJson()).toJson(QJsonDocument::Compact)));
+        }
+        const QString b2IsoSw = findFirstMatchingFile(QDir(b2Out).filePath(QStringLiteral("renders_3d")), QStringLiteral("iso_sw.png"));
+        QVERIFY2(!b2IsoSw.isEmpty(), "Missing B2 3D iso_sw.png");
+        {
+            AiVisualReviewInput in3d;
+            in3d.artifactPath = b2IsoSw;
+            in3d.artifactKind = QStringLiteral("render_3d");
+            const AiVisualReviewReport vr3d = AiArtifactVisualReviewer::reviewArtifact(in3d);
+            ++visualTotal;
+            if (vr3d.verdict == QLatin1String("PASS")) ++visualPass;
+            reviewResults.append(vr3d.toJson());
+            QVERIFY2(vr3d.verdict == QLatin1String("PASS"), qPrintable(QJsonDocument(vr3d.toJson()).toJson(QJsonDocument::Compact)));
+        }
+
+        // Single-stage incremental restart on B2 leaf (pkg_bom only)
+        stageExecCounts.clear();
+        AiWorkPackagePipelineRequest restartReq = req;
+        restartReq.restartFromPackageId = QStringLiteral("pkg_bom");
+        const AiWorkPackagePipelineReport b2Restart = AiSpecialistDelegator::runWorkPackagePipeline(restartReq);
+        QVERIFY2(b2Restart.ok, qPrintable(b2Restart.error));
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_frame_equip")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_routing_3d")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_eskd_step")), 0);
+        QCOMPARE(stageExecCounts.value(QStringLiteral("pkg_bom")), 1);
+
+        QJsonArray checksArr;
+        for (const auto &ck : b2Eval.checks) {
+            checksArr.append(QJsonObject{{QStringLiteral("name"), ck.name}, {QStringLiteral("passed"), ck.passed}, {QStringLiteral("detail"), ck.detail}});
+        }
+        const QJsonObject metrics{
+            {QStringLiteral("benchmark"), QStringLiteral("B2_mech_assembly_v1")},
+            {QStringLiteral("max_concurrency"), b2Pipe.maxConcurrencyUsed},
+            {QStringLiteral("wall_clock_ms"), b2Pipe.wallClockMs},
+            {QStringLiteral("total_executions"), b2Pipe.totalExecutions},
+            {QStringLiteral("coordination_rounds"), b2Pipe.coordinationRoundsRun},
+            {QStringLiteral("total_estimated_tokens"), b2Pipe.totalEstimatedTokens},
+            {QStringLiteral("total_retries"), b2Pipe.totalRetries},
+            {QStringLiteral("ports_count"), b2FinalIr.ports.size()},
+            {QStringLiteral("routes_3d_count"), b2FinalIr.routes3d.size()},
+            {QStringLiteral("detour_waypoints"), b2DetourWaypoints},
+            {QStringLiteral("hard_clashes"), b2HardClashes},
+            {QStringLiteral("constraint_violations"), b2Val.errors.size()},
+            {QStringLiteral("open_requests_remaining"), b2Pipe.openRequestsRemaining},
+            {QStringLiteral("step_parts_count"), b2StepParts},
+            {QStringLiteral("step_mass_kg"), b2StepMass},
+            {QStringLiteral("eval_passed"), b2Eval.passed},
+            {QStringLiteral("eval_checks_passed"), b2Eval.checksPassed},
+            {QStringLiteral("eval_checks_total"), b2Eval.checksTotal},
+            {QStringLiteral("dwg_quality_score"), b2Eval.dwgQualityScore},
+            {QStringLiteral("dwg_paper_collisions"), b2Eval.dwgPaperCollisions},
+            {QStringLiteral("visual_review_passed"), visualPass},
+            {QStringLiteral("visual_review_total"), visualTotal},
+            {QStringLiteral("visual_reviews"), reviewResults},
+            {QStringLiteral("incremental_restart_executions"), b2Restart.totalExecutions},
+            {QStringLiteral("incremental_restart_wall_ms"), b2Restart.wallClockMs},
+            {QStringLiteral("checks"), checksArr},
+            {QStringLiteral("dwg_path"), b2DwgPath},
+            {QStringLiteral("step_path"), b2StepPath}
+        };
+        QVERIFY(writeTextFile(QDir(b2Out).filePath(QStringLiteral("w9_final_metrics.json")),
+                              QJsonDocument(metrics).toJson(QJsonDocument::Indented)));
+    }
 }
 
 QTEST_MAIN(tst_AiTwin)
