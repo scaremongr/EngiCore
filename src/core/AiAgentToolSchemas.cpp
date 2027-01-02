@@ -1776,6 +1776,33 @@ QJsonArray AiAgentService::coreToolDefinitions()
         }));
 
     tools.append(makeToolDef(
+        "apply_twin_patch",
+        "Atomically patch project_twin.json by owner_scope with base_ir_sha256 optimistic lock (no 3-way merge). Rejects foreign/frozen edits with scope_ownership_violation (use interface_requests[]) and outdated base hash with stale_base_ir + changed_sections[].",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Path to project_twin.json.")},
+            {"folder_path", propString("Optional folder containing project_twin.json.")},
+            {"base_ir_sha256", propString("Expected current model SHA-256.")},
+            {"owner_scope", propString("Caller hierarchical scope (e.g. 'struct/frame', 'routing/piping_a', 'mep/vk', 'coord').")},
+            {"patch_ops", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"op", itemStr()},
+                    {"section", itemStr()},
+                    {"id", itemStr()},
+                    {"key", itemStr()},
+                    {"value", QJsonObject{{"description", "JSON value for upsert_by_id/set_field."}}},
+                    {"target", itemStr()},
+                    {"scope", itemStr()}
+                })},
+                {"description", "Ops: upsert_by_id, remove_by_id, set_field, remove_field, claim_scope, freeze_scope, unfreeze_scope."}
+            }},
+            {"validate_after", propBool("Validate resulting IR (default true).")},
+            {"fail_on_validation_errors", propBool("Reject save on validation errors (default true).")}
+        },
+        {"file_path", "owner_scope", "patch_ops"}));
+
+    tools.append(makeToolDef(
         "diff_project_twin",
         "Compute engineering semantic diff between two Building IR v1 versions (axes_changed, levels_changed, elements_added/removed/modified, derived_deltas for room areas/wall lengths/loads, and topologically ordered stale_artifacts[]).",
         true, "bim",
@@ -2309,6 +2336,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
          QStringLiteral(" Example: {\"mode\":\"build_parametric\",\"name\":\"flange\",\"material\":\"Steel_45\",\"parts\":[{\"name\":\"base\",\"type\":\"cylinder\",\"radius\":60,\"height\":20}],\"export_step\":true}")},
         {QStringLiteral("save_project_twin"),
          QStringLiteral(" Example: {\"output_path\":\"00_Brief/project_twin.json\",\"twin_json\":{\"schema_version\":1,\"domain\":\"aec_building_v1\"}}")},
+        {QStringLiteral("apply_twin_patch"),
+         QStringLiteral(" Example: {\"file_path\":\"project_twin.json\",\"base_ir_sha256\":\"...\",\"owner_scope\":\"routing/piping_a\",\"patch_ops\":[{\"op\":\"set_field\",\"section\":\"parameters\",\"key\":\"p\",\"value\":1}]}")},
         {QStringLiteral("delegate_engineering_task"),
          QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")},
         {QStringLiteral("query_project_graph"),

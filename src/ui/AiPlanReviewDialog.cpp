@@ -296,6 +296,7 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
         a.value(QStringLiteral("output_path")).toString(a.value(QStringLiteral("file_path")).toString())).trimmed();
     const bool isTwinCard =
         (tool == QLatin1String("save_project_twin")) ||
+        (tool == QLatin1String("apply_twin_patch")) ||
         twinTargetPath.endsWith(QStringLiteral("project_twin.json"), Qt::CaseInsensitive) ||
         action.previewFilePath.endsWith(QStringLiteral("project_twin.json"), Qt::CaseInsensitive);
     if (isTwinCard) {

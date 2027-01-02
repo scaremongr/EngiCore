@@ -1533,6 +1533,9 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
             {QStringLiteral("constraints"), constraints},
             {QStringLiteral("domain_data"), domData}
         };
+        if (!ownerScopes.isEmpty()) {
+            root.insert(QStringLiteral("owner_scopes"), ownerScopes);
+        }
         if (includeArtifacts && !artifacts.isEmpty()) {
             QJsonArray artArr;
             for (const AiTwinArtifact &a : artifacts) artArr.append(a.toJson());
@@ -1563,6 +1566,9 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
     }
     if (mep.present) {
         root.insert(QStringLiteral("mep"), mep.toJson());
+    }
+    if (!ownerScopes.isEmpty()) {
+        root.insert(QStringLiteral("owner_scopes"), ownerScopes);
     }
     if (includeArtifacts && !artifacts.isEmpty()) {
         QJsonArray artArr;
@@ -1735,13 +1741,20 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
 
     {
         // Keys that another section replaces (levels next to datums, walls next to domain_data) are kept as they are too.
-        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "datums", "domain_data", "artifacts"};
+        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "datums", "domain_data", "owner_scopes", "artifacts"};
         if (!obj.contains(QStringLiteral("datums"))) used << QStringLiteral("grid") << QStringLiteral("levels");
         if (!obj.contains(QStringLiteral("domain_data")))
             used << QStringLiteral("wall_types") << QStringLiteral("walls") << QStringLiteral("openings") << QStringLiteral("shafts")
                  << QStringLiteral("rooms") << QStringLiteral("roof") << QStringLiteral("mep");
         for (auto it = obj.begin(); it != obj.end(); ++it) {
             if (!used.contains(it.key())) ir.rootExtra.insert(it.key(), it.value());
+        }
+        if (obj.contains(QStringLiteral("owner_scopes"))) {
+            if (!obj.value(QStringLiteral("owner_scopes")).isObject()) {
+                if (errOut) *errOut = QStringLiteral("Поле 'owner_scopes' должно быть объектом.");
+                return false;
+            }
+            ir.ownerScopes = obj.value(QStringLiteral("owner_scopes")).toObject();
         }
         ir.datumsExtra = unknownFields(obj.value(QStringLiteral("datums")).toObject(), {"x", "y", "z"});
     }

@@ -398,6 +398,7 @@ public:
     AiBuildingMep mep;
     QJsonObject domainDataExtra;
     QJsonObject datumsExtra; ///< unknown keys of "datums"
+    QJsonObject ownerScopes; ///< W9-R1-01 optional ownership & freeze map ("owners", "frozen")
     QJsonObject rootExtra;   ///< unknown top-level keys
     QList<AiTwinArtifact> artifacts;
 

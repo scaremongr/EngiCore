@@ -228,6 +228,49 @@ struct AICORE_EXPORT AiCascadeExecutionReport
     QJsonObject toJson() const;
 };
 
+struct AICORE_EXPORT AiTwinPatchOp
+{
+    QString op;      // "upsert_by_id" | "remove_by_id" | "set_field" | "remove_field" | "claim_scope" | "freeze_scope" | "unfreeze_scope"
+    QString section; // e.g. "nodes", "parameters", "domain_data.walls", "domain_data.mep.segments", "project"
+    QString id;
+    QString key;
+    QJsonValue value;
+    QString target;
+    QString scope;
+
+    static bool fromJson(const QJsonObject &obj, AiTwinPatchOp &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiTwinPatchRequest
+{
+    QString filePath;
+    QString baseIrSha256;
+    QString ownerScope;
+    QList<AiTwinPatchOp> ops;
+    bool validateAfter = true;
+    bool failOnValidationErrors = true;
+};
+
+struct AICORE_EXPORT AiTwinPatchReport
+{
+    bool ok = false;
+    QString errorCode;
+    QString error;
+    QString filePath;
+    QString ownerScope;
+    QString baseIrSha256;
+    QString currentIrSha256;
+    QString newIrSha256;
+    int revision = 0;
+    int appliedOpsCount = 0;
+    QStringList changedSections;
+    QString journalPath;
+    QString hint;
+    QJsonObject validation;
+
+    QJsonObject toJson() const;
+};
+
 class AICORE_EXPORT AiProjectTwinSync
 {
 public:
@@ -242,6 +285,9 @@ public:
     /// a model this version cannot read, a model of another project or (extracted) one that was not made by extraction.
     static bool mayWriteTwinTo(const QString &filePath, const AiBuildingIr &ir, bool replaceExisting,
                                QString *errOut = nullptr, bool extracted = false);
+
+    static AiTwinPatchReport applyTwinPatch(const AiTwinPatchRequest &request);
+    static QString patchJournalPathForTwin(const QString &twinFilePath);
 
     static AiProjectSyncReport checkProjectSync(const AiBuildingIr &ir,
                                                 const QString &projectRootDir,

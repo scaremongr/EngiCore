@@ -73,6 +73,7 @@ private slots:
     void testS605MepRunsSystemsAndClashes();
     void testS605MepInputErrorsAndForeignIfc();
     void testW9R001DualBenchmarkPackagesAndBaselineEval();
+    void testW9R101ApplyTwinPatchScopeAndOptimisticLock();
 };
 
 namespace {
@@ -4820,6 +4821,174 @@ void tst_AiTwin::testW9R001DualBenchmarkPackagesAndBaselineEval()
         writeTextFile(QDir(b2Out).filePath(QStringLiteral("baseline_metrics.json")),
                       QJsonDocument(metrics).toJson(QJsonDocument::Indented));
     }
+}
+
+void tst_AiTwin::testW9R101ApplyTwinPatchScopeAndOptimisticLock()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    QVERIFY(QDir().mkpath(ws));
+    const QString twinPath = QDir(ws).filePath(QStringLiteral("project_twin.json"));
+
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Seed a universal domain twin with unknown extra fields (T6 invariant) and initial owners
+    const QJsonObject seed{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+        {QStringLiteral("project"), QJsonObject{
+            {QStringLiteral("code"), QStringLiteral("MPM-01")},
+            {QStringLiteral("name"), QStringLiteral("Test Skid")},
+            {QStringLiteral("units"), QStringLiteral("mm")}
+        }},
+        {QStringLiteral("custom_vendor_meta"), QJsonObject{{QStringLiteral("tag"), QStringLiteral("KEEP_ME")}}},
+        {QStringLiteral("parameters"), QJsonObject{{QStringLiteral("design_pressure_mpa"), 1.6}}},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}, {QStringLiteral("dx_mm"), 2400}, {QStringLiteral("dy_mm"), 1400}, {QStringLiteral("dz_mm"), 120}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("PMP-1")}, {QStringLiteral("kind"), QStringLiteral("pump")}, {QStringLiteral("dx_mm"), 520}, {QStringLiteral("dy_mm"), 320}, {QStringLiteral("dz_mm"), 380}}
+        }},
+        {QStringLiteral("owner_scopes"), QJsonObject{
+            {QStringLiteral("owners"), QJsonObject{
+                {QStringLiteral("nodes:FRM-1"), QStringLiteral("struct/frame")},
+                {QStringLiteral("nodes:PMP-1"), QStringLiteral("routing/piping_a")}
+            }},
+            {QStringLiteral("frozen"), QJsonArray{QStringLiteral("struct/frame")}}
+        }}
+    };
+    QVERIFY(writeTextFile(twinPath, QJsonDocument(seed).toJson(QJsonDocument::Indented)));
+
+    AiBuildingIr loaded;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, loaded, &err), qPrintable(err));
+    const QString sha0 = loaded.computeModelSha256();
+    QVERIFY(!sha0.isEmpty());
+
+    // 2. Verify apply_twin_patch is registered in tool catalog & anti-orphan reachable
+    bool foundTool = false;
+    for (const QJsonValue &v : svc.toolDefinitions()) {
+        if (v.toObject().value(QStringLiteral("name")).toString() == QLatin1String("apply_twin_patch")) {
+            foundTool = true;
+            break;
+        }
+    }
+    QVERIFY2(foundTool, "apply_twin_patch tool must be registered");
+    QVERIFY2(!svc.isReadOnlyToolCall(QStringLiteral("apply_twin_patch"), QJsonObject{{QStringLiteral("file_path"), twinPath}}),
+             "apply_twin_patch must NOT be read-only");
+
+    // 3. Successful surgical patch by matching owner_scope ("routing/piping_a")
+    const QJsonObject okPatch = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha0},
+        {QStringLiteral("owner_scope"), QStringLiteral("routing/piping_a")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("upsert_by_id")},
+                {QStringLiteral("section"), QStringLiteral("nodes")},
+                {QStringLiteral("id"), QStringLiteral("PMP-1")},
+                {QStringLiteral("value"), QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("PMP-1")},
+                    {QStringLiteral("kind"), QStringLiteral("pump")},
+                    {QStringLiteral("dx_mm"), 540},
+                    {QStringLiteral("dy_mm"), 320},
+                    {QStringLiteral("dz_mm"), 380}
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("set_field")},
+                {QStringLiteral("section"), QStringLiteral("parameters")},
+                {QStringLiteral("key"), QStringLiteral("flow_m3_h")},
+                {QStringLiteral("value"), 18.5}
+            }
+        }}
+    }, trusted);
+    QVERIFY2(okPatch.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(okPatch).toJson(QJsonDocument::Compact)));
+    const QJsonObject okRes = okPatch.value(QStringLiteral("result")).toObject();
+    const QString sha1 = okRes.value(QStringLiteral("new_ir_sha256")).toString();
+    QVERIFY(!sha1.isEmpty() && sha1 != sha0);
+    QCOMPARE(okRes.value(QStringLiteral("revision")).toInt(), 1);
+    QVERIFY(QFileInfo::exists(okRes.value(QStringLiteral("journal_path")).toString()));
+
+    // Verify extra field survived untouched
+    QFile afterOk(twinPath);
+    QVERIFY(afterOk.open(QIODevice::ReadOnly));
+    const QByteArray bytesAfterOk = afterOk.readAll();
+    const QJsonObject objAfterOk = QJsonDocument::fromJson(bytesAfterOk).object();
+    QCOMPARE(objAfterOk.value(QStringLiteral("custom_vendor_meta")).toObject().value(QStringLiteral("tag")).toString(),
+             QStringLiteral("KEEP_ME"));
+
+    // 4. Stale base_ir_sha256 rejection returns exact changed_sections[] and leaves disk untouched
+    const QJsonObject staleRes = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha0},
+        {QStringLiteral("owner_scope"), QStringLiteral("routing/piping_a")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{{QStringLiteral("op"), QStringLiteral("set_field")}, {QStringLiteral("section"), QStringLiteral("parameters")},
+                        {QStringLiteral("key"), QStringLiteral("bad")}, {QStringLiteral("value"), 1}}
+        }}
+    }, trusted);
+    QVERIFY(!staleRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(staleRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("stale_base_ir"));
+    QCOMPARE(staleRes.value(QStringLiteral("current_ir_sha256")).toString(), sha1);
+    const QJsonArray changedSecs = staleRes.value(QStringLiteral("changed_sections")).toArray();
+    QVERIFY(changedSecs.contains(QStringLiteral("nodes")));
+    QVERIFY(changedSecs.contains(QStringLiteral("parameters")));
+    {
+        QFile chk(twinPath);
+        QVERIFY(chk.open(QIODevice::ReadOnly));
+        QCOMPARE(chk.readAll(), bytesAfterOk);
+    }
+
+    // 5. scope_ownership_violation when modifying another/frozen scope, with interface_requests hint
+    const QJsonObject violRes = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha1},
+        {QStringLiteral("owner_scope"), QStringLiteral("routing/piping_a")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("upsert_by_id")},
+                {QStringLiteral("section"), QStringLiteral("nodes")},
+                {QStringLiteral("id"), QStringLiteral("FRM-1")},
+                {QStringLiteral("value"), QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("dx_mm"), 3000}}}
+            }
+        }}
+    }, trusted);
+    QVERIFY(!violRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(violRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("scope_ownership_violation"));
+    QVERIFY(violRes.value(QStringLiteral("hint")).toString().contains(QStringLiteral("interface_requests")));
+    {
+        QFile chk(twinPath);
+        QVERIFY(chk.open(QIODevice::ReadOnly));
+        QCOMPARE(chk.readAll(), bytesAfterOk);
+    }
+
+    // 6. Coordinator role ("coord") may modify frozen scope
+    const QJsonObject coordRes = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha1},
+        {QStringLiteral("owner_scope"), QStringLiteral("coord")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("upsert_by_id")},
+                {QStringLiteral("section"), QStringLiteral("nodes")},
+                {QStringLiteral("id"), QStringLiteral("FRM-1")},
+                {QStringLiteral("value"), QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}, {QStringLiteral("dx_mm"), 2500}, {QStringLiteral("dy_mm"), 1400}, {QStringLiteral("dz_mm"), 120}}}
+            }
+        }}
+    }, trusted);
+    QVERIFY2(coordRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(coordRes).toJson(QJsonDocument::Compact)));
+    QCOMPARE(coordRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("revision")).toInt(), 2);
+
+    // 7. File boundary policy denies outside-workspace file_path
+    AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+    const QJsonObject outsideRes = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("/etc/outside_twin.json")},
+        {QStringLiteral("base_ir_sha256"), sha1},
+        {QStringLiteral("owner_scope"), QStringLiteral("coord")},
+        {QStringLiteral("patch_ops"), QJsonArray{}}
+    }, chatCtx);
+    QVERIFY(!outsideRes.value(QStringLiteral("ok")).toBool());
 }
 
 QTEST_MAIN(tst_AiTwin)

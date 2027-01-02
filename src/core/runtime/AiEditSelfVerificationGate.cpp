@@ -1114,6 +1114,7 @@ void runBuiltInDomainValidator(const QString &toolName,
 
     if (ext == QLatin1String("json") &&
         (toolName == QLatin1String("save_project_twin") ||
+         toolName == QLatin1String("apply_twin_patch") ||
          toolName == QLatin1String("extract_twin_from_dwg") ||
          fileNameLow.contains(QStringLiteral("project_twin")))) {
         AiBuildingIr ir;

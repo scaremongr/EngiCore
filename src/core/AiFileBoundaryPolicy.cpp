@@ -985,7 +985,8 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
 
         if (boundary.enforceBoundaries) {
             const bool written = entry.fieldPath == QLatin1String("db_path") ||
-                (entry.fieldPath == QLatin1String("project_root") && toolName == QLatin1String("save_project_twin"));
+                (entry.fieldPath == QLatin1String("project_root") && toolName == QLatin1String("save_project_twin")) ||
+                (entry.fieldPath == QLatin1String("file_path") && toolName == QLatin1String("apply_twin_patch"));
             if (canon.isEmpty() || canonReadRoots.isEmpty() || !isCanonicalPathInsideRoots(canon, canonReadRoots) ||
                 (written && !isCanonicalPathInsideRoots(canon, canonWriteRoots))) {
                 res.allowed = false;

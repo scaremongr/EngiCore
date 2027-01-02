@@ -332,7 +332,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("render_ifc_views"), QStringLiteral("inspect_step_iges"),
             QStringLiteral("build_cad_3d"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
-            QStringLiteral("save_project_twin"),
+            QStringLiteral("save_project_twin"), QStringLiteral("apply_twin_patch"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
             QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
             QStringLiteral("build_project_package_from_twin"),
@@ -342,7 +342,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         }},
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
-            QStringLiteral("save_project_twin"),
+            QStringLiteral("save_project_twin"), QStringLiteral("apply_twin_patch"),
             QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("propagate_project_changes"),
             QStringLiteral("modify_dwg_geometry"),
@@ -1666,6 +1666,55 @@ QJsonObject buildProjectTwinSchemaJson()
         {QStringLiteral("universal_geometry_3d"), QStringLiteral("ANY node in nodes[] may attach geometry_3d (object or array): kind='extrude_polygon' (polygon [[u,v],...], depth_mm, origin_mm, axis_z, optional axis_x), 'box' (min_mm+max_mm or origin_mm+size_mm), 'cylinder' (radius_mm, depth_mm, origin_mm, axis_z), or 'mesh' (vertices_mm [[x,y,z],...], faces [[i0,i1,i2,...],...]); plus optional material, ifc_class, level, name, props. Use this for any arbitrary 3D form (multi-slope/arched roofs, trusses, brackets, enclosures, vehicles) without hardcoded domain templates.")},
         {QStringLiteral("minimal_example"), minimalExample}
     };
+}
+
+QJsonObject execApplyTwinPatchTool(const QJsonObject &arguments)
+{
+    AiTwinPatchRequest req;
+    const QString folderPath = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    req.filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    if (req.filePath.isEmpty() && !folderPath.isEmpty()) {
+        req.filePath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, false);
+    } else if (!req.filePath.isEmpty() && QFileInfo(req.filePath).isRelative() && !folderPath.isEmpty()) {
+        req.filePath = QDir(folderPath).filePath(req.filePath);
+    }
+    req.baseIrSha256 = arguments.value(QStringLiteral("base_ir_sha256")).toString().trimmed();
+    req.ownerScope = arguments.value(QStringLiteral("owner_scope")).toString().trimmed();
+    req.validateAfter = arguments.value(QStringLiteral("validate_after")).toBool(true);
+    req.failOnValidationErrors = arguments.value(QStringLiteral("fail_on_validation_errors")).toBool(true);
+
+    const QJsonArray opsArr = arguments.value(QStringLiteral("patch_ops")).toArray();
+    for (int i = 0; i < opsArr.size(); ++i) {
+        if (!opsArr.at(i).isObject()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error_code"), QStringLiteral("invalid_input")},
+                {QStringLiteral("error"), QStringLiteral("patch_ops[%1] must be a JSON object.").arg(i)}
+            };
+        }
+        AiTwinPatchOp op;
+        QString opErr;
+        if (!AiTwinPatchOp::fromJson(opsArr.at(i).toObject(), op, &opErr)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error_code"), QStringLiteral("invalid_input")},
+                {QStringLiteral("error"), opErr}
+            };
+        }
+        req.ops.append(op);
+    }
+
+    const AiTwinPatchReport rep = AiProjectTwinSync::applyTwinPatch(req);
+    const QJsonObject repJson = rep.toJson();
+    if (rep.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), repJson}
+        };
+    }
+    QJsonObject errOut = repJson;
+    errOut.insert(QStringLiteral("ok"), false);
+    return errOut;
 }
 
 QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
@@ -5448,6 +5497,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("inspect_project_twin")) return execInspectProjectTwinTool(arguments);
         if (toolName == QLatin1String("validate_project_twin")) return execValidateProjectTwinTool(arguments);
         if (toolName == QLatin1String("save_project_twin")) return execSaveProjectTwinTool(arguments);
+        if (toolName == QLatin1String("apply_twin_patch")) return execApplyTwinPatchTool(arguments);
         if (toolName == QLatin1String("diff_project_twin")) return execDiffProjectTwinTool(arguments);
         if (toolName == QLatin1String("check_project_sync")) return execCheckProjectSyncTool(arguments);
         if (toolName == QLatin1String("plan_project_team")) return buildProjectTeamPlanJson(arguments);

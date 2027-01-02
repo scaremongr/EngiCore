@@ -2462,3 +2462,497 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
     report.ok = (report.failedCount == 0 && report.error.isEmpty());
     return report;
 }
+
+namespace {
+
+QString normalizeScopePath(const QString &raw)
+{
+    QString s = raw.trimmed().toLower().replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (s.startsWith(QLatin1Char('/'))) s.remove(0, 1);
+    while (s.endsWith(QLatin1Char('/'))) s.chop(1);
+    return s;
+}
+
+bool isCoordinatorScope(const QString &normScope)
+{
+    return normScope == QLatin1String("coord") || normScope == QLatin1String("coordinator");
+}
+
+bool scopeAllowsTarget(const QString &callerNorm, const QString &ownerNorm)
+{
+    if (isCoordinatorScope(callerNorm)) return true;
+    if (ownerNorm.isEmpty()) return true;
+    if (callerNorm.isEmpty()) return false;
+    return ownerNorm == callerNorm || ownerNorm.startsWith(callerNorm + QLatin1Char('/'));
+}
+
+bool isScopeFrozen(const QString &ownerNorm, const QJsonArray &frozenArr)
+{
+    if (ownerNorm.isEmpty()) return false;
+    for (const QJsonValue &v : frozenArr) {
+        const QString fz = normalizeScopePath(v.toString());
+        if (fz.isEmpty()) continue;
+        if (ownerNorm == fz || ownerNorm.startsWith(fz + QLatin1Char('/'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString lookupOwnerForTarget(const QJsonObject &ownersObj, const QString &section, const QString &id)
+{
+    const QString secNorm = section.trimmed();
+    const QString topSec = secNorm.section(QLatin1Char('.'), 0, 0);
+    const QString leafSec = secNorm.section(QLatin1Char('.'), -1, -1);
+    QStringList candidates;
+    if (!id.trimmed().isEmpty()) {
+        candidates << QStringLiteral("%1:%2").arg(secNorm, id.trimmed());
+        candidates << QStringLiteral("%1:%2").arg(leafSec, id.trimmed());
+    }
+    candidates << QStringLiteral("section:%1").arg(secNorm);
+    candidates << QStringLiteral("section:%1").arg(topSec);
+
+    for (const QString &c : candidates) {
+        for (auto it = ownersObj.constBegin(); it != ownersObj.constEnd(); ++it) {
+            if (it.key().trimmed().compare(c, Qt::CaseInsensitive) == 0 && it.value().isString()) {
+                return normalizeScopePath(it.value().toString());
+            }
+        }
+    }
+    return {};
+}
+
+QJsonObject ensureOwnersContainer(QJsonObject &ownerScopes)
+{
+    return ownerScopes.value(QStringLiteral("owners")).toObject();
+}
+
+bool getNestedValue(const QJsonObject &root, const QStringList &parts, QJsonValue &out)
+{
+    QJsonValue cur = root;
+    for (const QString &p : parts) {
+        if (!cur.isObject()) return false;
+        const QJsonObject o = cur.toObject();
+        if (!o.contains(p)) {
+            out = QJsonValue(QJsonValue::Undefined);
+            return false;
+        }
+        cur = o.value(p);
+    }
+    out = cur;
+    return true;
+}
+
+bool setNestedValue(QJsonObject &obj, const QStringList &parts, int idx, const QJsonValue &val, bool remove)
+{
+    if (parts.isEmpty() || idx >= parts.size()) return false;
+    const QString &key = parts.at(idx);
+    if (idx == parts.size() - 1) {
+        if (remove) {
+            obj.remove(key);
+        } else {
+            obj.insert(key, val);
+        }
+        return true;
+    }
+    QJsonObject child = obj.value(key).isObject() ? obj.value(key).toObject() : QJsonObject{};
+    if (!setNestedValue(child, parts, idx + 1, val, remove)) return false;
+    obj.insert(key, child);
+    return true;
+}
+
+struct PatchJournalSummary
+{
+    int lastRevision = 0;
+    QStringList changedSinceBase;
+    bool foundBase = false;
+};
+
+PatchJournalSummary readPatchJournal(const QString &journalPath, const QString &baseShaLower)
+{
+    PatchJournalSummary sum;
+    QFile f(journalPath);
+    if (!f.exists() || !f.open(QIODevice::ReadOnly)) return sum;
+    QStringList collected;
+    while (!f.atEnd()) {
+        const QByteArray line = f.readLine().trimmed();
+        if (line.isEmpty()) continue;
+        const QJsonDocument d = QJsonDocument::fromJson(line);
+        if (!d.isObject()) continue;
+        const QJsonObject rec = d.object();
+        const int rev = rec.value(QStringLiteral("revision")).toInt(0);
+        if (rev > sum.lastRevision) sum.lastRevision = rev;
+        if (!baseShaLower.isEmpty()) {
+            const QString recBase = rec.value(QStringLiteral("base_ir_sha256")).toString().trimmed().toLower();
+            const QString recNew = rec.value(QStringLiteral("new_ir_sha256")).toString().trimmed().toLower();
+            if (sum.foundBase) {
+                for (const QJsonValue &sv : rec.value(QStringLiteral("changed_sections")).toArray()) {
+                    const QString sn = sv.toString().trimmed();
+                    if (!sn.isEmpty() && !collected.contains(sn)) collected.append(sn);
+                }
+            } else if (recBase == baseShaLower) {
+                sum.foundBase = true;
+                for (const QJsonValue &sv : rec.value(QStringLiteral("changed_sections")).toArray()) {
+                    const QString sn = sv.toString().trimmed();
+                    if (!sn.isEmpty() && !collected.contains(sn)) collected.append(sn);
+                }
+            } else if (recNew == baseShaLower) {
+                sum.foundBase = true;
+            }
+        }
+    }
+    sum.changedSinceBase = collected;
+    return sum;
+}
+
+bool appendPatchJournalLine(const QString &journalPath, const QJsonObject &record, QString *errOut)
+{
+    QFile f(journalPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+        if (errOut) *errOut = QStringLiteral("Cannot open patch journal '%1': %2").arg(journalPath, f.errorString());
+        return false;
+    }
+    const QByteArray line = QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n';
+    if (f.write(line) != line.size()) {
+        if (errOut) *errOut = QStringLiteral("Short write on patch journal '%1'.").arg(journalPath);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool AiTwinPatchOp::fromJson(const QJsonObject &obj, AiTwinPatchOp &out, QString *errOut)
+{
+    out = AiTwinPatchOp{};
+    out.op = obj.value(QStringLiteral("op")).toString().trimmed().toLower();
+    out.section = obj.value(QStringLiteral("section")).toString().trimmed();
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    out.key = obj.value(QStringLiteral("key")).toString().trimmed();
+    out.value = obj.value(QStringLiteral("value"));
+    out.target = obj.value(QStringLiteral("target")).toString().trimmed();
+    out.scope = obj.value(QStringLiteral("scope")).toString().trimmed();
+
+    static const QSet<QString> kAllowedOps = {
+        QStringLiteral("upsert_by_id"),
+        QStringLiteral("remove_by_id"),
+        QStringLiteral("set_field"),
+        QStringLiteral("remove_field"),
+        QStringLiteral("claim_scope"),
+        QStringLiteral("freeze_scope"),
+        QStringLiteral("unfreeze_scope")
+    };
+    if (!kAllowedOps.contains(out.op)) {
+        if (errOut) *errOut = QStringLiteral("Unsupported patch op: '%1'.").arg(out.op);
+        return false;
+    }
+    return true;
+}
+
+QJsonObject AiTwinPatchReport::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("file_path"), filePath},
+        {QStringLiteral("owner_scope"), ownerScope},
+        {QStringLiteral("base_ir_sha256"), baseIrSha256},
+        {QStringLiteral("current_ir_sha256"), currentIrSha256},
+        {QStringLiteral("new_ir_sha256"), newIrSha256},
+        {QStringLiteral("revision"), revision},
+        {QStringLiteral("applied_ops_count"), appliedOpsCount},
+        {QStringLiteral("journal_path"), journalPath}
+    };
+    QJsonArray cs;
+    for (const QString &s : changedSections) cs.append(s);
+    o.insert(QStringLiteral("changed_sections"), cs);
+    if (!errorCode.isEmpty()) o.insert(QStringLiteral("error_code"), errorCode);
+    if (!error.isEmpty()) o.insert(QStringLiteral("error"), error);
+    if (!hint.isEmpty()) o.insert(QStringLiteral("hint"), hint);
+    if (!validation.isEmpty()) o.insert(QStringLiteral("validation"), validation);
+    return o;
+}
+
+QString AiProjectTwinSync::patchJournalPathForTwin(const QString &twinFilePath)
+{
+    return twinFilePath + QStringLiteral(".journal.jsonl");
+}
+
+AiTwinPatchReport AiProjectTwinSync::applyTwinPatch(const AiTwinPatchRequest &request)
+{
+    AiTwinPatchReport rep;
+    rep.filePath = QDir::cleanPath(QFileInfo(request.filePath).absoluteFilePath());
+    rep.ownerScope = normalizeScopePath(request.ownerScope);
+    rep.baseIrSha256 = request.baseIrSha256.trimmed();
+    rep.journalPath = patchJournalPathForTwin(rep.filePath);
+
+    if (request.filePath.trimmed().isEmpty()) {
+        rep.errorCode = QStringLiteral("invalid_input");
+        rep.error = QStringLiteral("file_path is required for apply_twin_patch.");
+        return rep;
+    }
+    if (!QFileInfo::exists(rep.filePath)) {
+        rep.errorCode = QStringLiteral("load_failed");
+        rep.error = QStringLiteral("Twin file does not exist: %1").arg(rep.filePath);
+        return rep;
+    }
+
+    AiBuildingIr currentIr;
+    QString loadErr;
+    if (!AiBuildingIr::loadFromFile(rep.filePath, currentIr, &loadErr)) {
+        rep.errorCode = QStringLiteral("load_failed");
+        rep.error = loadErr.isEmpty() ? QStringLiteral("Failed to load project twin.") : loadErr;
+        return rep;
+    }
+    rep.currentIrSha256 = currentIr.computeModelSha256();
+
+    const QString baseLower = rep.baseIrSha256.toLower();
+    const PatchJournalSummary journal = readPatchJournal(rep.journalPath, baseLower);
+
+    // 1. Optimistic concurrency check (no 3-way merge)
+    if (!baseLower.isEmpty() && baseLower != rep.currentIrSha256.toLower()) {
+        rep.errorCode = QStringLiteral("stale_base_ir");
+        rep.error = QStringLiteral("Model changed since base_ir_sha256 (%1 != %2). Reload current twin slice and re-apply patch.")
+                        .arg(rep.baseIrSha256, rep.currentIrSha256);
+        rep.changedSections = journal.changedSinceBase.isEmpty()
+            ? QStringList{QStringLiteral("model")}
+            : journal.changedSinceBase;
+        return rep;
+    }
+
+    // 2. Apply operations on a raw JSON copy preserving all unknown extra fields
+    QFile rf(rep.filePath);
+    if (!rf.open(QIODevice::ReadOnly)) {
+        rep.errorCode = QStringLiteral("load_failed");
+        rep.error = QStringLiteral("Failed to read twin file bytes.");
+        return rep;
+    }
+    const QJsonDocument rawDoc = QJsonDocument::fromJson(rf.readAll());
+    rf.close();
+    if (!rawDoc.isObject()) {
+        rep.errorCode = QStringLiteral("load_failed");
+        rep.error = QStringLiteral("Twin file root is not a JSON object.");
+        return rep;
+    }
+
+    QJsonObject docObj = rawDoc.object();
+    QJsonObject ownerScopesObj = docObj.value(QStringLiteral("owner_scopes")).toObject();
+    QJsonObject ownersObj = ensureOwnersContainer(ownerScopesObj);
+    QJsonArray frozenArr = ownerScopesObj.value(QStringLiteral("frozen")).toArray();
+
+    auto denyOwnership = [&](const QString &targetDesc, const QString &owner, bool frozen) -> AiTwinPatchReport {
+        rep.ok = false;
+        rep.errorCode = QStringLiteral("scope_ownership_violation");
+        rep.error = frozen
+            ? QStringLiteral("Scope '%1' is frozen (target '%2'); caller '%3' cannot modify it.").arg(owner, targetDesc, rep.ownerScope)
+            : QStringLiteral("Target '%1' is owned by '%2'; caller '%3' cannot modify it.").arg(targetDesc, owner, rep.ownerScope);
+        rep.hint = QStringLiteral("Submit a structured request in interface_requests[] addressed to '%1' (or run as 'coord').").arg(owner);
+        return rep;
+    };
+
+    for (const AiTwinPatchOp &op : request.ops) {
+        if (op.op == QLatin1String("claim_scope")) {
+            const QString target = op.target.trimmed();
+            const QString newScope = normalizeScopePath(op.scope.isEmpty() ? rep.ownerScope : op.scope);
+            if (target.isEmpty() || newScope.isEmpty()) {
+                rep.errorCode = QStringLiteral("invalid_input");
+                rep.error = QStringLiteral("claim_scope requires non-empty target and scope.");
+                return rep;
+            }
+            const QString existingOwner = ownersObj.value(target).toString().trimmed().toLower();
+            if (!isCoordinatorScope(rep.ownerScope) && !existingOwner.isEmpty() && !scopeAllowsTarget(rep.ownerScope, existingOwner)) {
+                return denyOwnership(target, existingOwner, isScopeFrozen(existingOwner, frozenArr));
+            }
+            ownersObj.insert(target, newScope);
+            appendUniqueStr(rep.changedSections, QStringLiteral("owner_scopes"));
+            rep.appliedOpsCount++;
+            continue;
+        }
+        if (op.op == QLatin1String("freeze_scope") || op.op == QLatin1String("unfreeze_scope")) {
+            const QString targetScope = normalizeScopePath(op.scope.isEmpty() ? rep.ownerScope : op.scope);
+            if (targetScope.isEmpty()) {
+                rep.errorCode = QStringLiteral("invalid_input");
+                rep.error = QStringLiteral("%1 requires non-empty scope.").arg(op.op);
+                return rep;
+            }
+            if (!isCoordinatorScope(rep.ownerScope) && !scopeAllowsTarget(rep.ownerScope, targetScope)) {
+                return denyOwnership(targetScope, targetScope, false);
+            }
+            QJsonArray nextFrozen;
+            bool exists = false;
+            for (const QJsonValue &fv : frozenArr) {
+                const QString cur = normalizeScopePath(fv.toString());
+                if (cur == targetScope) {
+                    exists = true;
+                    if (op.op == QLatin1String("unfreeze_scope")) continue;
+                }
+                nextFrozen.append(fv.toString());
+            }
+            if (op.op == QLatin1String("freeze_scope") && !exists) {
+                nextFrozen.append(targetScope);
+            }
+            frozenArr = nextFrozen;
+            appendUniqueStr(rep.changedSections, QStringLiteral("owner_scopes"));
+            rep.appliedOpsCount++;
+            continue;
+        }
+
+        if (op.section.isEmpty()) {
+            rep.errorCode = QStringLiteral("invalid_input");
+            rep.error = QStringLiteral("Patch op '%1' requires non-empty section.").arg(op.op);
+            return rep;
+        }
+        const QStringList parts = op.section.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+        const QString topSection = parts.first();
+
+        if (op.op == QLatin1String("upsert_by_id") || op.op == QLatin1String("remove_by_id")) {
+            QString elemId = op.id;
+            if (elemId.isEmpty() && op.value.isObject()) {
+                elemId = op.value.toObject().value(QStringLiteral("id")).toString().trimmed();
+            }
+            if (elemId.isEmpty()) {
+                rep.errorCode = QStringLiteral("invalid_input");
+                rep.error = QStringLiteral("Patch op '%1' on '%2' requires non-empty id.").arg(op.op, op.section);
+                return rep;
+            }
+
+            const QString targetKey = QStringLiteral("%1:%2").arg(op.section, elemId);
+            const QString existingOwner = lookupOwnerForTarget(ownersObj, op.section, elemId);
+            if (!isCoordinatorScope(rep.ownerScope)) {
+                if (!existingOwner.isEmpty() && (isScopeFrozen(existingOwner, frozenArr) || !scopeAllowsTarget(rep.ownerScope, existingOwner))) {
+                    return denyOwnership(targetKey, existingOwner, isScopeFrozen(existingOwner, frozenArr));
+                }
+            }
+
+            QJsonValue curVal;
+            QJsonArray arr;
+            if (getNestedValue(docObj, parts, curVal)) {
+                if (!curVal.isArray()) {
+                    rep.errorCode = QStringLiteral("invalid_input");
+                    rep.error = QStringLiteral("Section '%1' is not an array.").arg(op.section);
+                    return rep;
+                }
+                arr = curVal.toArray();
+            }
+
+            int foundIdx = -1;
+            for (int i = 0; i < arr.size(); ++i) {
+                if (arr.at(i).isObject() &&
+                    arr.at(i).toObject().value(QStringLiteral("id")).toString().trimmed().compare(elemId, Qt::CaseInsensitive) == 0) {
+                    foundIdx = i;
+                    break;
+                }
+            }
+
+            if (op.op == QLatin1String("upsert_by_id")) {
+                if (!op.value.isObject()) {
+                    rep.errorCode = QStringLiteral("invalid_input");
+                    rep.error = QStringLiteral("upsert_by_id requires an object value.");
+                    return rep;
+                }
+                QJsonObject itemObj = op.value.toObject();
+                if (itemObj.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
+                    itemObj.insert(QStringLiteral("id"), elemId);
+                }
+                if (foundIdx >= 0) {
+                    arr.replace(foundIdx, itemObj);
+                } else {
+                    arr.append(itemObj);
+                    if (!rep.ownerScope.isEmpty() && !isCoordinatorScope(rep.ownerScope) && existingOwner.isEmpty()) {
+                        ownersObj.insert(targetKey, rep.ownerScope);
+                    }
+                }
+            } else {
+                if (foundIdx >= 0) {
+                    arr.removeAt(foundIdx);
+                }
+            }
+
+            setNestedValue(docObj, parts, 0, arr, false);
+            appendUniqueStr(rep.changedSections, topSection);
+            if (op.section != topSection) appendUniqueStr(rep.changedSections, op.section);
+            rep.appliedOpsCount++;
+            continue;
+        }
+
+        if (op.op == QLatin1String("set_field") || op.op == QLatin1String("remove_field")) {
+            QStringList fieldParts = parts;
+            if (!op.key.isEmpty()) fieldParts.append(op.key);
+            const QString targetKey = fieldParts.join(QLatin1Char('.'));
+            const QString existingOwner = lookupOwnerForTarget(ownersObj, op.section, op.key);
+            if (!isCoordinatorScope(rep.ownerScope)) {
+                if (!existingOwner.isEmpty() && (isScopeFrozen(existingOwner, frozenArr) || !scopeAllowsTarget(rep.ownerScope, existingOwner))) {
+                    return denyOwnership(targetKey, existingOwner, isScopeFrozen(existingOwner, frozenArr));
+                }
+            }
+            setNestedValue(docObj, fieldParts, 0, op.value, op.op == QLatin1String("remove_field"));
+            appendUniqueStr(rep.changedSections, topSection);
+            if (op.section != topSection) appendUniqueStr(rep.changedSections, op.section);
+            rep.appliedOpsCount++;
+            continue;
+        }
+
+        rep.errorCode = QStringLiteral("invalid_input");
+        rep.error = QStringLiteral("Unsupported patch op: '%1'.").arg(op.op);
+        return rep;
+    }
+
+    if (!ownersObj.isEmpty() || !frozenArr.isEmpty()) {
+        ownerScopesObj.insert(QStringLiteral("owners"), ownersObj);
+        if (!frozenArr.isEmpty()) {
+            ownerScopesObj.insert(QStringLiteral("frozen"), frozenArr);
+        } else {
+            ownerScopesObj.remove(QStringLiteral("frozen"));
+        }
+        docObj.insert(QStringLiteral("owner_scopes"), ownerScopesObj);
+    }
+
+    // 3. Re-parse and validate via AiBuildingIr
+    AiBuildingIr nextIr;
+    QString parseErr;
+    if (!AiBuildingIr::fromJson(docObj, nextIr, &parseErr)) {
+        rep.errorCode = QStringLiteral("validation_failed");
+        rep.error = parseErr.isEmpty() ? QStringLiteral("Patched JSON failed Building IR v1 parse.") : parseErr;
+        return rep;
+    }
+
+    if (request.validateAfter) {
+        const AiIrValidationReport val = nextIr.validate();
+        rep.validation = val.toJson();
+        if (request.failOnValidationErrors && !val.ok) {
+            rep.errorCode = QStringLiteral("validation_failed");
+            rep.error = QStringLiteral("Patched twin failed validation with %1 error(s).").arg(val.errors.size());
+            return rep;
+        }
+    }
+
+    // 4. Atomic save (temp -> rename) preserving all raw unknown fields
+    const QByteArray outBytes = QJsonDocument(docObj).toJson(QJsonDocument::Indented);
+    QString saveErr;
+    if (!AiFileBoundaryPolicy::writeFileAtomic(rep.filePath, outBytes, &saveErr)) {
+        rep.errorCode = QStringLiteral("save_failed");
+        rep.error = saveErr;
+        return rep;
+    }
+
+    rep.newIrSha256 = nextIr.computeModelSha256();
+    rep.revision = journal.lastRevision + 1;
+
+    QJsonArray csArr;
+    for (const QString &s : rep.changedSections) csArr.append(s);
+    const QJsonObject jRec{
+        {QStringLiteral("revision"), rep.revision},
+        {QStringLiteral("timestamp_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
+        {QStringLiteral("owner_scope"), rep.ownerScope},
+        {QStringLiteral("base_ir_sha256"), rep.currentIrSha256},
+        {QStringLiteral("new_ir_sha256"), rep.newIrSha256},
+        {QStringLiteral("changed_sections"), csArr},
+        {QStringLiteral("ops_count"), rep.appliedOpsCount}
+    };
+    QString jErr;
+    if (!appendPatchJournalLine(rep.journalPath, jRec, &jErr)) {
+        rep.hint = jErr;
+    }
+
+    rep.ok = true;
+    return rep;
+}
