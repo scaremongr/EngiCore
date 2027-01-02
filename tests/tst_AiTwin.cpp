@@ -76,6 +76,7 @@ private slots:
     void testW9R001DualBenchmarkPackagesAndBaselineEval();
     void testW9R101ApplyTwinPatchScopeAndOptimisticLock();
     void testW9R102InterfaceRequestsLifecycleAndBcf();
+    void testW9R103Layer1PortsConstraintsAndDual3dProjections();
 };
 
 namespace {
@@ -5208,6 +5209,370 @@ void tst_AiTwin::testW9R102InterfaceRequestsLifecycleAndBcf()
     }
     const AiIrValidationReport b2Val = b2Ir.validate();
     QVERIFY2(b2Val.ok, qPrintable(QJsonDocument(b2Val.toJson()).toJson(QJsonDocument::Compact)));
+}
+
+void tst_AiTwin::testW9R103Layer1PortsConstraintsAndDual3dProjections()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 1. Build a healthy universal mech_assembly_v1 twin with nodes[], ports[], routes_3d[], and all 6 3D constraints[]
+    auto makeHealthyMechTwin = []() -> QJsonObject {
+        return QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+            {QStringLiteral("project"), QJsonObject{
+                {QStringLiteral("code"), QStringLiteral("MPM-W9")},
+                {QStringLiteral("name"), QStringLiteral("Pump & Heat Exchanger Skid")},
+                {QStringLiteral("stage"), QStringLiteral("РКД")},
+                {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")}
+            }},
+            {QStringLiteral("nodes"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("FRM-1")},
+                    {QStringLiteral("kind"), QStringLiteral("frame")},
+                    {QStringLiteral("name"), QStringLiteral("Skid Frame")},
+                    {QStringLiteral("material"), QStringLiteral("St3")},
+                    {QStringLiteral("origin_mm"), QJsonArray{0, 0, 0}},
+                    {QStringLiteral("dx_mm"), 2400},
+                    {QStringLiteral("dy_mm"), 1200},
+                    {QStringLiteral("dz_mm"), 120}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("PMP-1")},
+                    {QStringLiteral("kind"), QStringLiteral("pump")},
+                    {QStringLiteral("name"), QStringLiteral("Process Pump")},
+                    {QStringLiteral("material"), QStringLiteral("Cast Iron")},
+                    {QStringLiteral("origin_mm"), QJsonArray{200, 400, 120}},
+                    {QStringLiteral("dx_mm"), 400},
+                    {QStringLiteral("dy_mm"), 300},
+                    {QStringLiteral("dz_mm"), 350}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("HX-1")},
+                    {QStringLiteral("kind"), QStringLiteral("heat_exchanger")},
+                    {QStringLiteral("name"), QStringLiteral("Shell-Tube HX")},
+                    {QStringLiteral("material"), QStringLiteral("09G2S")},
+                    {QStringLiteral("origin_mm"), QJsonArray{1100, 400, 120}},
+                    {QStringLiteral("dx_mm"), 600},
+                    {QStringLiteral("dy_mm"), 300},
+                    {QStringLiteral("dz_mm"), 350}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("TNK-1")},
+                    {QStringLiteral("kind"), QStringLiteral("tank")},
+                    {QStringLiteral("name"), QStringLiteral("Buffer Tank")},
+                    {QStringLiteral("material"), QStringLiteral("12X18H10T")},
+                    {QStringLiteral("origin_mm"), QJsonArray{1900, 350, 120}},
+                    {QStringLiteral("dx_mm"), 400},
+                    {QStringLiteral("dy_mm"), 400},
+                    {QStringLiteral("dz_mm"), 700}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("MAN-1")},
+                    {QStringLiteral("kind"), QStringLiteral("manifold")},
+                    {QStringLiteral("name"), QStringLiteral("Discharge Manifold")},
+                    {QStringLiteral("material"), QStringLiteral("St20")},
+                    {QStringLiteral("origin_mm"), QJsonArray{1100, 900, 120}},
+                    {QStringLiteral("dx_mm"), 500},
+                    {QStringLiteral("dy_mm"), 150},
+                    {QStringLiteral("dz_mm"), 250}
+                }
+            }},
+            {QStringLiteral("ports"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("P_PMP_OUT")},
+                    {QStringLiteral("node_id"), QStringLiteral("PMP-1")},
+                    {QStringLiteral("position_mm"), QJsonArray{600, 550, 320}},
+                    {QStringLiteral("direction"), QJsonArray{1, 0, 0}},
+                    {QStringLiteral("medium"), QStringLiteral("process_fluid")},
+                    {QStringLiteral("size_mm"), 50},
+                    {QStringLiteral("custom_port_tag"), QStringLiteral("KEEP_PORT_EXTRA")}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("P_HX_IN")},
+                    {QStringLiteral("node_id"), QStringLiteral("HX-1")},
+                    {QStringLiteral("position_mm"), QJsonArray{1100, 550, 300}},
+                    {QStringLiteral("direction"), QJsonArray{-1, 0, 0}},
+                    {QStringLiteral("medium"), QStringLiteral("process_fluid")},
+                    {QStringLiteral("size_mm"), 50}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("P_HX_OUT")},
+                    {QStringLiteral("node_id"), QStringLiteral("HX-1")},
+                    {QStringLiteral("position_mm"), QJsonArray{1700, 550, 300}},
+                    {QStringLiteral("direction"), QJsonArray{1, 0, 0}},
+                    {QStringLiteral("medium"), QStringLiteral("process_fluid")},
+                    {QStringLiteral("size_mm"), 50}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("P_TNK_IN")},
+                    {QStringLiteral("node_id"), QStringLiteral("TNK-1")},
+                    {QStringLiteral("position_mm"), QJsonArray{1900, 550, 290}},
+                    {QStringLiteral("direction"), QJsonArray{-1, 0, 0}},
+                    {QStringLiteral("medium"), QStringLiteral("process_fluid")},
+                    {QStringLiteral("size_mm"), 50}
+                }
+            }},
+            {QStringLiteral("routes_3d"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("RT_PROC_1")},
+                    {QStringLiteral("from_port_id"), QStringLiteral("P_PMP_OUT")},
+                    {QStringLiteral("to_port_id"), QStringLiteral("P_HX_IN")},
+                    {QStringLiteral("system"), QStringLiteral("PROC_A")},
+                    {QStringLiteral("medium"), QStringLiteral("process_fluid")},
+                    {QStringLiteral("kind"), QStringLiteral("pipe")},
+                    {QStringLiteral("diameter_mm"), 50},
+                    {QStringLiteral("min_bend_radius_mm"), 100},
+                    {QStringLiteral("slope_pct"), 2.0},
+                    {QStringLiteral("waypoints_mm"), QJsonArray{
+                        QJsonArray{600, 550, 320},
+                        QJsonArray{1100, 550, 300}
+                    }},
+                    {QStringLiteral("custom_route_tag"), QStringLiteral("KEEP_ROUTE_EXTRA")}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("RT_PROC_2")},
+                    {QStringLiteral("from_port_id"), QStringLiteral("P_HX_OUT")},
+                    {QStringLiteral("to_port_id"), QStringLiteral("P_TNK_IN")},
+                    {QStringLiteral("system"), QStringLiteral("PROC_A")},
+                    {QStringLiteral("medium"), QStringLiteral("process_fluid")},
+                    {QStringLiteral("kind"), QStringLiteral("pipe")},
+                    {QStringLiteral("diameter_mm"), 50},
+                    {QStringLiteral("min_bend_radius_mm"), 100},
+                    {QStringLiteral("slope_pct"), 2.0},
+                    {QStringLiteral("waypoints_mm"), QJsonArray{
+                        QJsonArray{1700, 550, 300},
+                        QJsonArray{1900, 550, 290}
+                    }}
+                }
+            }},
+            {QStringLiteral("constraints"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("C_CLR")},
+                    {QStringLiteral("kind"), QStringLiteral("clearance")},
+                    {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("HX-1")}},
+                    {QStringLiteral("min_mm"), 400.0}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("C_ALN")},
+                    {QStringLiteral("kind"), QStringLiteral("aligned")},
+                    {QStringLiteral("axis"), QStringLiteral("y")},
+                    {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("HX-1")}},
+                    {QStringLiteral("tolerance_mm"), 1.0}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("C_COAX")},
+                    {QStringLiteral("kind"), QStringLiteral("coaxial")},
+                    {QStringLiteral("axis"), QStringLiteral("x")},
+                    {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("HX-1")}},
+                    {QStringLiteral("tolerance_mm"), 1.0}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("C_MNT")},
+                    {QStringLiteral("kind"), QStringLiteral("mounted_on")},
+                    {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("FRM-1")}},
+                    {QStringLiteral("tolerance_mm"), 2.0}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("C_SLP")},
+                    {QStringLiteral("kind"), QStringLiteral("slope")},
+                    {QStringLiteral("targets"), QJsonArray{QStringLiteral("RT_PROC_1")}},
+                    {QStringLiteral("min_slope_pct"), 2.0}
+                },
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("C_NCL")},
+                    {QStringLiteral("kind"), QStringLiteral("no_clash")},
+                    {QStringLiteral("targets"), QJsonArray{QStringLiteral("PMP-1"), QStringLiteral("HX-1"), QStringLiteral("TNK-1"), QStringLiteral("MAN-1")}},
+                    {QStringLiteral("tolerance_mm"), 0.5}
+                }
+            }}
+        };
+    };
+
+    AiBuildingIr mechIr;
+    QVERIFY2(AiBuildingIr::fromJson(makeHealthyMechTwin(), mechIr, &err), qPrintable(err));
+    QCOMPARE(mechIr.ports.size(), 4);
+    QCOMPARE(mechIr.routes3d.size(), 2);
+    QCOMPARE(mechIr.ports.first().extra.value(QStringLiteral("custom_port_tag")).toString(), QStringLiteral("KEEP_PORT_EXTRA"));
+    QCOMPARE(mechIr.routes3d.first().extra.value(QStringLiteral("custom_route_tag")).toString(), QStringLiteral("KEEP_ROUTE_EXTRA"));
+
+    const QJsonObject rtObj = mechIr.toJson(false);
+    AiBuildingIr roundtripIr;
+    QVERIFY2(AiBuildingIr::fromJson(rtObj, roundtripIr, &err), qPrintable(err));
+    QCOMPARE(roundtripIr.ports.size(), 4);
+    QCOMPARE(roundtripIr.routes3d.size(), 2);
+    QCOMPARE(roundtripIr.ports.first().extra.value(QStringLiteral("custom_port_tag")).toString(), QStringLiteral("KEEP_PORT_EXTRA"));
+    QCOMPARE(roundtripIr.routes3d.first().extra.value(QStringLiteral("custom_route_tag")).toString(), QStringLiteral("KEEP_ROUTE_EXTRA"));
+
+    const AiIrValidationReport healthyVal = mechIr.validate();
+    QVERIFY2(healthyVal.ok, qPrintable(QJsonDocument(healthyVal.toJson()).toJson(QJsonDocument::Compact)));
+
+    // 2. Each of the 6 3D constraint kinds catches violations deterministically
+    auto expectConstraintViolation = [&](const QJsonObject &mutated, const QString &expectedCode) {
+        AiBuildingIr badIr;
+        QVERIFY2(AiBuildingIr::fromJson(mutated, badIr, &err), qPrintable(err));
+        const AiIrValidationReport vr = badIr.validate();
+        QVERIFY2(!vr.ok, qPrintable(QStringLiteral("Expected failure for %1").arg(expectedCode)));
+        QVERIFY2(hasIssueCode(vr, 6, expectedCode),
+                 qPrintable(QStringLiteral("Missing %1 in %2").arg(expectedCode, QString::fromUtf8(QJsonDocument(vr.toJson()).toJson(QJsonDocument::Compact)))));
+    };
+
+    { // clearance
+        QJsonObject j = makeHealthyMechTwin();
+        QJsonArray cs = j.value(QStringLiteral("constraints")).toArray();
+        QJsonObject c = cs.at(0).toObject();
+        c.insert(QStringLiteral("min_mm"), 900.0);
+        cs.replace(0, c);
+        j.insert(QStringLiteral("constraints"), cs);
+        expectConstraintViolation(j, QStringLiteral("constraint_clearance_violation"));
+    }
+    { // aligned
+        QJsonObject j = makeHealthyMechTwin();
+        QJsonArray ns = j.value(QStringLiteral("nodes")).toArray();
+        QJsonObject hx = ns.at(2).toObject();
+        hx.insert(QStringLiteral("origin_mm"), QJsonArray{1100, 480, 120});
+        ns.replace(2, hx);
+        j.insert(QStringLiteral("nodes"), ns);
+        expectConstraintViolation(j, QStringLiteral("constraint_aligned_violation"));
+    }
+    { // coaxial
+        QJsonObject j = makeHealthyMechTwin();
+        QJsonArray ns = j.value(QStringLiteral("nodes")).toArray();
+        QJsonObject hx = ns.at(2).toObject();
+        hx.insert(QStringLiteral("origin_mm"), QJsonArray{1100, 400, 220});
+        ns.replace(2, hx);
+        j.insert(QStringLiteral("nodes"), ns);
+        expectConstraintViolation(j, QStringLiteral("constraint_coaxial_violation"));
+    }
+    { // mounted_on
+        QJsonObject j = makeHealthyMechTwin();
+        QJsonArray ns = j.value(QStringLiteral("nodes")).toArray();
+        QJsonObject pmp = ns.at(1).toObject();
+        pmp.insert(QStringLiteral("origin_mm"), QJsonArray{200, 400, 250});
+        ns.replace(1, pmp);
+        j.insert(QStringLiteral("nodes"), ns);
+        expectConstraintViolation(j, QStringLiteral("constraint_mounted_on_violation"));
+    }
+    { // slope
+        QJsonObject j = makeHealthyMechTwin();
+        QJsonArray rs = j.value(QStringLiteral("routes_3d")).toArray();
+        QJsonObject r0 = rs.at(0).toObject();
+        r0.insert(QStringLiteral("waypoints_mm"), QJsonArray{QJsonArray{600, 550, 320}, QJsonArray{1100, 550, 320}});
+        rs.replace(0, r0);
+        j.insert(QStringLiteral("routes_3d"), rs);
+        expectConstraintViolation(j, QStringLiteral("constraint_slope_violation"));
+    }
+    { // no_clash
+        QJsonObject j = makeHealthyMechTwin();
+        QJsonArray ns = j.value(QStringLiteral("nodes")).toArray();
+        QJsonObject hx = ns.at(2).toObject();
+        hx.insert(QStringLiteral("origin_mm"), QJsonArray{400, 400, 120});
+        ns.replace(2, hx);
+        j.insert(QStringLiteral("nodes"), ns);
+        expectConstraintViolation(j, QStringLiteral("constraint_no_clash_violation"));
+    }
+
+    // 3. B1 (aec_building_v1) structural block -> IFC4 with Footing, Column, Beam, Slab, Member
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    QFile exFile(exPath);
+    QVERIFY(exFile.open(QIODevice::ReadOnly));
+    QJsonObject b1Obj = QJsonDocument::fromJson(exFile.readAll()).object();
+    b1Obj.insert(QStringLiteral("structural"), QJsonObject{
+        {QStringLiteral("footings"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("FTG-1")},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("position_mm"), QJsonArray{5000, 4500, -400}},
+                {QStringLiteral("size_mm"), QJsonArray{1200, 1200, 400}},
+                {QStringLiteral("material"), QStringLiteral("B25")}
+            }
+        }},
+        {QStringLiteral("columns"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("COL-1")},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("position_mm"), QJsonArray{5000, 4500, 0}},
+                {QStringLiteral("size_mm"), QJsonArray{300, 300, 2800}},
+                {QStringLiteral("material"), QStringLiteral("B25")}
+            }
+        }},
+        {QStringLiteral("beams"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("BM-1")},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("start_mm"), QJsonArray{0, 4500, 2600}},
+                {QStringLiteral("end_mm"), QJsonArray{10000, 4500, 2600}},
+                {QStringLiteral("width_mm"), 250},
+                {QStringLiteral("height_mm"), 400},
+                {QStringLiteral("material"), QStringLiteral("B25")}
+            }
+        }},
+        {QStringLiteral("slabs"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("SLB-S1")},
+                {QStringLiteral("level"), QStringLiteral("L1")},
+                {QStringLiteral("origin_mm"), QJsonArray{0, 0, -200}},
+                {QStringLiteral("size_mm"), QJsonArray{10000, 9000, 200}},
+                {QStringLiteral("material"), QStringLiteral("B25")}
+            }
+        }},
+        {QStringLiteral("members"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("MBR-RAF-1")},
+                {QStringLiteral("level"), QStringLiteral("L2")},
+                {QStringLiteral("start_mm"), QJsonArray{0, 4500, 5600}},
+                {QStringLiteral("end_mm"), QJsonArray{5000, 4500, 7400}},
+                {QStringLiteral("width_mm"), 100},
+                {QStringLiteral("height_mm"), 200},
+                {QStringLiteral("material"), QStringLiteral("Pine C24")}
+            }
+        }}
+    });
+
+    AiBuildingIr b1Ir;
+    QVERIFY2(AiBuildingIr::fromJson(b1Obj, b1Ir, &err), qPrintable(err));
+    const AiIrValidationReport b1Val = b1Ir.validate();
+    QVERIFY2(b1Val.ok, qPrintable(QJsonDocument(b1Val.toJson()).toJson(QJsonDocument::Compact)));
+
+    const QString b1IfcPath = tmp.filePath(QStringLiteral("b1_struct.ifc"));
+    AiIfcBuildOptions ifcOpts;
+    ifcOpts.schema = QStringLiteral("IFC4");
+    ifcOpts.outputPath = b1IfcPath;
+    AiIfcBuildResult ifcRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(b1Ir, ifcOpts, ifcRes), qPrintable(ifcRes.error));
+    QVERIFY(ifcRes.ok);
+    QVERIFY(ifcRes.footingCount >= 1);
+    QVERIFY(ifcRes.columnCount >= 1);
+    QVERIFY(ifcRes.beamCount >= 1);
+    QVERIFY(ifcRes.memberCount >= 1);
+
+    const QJsonObject aud = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), b1IfcPath}});
+    QVERIFY2(aud.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(aud).toJson(QJsonDocument::Compact)));
+    const QJsonObject audRes = aud.value(QStringLiteral("result")).toObject();
+    QCOMPARE(audRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
+    QCOMPARE(audRes.value(QStringLiteral("error_count")).toInt(-1), 0);
+
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(b1IfcPath);
+    QSet<QString> foundClasses;
+    for (const auto &el : idx.elements()) foundClasses.insert(el.ifcClass.toUpper());
+    QVERIFY(foundClasses.contains(QStringLiteral("IFCFOOTING")));
+    QVERIFY(foundClasses.contains(QStringLiteral("IFCCOLUMN")));
+    QVERIFY(foundClasses.contains(QStringLiteral("IFCBEAM")));
+    QVERIFY(foundClasses.contains(QStringLiteral("IFCSLAB")));
+    QVERIFY(foundClasses.contains(QStringLiteral("IFCMEMBER")));
+
+    // 4. B2 (mech_assembly_v1) hierarchy with ports[] + routes_3d[] -> STEP AP214
+    const QString b2StepPath = tmp.filePath(QStringLiteral("b2_module.step"));
+    QVERIFY2(AiStepExchange::exportStepFromTwin(mechIr, b2StepPath, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(b2StepPath));
+    AiParametric3dModel stepModel;
+    AiStepInspectSummary stepSum;
+    QVERIFY2(AiStepExchange::importStep(b2StepPath, stepModel, &stepSum, &err), qPrintable(err));
+    QVERIFY(stepSum.partsCount >= 5);
+    QVERIFY(stepModel.totalMassKg > 0.0);
 }
 
 QTEST_MAIN(tst_AiTwin)

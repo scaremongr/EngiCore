@@ -1893,6 +1893,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"disciplines", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional array of discipline tags (e.g. ['AR','KR','EOM']); default = disciplines from twin.json / artifact paths, else ['AR']."}}},
             {"include_elevations_and_sections", propBool("Include the multi-sheet elevations/sections DWG bundle (default true).")},
             {"include_ifc", propBool("Include IFC4 model export (default true).")},
+            {"include_step", propBool("Include STEP AP214 assembly export (default true for mech_assembly_v1).")},
             {"include_pdf_album", propBool("Include merged PDF album of all generated DWG sheets (default true).")},
             {"plot_style", propString("Optional plot style preset forwarded to publish_dwg_album.")},
             {"plot_style_path", propString("Optional .ctb/.stb path forwarded to publish_dwg_album.")},

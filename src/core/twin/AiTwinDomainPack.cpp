@@ -171,17 +171,30 @@ public:
             }
         }
 
+        QSet<QString> portIds;
+        for (const AiTwinPort3d &p : ir.ports) {
+            if (!p.id.trimmed().isEmpty()) portIds.insert(p.id.trimmed().toLower());
+        }
+        QSet<QString> routeIds;
+        for (const AiTwinRoute3d &r : ir.routes3d) {
+            if (!r.id.trimmed().isEmpty()) routeIds.insert(r.id.trimmed().toLower());
+        }
+
         for (const QJsonValue &val : ir.constraints) {
             const QJsonObject obj = val.toObject();
             const QString cid = obj.value(QStringLiteral("id")).toString().trimmed();
             const QJsonArray targets = obj.value(QStringLiteral("targets")).toArray();
             for (const QJsonValue &tv : targets) {
                 const QString target = tv.toString().trimmed();
-                if (target.isEmpty()) {
+                if (target.isEmpty() || target == QLatin1String("*")) {
                     continue;
                 }
                 const QString lower = target.toLower();
-                if (lower.startsWith(QStringLiteral("datum:")) || lower.startsWith(QStringLiteral("param:"))) {
+                if (lower.startsWith(QStringLiteral("datum:")) || lower.startsWith(QStringLiteral("param:")) ||
+                    lower.startsWith(QStringLiteral("port:")) || lower.startsWith(QStringLiteral("route:"))) {
+                    continue;
+                }
+                if (portIds.contains(lower) || routeIds.contains(lower)) {
                     continue;
                 }
                 if (!nodeIds.isEmpty() && !nodeIds.contains(lower)) {

@@ -15,6 +15,7 @@
 #include "AiEngineeringTools.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiStepExchange.h"
 #include "engineering/AiSystemSolvers.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
@@ -2625,8 +2626,10 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
     if (disciplines.isEmpty()) disciplines = quota02Disciplines(ir);
     if (disciplines.isEmpty()) disciplines.append(QStringLiteral("AR"));
 
+    const bool isMechTwin = AiMechAssemblyProjector::isMechDomain(ir.effectiveDomain());
     const bool includeViews = arguments.value(QStringLiteral("include_elevations_and_sections")).toBool(true);
     const bool includeIfc = arguments.value(QStringLiteral("include_ifc")).toBool(true);
+    const bool includeStep = arguments.value(QStringLiteral("include_step")).toBool(isMechTwin);
     const bool includePdf = arguments.value(QStringLiteral("include_pdf_album")).toBool(true);
     const bool renderPreview = arguments.value(QStringLiteral("also_render_preview")).toBool(false);
     const QString sheetFormatArg = arguments.value(QStringLiteral("sheet_format")).toString().trimmed();
@@ -2829,7 +2832,10 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             }
             AiLayout2dScene scene;
             QString projErr;
-            if (!AiTwinDwgProjector::projectPlan(ir, popts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {
+            const bool projected = (isMechTwin && lv.isEmpty())
+                ? AiMechAssemblyProjector().project(ir, popts, scene, hasOverrides ? &overrides : nullptr, &projErr)
+                : AiTwinDwgProjector::projectPlan(ir, popts, scene, hasOverrides ? &overrides : nullptr, &projErr);
+            if (!projected) {
                 return fail(projErr.isEmpty()
                                 ? QStringLiteral("Ошибка проекции листа %1/%2.").arg(disc, lv)
                                 : projErr,
@@ -2945,6 +2951,30 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         appendResultWarnings(ifcResp);
     }
 
+    // STEP AP214 export via AiStepExchange (enabled by default for mech_assembly_v1).
+    QString stepFinalPath;
+    if (includeStep && !ir.nodes.isEmpty()) {
+        if (AiToolCancellation::isCancelled()) return cancelledFail();
+        const QString baseName = projectCode.isEmpty() ? QStringLiteral("Project") : quota02Token(projectCode);
+        const QString fileName = QStringLiteral("%1_Assembly.step").arg(baseName);
+        PkgOut out;
+        out.kind = QStringLiteral("step");
+        out.stagingPath = QDir(stagingDir).filePath(fileName);
+        out.finalPath = QDir(outputDirCanon).filePath(fileName);
+        if (const AiTwinArtifact *decl = pickExistingKindArtifact(QStringLiteral("step"))) {
+            out.logicalId = decl->logicalId;
+            out.finalPath = artifactResolvedAbs(*decl);
+            usedArtifactIds.insert(decl->logicalId);
+        }
+        QString stepErr;
+        if (!AiStepExchange::exportStepFromTwin(ir, out.stagingPath, &stepErr)) {
+            return fail(stepErr.isEmpty() ? QStringLiteral("Ошибка экспорта STEP AP214.") : stepErr);
+        }
+        if (AiToolCancellation::isCancelled()) return cancelledFail();
+        stepFinalPath = out.finalPath;
+        outputs.append(out);
+    }
+
     // Merged PDF album via AiDwgEngine::publishDwgAlbum over the generated DWG files.
     QString pdfFinalPath;
     if (includePdf) {
@@ -3057,6 +3087,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             }
             if (o.kind == QLatin1String("pdf")) baseId = QStringLiteral("pkg_album_pdf");
             if (o.kind == QLatin1String("ifc")) baseId = QStringLiteral("pkg_bim_ifc");
+            if (o.kind == QLatin1String("step")) baseId = QStringLiteral("pkg_assembly_step");
             logicalId = baseId;
             int suffix = 2;
             while (ir.findArtifact(logicalId) != nullptr) {
@@ -3111,6 +3142,9 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
     }());
     result.insert(QStringLiteral("pdf_album_path"), QDir::toNativeSeparators(pdfFinalPath));
     result.insert(QStringLiteral("ifc_path"), QDir::toNativeSeparators(ifcFinalPath));
+    if (!stepFinalPath.isEmpty()) {
+        result.insert(QStringLiteral("step_path"), QDir::toNativeSeparators(stepFinalPath));
+    }
     result.insert(QStringLiteral("sync_status"), packageInSync ? QStringLiteral("IN_SYNC") : QStringLiteral("OUT_OF_SYNC"));
     result.insert(QStringLiteral("project_sync_status"), wholeSync.inSync ? QStringLiteral("IN_SYNC") : QStringLiteral("OUT_OF_SYNC"));
     result.insert(QStringLiteral("artifacts_stamped"), stampedCount);

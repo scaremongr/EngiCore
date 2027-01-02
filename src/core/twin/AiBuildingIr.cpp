@@ -1521,6 +1521,293 @@ bool AiInterfaceRequest::fromJson(const QJsonObject &obj, AiInterfaceRequest &ou
     return true;
 }
 
+QJsonObject AiTwinPort3d::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("position_mm"), vec3ToJson(positionMm)},
+        {QStringLiteral("direction"), vec3ToJson(direction)}
+    };
+    if (!nodeId.isEmpty()) o.insert(QStringLiteral("node_id"), nodeId);
+    if (!medium.isEmpty()) o.insert(QStringLiteral("medium"), medium);
+    if (diameterMm > 0.0) o.insert(QStringLiteral("diameter_mm"), diameterMm);
+    if (widthMm > 0.0) o.insert(QStringLiteral("width_mm"), widthMm);
+    if (heightMm > 0.0) o.insert(QStringLiteral("height_mm"), heightMm);
+    return withExtra(o, extra);
+}
+
+bool AiTwinPort3d::fromJson(const QJsonObject &obj, AiTwinPort3d &out, QString *errOut)
+{
+    out = AiTwinPort3d{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (out.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'ports[].id' обязательно и не должно быть пустым.");
+        return false;
+    }
+    out.nodeId = obj.value(QStringLiteral("node_id")).toString().trimmed();
+    if (out.nodeId.isEmpty()) out.nodeId = obj.value(QStringLiteral("owner_id")).toString().trimmed();
+    if (obj.contains(QStringLiteral("position_mm")) && !readVec3(obj.value(QStringLiteral("position_mm")), out.positionMm)) {
+        if (errOut) *errOut = QStringLiteral("Поле 'ports[].position_mm' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+        return false;
+    }
+    if (obj.contains(QStringLiteral("direction"))) {
+        if (!readVec3(obj.value(QStringLiteral("direction")), out.direction)) {
+            if (errOut) *errOut = QStringLiteral("Поле 'ports[].direction' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+            return false;
+        }
+    }
+    out.medium = obj.value(QStringLiteral("medium")).toString().trimmed();
+    if (obj.contains(QStringLiteral("diameter_mm"))) {
+        out.diameterMm = obj.value(QStringLiteral("diameter_mm")).toDouble(0.0);
+    } else if (obj.contains(QStringLiteral("size_mm")) && obj.value(QStringLiteral("size_mm")).isDouble()) {
+        out.diameterMm = obj.value(QStringLiteral("size_mm")).toDouble(0.0);
+    }
+    out.widthMm = obj.value(QStringLiteral("width_mm")).toDouble(0.0);
+    out.heightMm = obj.value(QStringLiteral("height_mm")).toDouble(0.0);
+    out.extra = unknownFields(obj, {
+        "id", "node_id", "owner_id", "position_mm", "direction",
+        "medium", "diameter_mm", "size_mm", "width_mm", "height_mm"
+    });
+    return true;
+}
+
+double AiTwinRoute3d::totalLengthMm() const
+{
+    double sum = 0.0;
+    for (int i = 1; i < waypointsMm.size(); ++i) {
+        const double dx = waypointsMm[i][0] - waypointsMm[i - 1][0];
+        const double dy = waypointsMm[i][1] - waypointsMm[i - 1][1];
+        const double dz = waypointsMm[i][2] - waypointsMm[i - 1][2];
+        sum += std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    return sum;
+}
+
+QJsonObject AiTwinRoute3d::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("from_port_id"), fromPortId},
+        {QStringLiteral("to_port_id"), toPortId},
+        {QStringLiteral("kind"), kind.isEmpty() ? QStringLiteral("pipe") : kind}
+    };
+    if (!system.isEmpty()) o.insert(QStringLiteral("system"), system);
+    if (!medium.isEmpty()) o.insert(QStringLiteral("medium"), medium);
+    if (diameterMm > 0.0) o.insert(QStringLiteral("diameter_mm"), diameterMm);
+    if (widthMm > 0.0) o.insert(QStringLiteral("width_mm"), widthMm);
+    if (heightMm > 0.0) o.insert(QStringLiteral("height_mm"), heightMm);
+    if (minBendRadiusMm > 0.0) o.insert(QStringLiteral("min_bend_radius_mm"), minBendRadiusMm);
+    if (std::abs(slopePct) > 1e-9) o.insert(QStringLiteral("slope_pct"), slopePct);
+    if (!waypointsMm.isEmpty()) {
+        QJsonArray wp;
+        for (const auto &p : waypointsMm) wp.append(vec3ToJson(p));
+        o.insert(QStringLiteral("waypoints_mm"), wp);
+    }
+    return withExtra(o, extra);
+}
+
+bool AiTwinRoute3d::fromJson(const QJsonObject &obj, AiTwinRoute3d &out, QString *errOut)
+{
+    out = AiTwinRoute3d{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (out.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'routes_3d[].id' обязательно и не должно быть пустым.");
+        return false;
+    }
+    out.fromPortId = obj.value(QStringLiteral("from_port_id")).toString().trimmed();
+    out.toPortId = obj.value(QStringLiteral("to_port_id")).toString().trimmed();
+    out.system = obj.value(QStringLiteral("system")).toString().trimmed();
+    out.medium = obj.value(QStringLiteral("medium")).toString().trimmed();
+    const QString k = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+    out.kind = k.isEmpty() ? QStringLiteral("pipe") : k;
+    out.diameterMm = obj.value(QStringLiteral("diameter_mm")).toDouble(0.0);
+    out.widthMm = obj.value(QStringLiteral("width_mm")).toDouble(0.0);
+    out.heightMm = obj.value(QStringLiteral("height_mm")).toDouble(0.0);
+    out.minBendRadiusMm = obj.value(QStringLiteral("min_bend_radius_mm")).toDouble(0.0);
+    out.slopePct = obj.value(QStringLiteral("slope_pct")).toDouble(0.0);
+    if (obj.contains(QStringLiteral("waypoints_mm"))) {
+        if (!obj.value(QStringLiteral("waypoints_mm")).isArray()) {
+            if (errOut) *errOut = QStringLiteral("Поле 'routes_3d[].waypoints_mm' для '%1' должно быть массивом.").arg(out.id);
+            return false;
+        }
+        const QJsonArray wp = obj.value(QStringLiteral("waypoints_mm")).toArray();
+        for (int i = 0; i < wp.size(); ++i) {
+            std::array<double, 3> p{0.0, 0.0, 0.0};
+            if (!readVec3(wp.at(i), p)) {
+                if (errOut) *errOut = QStringLiteral("Точка routes_3d[%1].waypoints_mm[%2] должна быть массивом из 3 чисел.").arg(out.id).arg(i);
+                return false;
+            }
+            out.waypointsMm.append(p);
+        }
+    }
+    out.extra = unknownFields(obj, {
+        "id", "from_port_id", "to_port_id", "system", "medium", "kind",
+        "diameter_mm", "width_mm", "height_mm", "min_bend_radius_mm", "slope_pct", "waypoints_mm"
+    });
+    return true;
+}
+
+QJsonObject AiStructuralBoxItem::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("id"), id},
+        {isOriginCorner ? QStringLiteral("origin_mm") : QStringLiteral("position_mm"), vec3ToJson(positionMm)},
+        {QStringLiteral("size_mm"), vec3ToJson(sizeMm)}
+    };
+    if (!level.isEmpty()) o.insert(QStringLiteral("level"), level);
+    if (!name.isEmpty()) o.insert(QStringLiteral("name"), name);
+    if (!material.isEmpty()) o.insert(QStringLiteral("material"), material);
+    return withExtra(o, extra);
+}
+
+bool AiStructuralBoxItem::fromJson(const QJsonObject &obj, AiStructuralBoxItem &out, bool defaultOriginCorner, QString *errOut)
+{
+    out = AiStructuralBoxItem{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (out.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Элемент 'structural' должен содержать непустой 'id'.");
+        return false;
+    }
+    out.level = obj.value(QStringLiteral("level")).toString().trimmed();
+    out.name = obj.value(QStringLiteral("name")).toString().trimmed();
+    out.material = obj.value(QStringLiteral("material")).toString().trimmed();
+    if (obj.contains(QStringLiteral("origin_mm"))) {
+        if (!readVec3(obj.value(QStringLiteral("origin_mm")), out.positionMm)) {
+            if (errOut) *errOut = QStringLiteral("Поле 'origin_mm' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+            return false;
+        }
+        out.isOriginCorner = true;
+    } else if (obj.contains(QStringLiteral("position_mm"))) {
+        if (!readVec3(obj.value(QStringLiteral("position_mm")), out.positionMm)) {
+            if (errOut) *errOut = QStringLiteral("Поле 'position_mm' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+            return false;
+        }
+        out.isOriginCorner = defaultOriginCorner;
+    } else {
+        out.isOriginCorner = defaultOriginCorner;
+    }
+    if (!readVec3(obj.value(QStringLiteral("size_mm")), out.sizeMm)) {
+        if (errOut) *errOut = QStringLiteral("Поле 'size_mm' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+        return false;
+    }
+    out.extra = unknownFields(obj, {"id", "level", "name", "material", "origin_mm", "position_mm", "size_mm"});
+    return true;
+}
+
+double AiStructuralLinearItem::lengthMm() const
+{
+    const double dx = endMm[0] - startMm[0];
+    const double dy = endMm[1] - startMm[1];
+    const double dz = endMm[2] - startMm[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+QJsonObject AiStructuralLinearItem::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("start_mm"), vec3ToJson(startMm)},
+        {QStringLiteral("end_mm"), vec3ToJson(endMm)},
+        {QStringLiteral("width_mm"), widthMm},
+        {QStringLiteral("height_mm"), heightMm}
+    };
+    if (!level.isEmpty()) o.insert(QStringLiteral("level"), level);
+    if (!name.isEmpty()) o.insert(QStringLiteral("name"), name);
+    if (!material.isEmpty()) o.insert(QStringLiteral("material"), material);
+    return withExtra(o, extra);
+}
+
+bool AiStructuralLinearItem::fromJson(const QJsonObject &obj, AiStructuralLinearItem &out, QString *errOut)
+{
+    out = AiStructuralLinearItem{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (out.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Линейный элемент 'structural' должен содержать непустой 'id'.");
+        return false;
+    }
+    out.level = obj.value(QStringLiteral("level")).toString().trimmed();
+    out.name = obj.value(QStringLiteral("name")).toString().trimmed();
+    out.material = obj.value(QStringLiteral("material")).toString().trimmed();
+    if (!readVec3(obj.value(QStringLiteral("start_mm")), out.startMm) ||
+        !readVec3(obj.value(QStringLiteral("end_mm")), out.endMm)) {
+        if (errOut) *errOut = QStringLiteral("Поля 'start_mm' и 'end_mm' для '%1' должны быть массивами из 3 чисел.").arg(out.id);
+        return false;
+    }
+    out.widthMm = obj.value(QStringLiteral("width_mm")).toDouble(0.0);
+    out.heightMm = obj.value(QStringLiteral("height_mm")).toDouble(0.0);
+    out.extra = unknownFields(obj, {"id", "level", "name", "material", "start_mm", "end_mm", "width_mm", "height_mm"});
+    return true;
+}
+
+bool AiBuildingStructural::isEmpty() const
+{
+    return footings.isEmpty() && columns.isEmpty() && beams.isEmpty() && slabs.isEmpty() && members.isEmpty();
+}
+
+QJsonObject AiBuildingStructural::toJson() const
+{
+    QJsonObject o;
+    auto writeBox = [&](const char *k, const QList<AiStructuralBoxItem> &list) {
+        if (list.isEmpty()) return;
+        QJsonArray arr;
+        for (const auto &it : list) arr.append(it.toJson());
+        o.insert(QLatin1String(k), arr);
+    };
+    auto writeLin = [&](const char *k, const QList<AiStructuralLinearItem> &list) {
+        if (list.isEmpty()) return;
+        QJsonArray arr;
+        for (const auto &it : list) arr.append(it.toJson());
+        o.insert(QLatin1String(k), arr);
+    };
+    writeBox("footings", footings);
+    writeBox("columns", columns);
+    writeLin("beams", beams);
+    writeBox("slabs", slabs);
+    writeLin("members", members);
+    return withExtra(o, extra);
+}
+
+bool AiBuildingStructural::fromJson(const QJsonObject &obj, AiBuildingStructural &out, QString *errOut)
+{
+    out = AiBuildingStructural{};
+    out.present = true;
+    auto readBox = [&](const char *k, QList<AiStructuralBoxItem> &list, bool defaultCorner) -> bool {
+        const QString key = QLatin1String(k);
+        if (!obj.contains(key)) return true;
+        if (!obj.value(key).isArray()) {
+            if (errOut) *errOut = QStringLiteral("Поле 'structural.%1' должно быть массивом.").arg(key);
+            return false;
+        }
+        for (const QJsonValue &v : obj.value(key).toArray()) {
+            AiStructuralBoxItem it;
+            if (!AiStructuralBoxItem::fromJson(v.toObject(), it, defaultCorner, errOut)) return false;
+            list.append(it);
+        }
+        return true;
+    };
+    auto readLin = [&](const char *k, QList<AiStructuralLinearItem> &list) -> bool {
+        const QString key = QLatin1String(k);
+        if (!obj.contains(key)) return true;
+        if (!obj.value(key).isArray()) {
+            if (errOut) *errOut = QStringLiteral("Поле 'structural.%1' должно быть массивом.").arg(key);
+            return false;
+        }
+        for (const QJsonValue &v : obj.value(key).toArray()) {
+            AiStructuralLinearItem it;
+            if (!AiStructuralLinearItem::fromJson(v.toObject(), it, errOut)) return false;
+            list.append(it);
+        }
+        return true;
+    };
+    if (!readBox("footings", out.footings, false)) return false;
+    if (!readBox("columns", out.columns, false)) return false;
+    if (!readLin("beams", out.beams)) return false;
+    if (!readBox("slabs", out.slabs, true)) return false;
+    if (!readLin("members", out.members)) return false;
+    out.extra = unknownFields(obj, {"footings", "columns", "beams", "slabs", "members"});
+    return true;
+}
+
 QString AiBuildingIr::effectiveDomain() const
 {
     const QString d = domain.trimmed();
@@ -1597,6 +1884,9 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
             if (mep.present) {
                 domData.insert(QStringLiteral("mep"), mep.toJson());
             }
+            if (structural.present && !structural.isEmpty()) {
+                domData.insert(QStringLiteral("structural"), structural.toJson());
+            }
         }
 
         QJsonObject root{
@@ -1609,6 +1899,16 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
             {QStringLiteral("constraints"), constraints},
             {QStringLiteral("domain_data"), domData}
         };
+        if (!ports.isEmpty()) {
+            QJsonArray pArr;
+            for (const AiTwinPort3d &p : ports) pArr.append(p.toJson());
+            root.insert(QStringLiteral("ports"), pArr);
+        }
+        if (!routes3d.isEmpty()) {
+            QJsonArray rArr;
+            for (const AiTwinRoute3d &r : routes3d) rArr.append(r.toJson());
+            root.insert(QStringLiteral("routes_3d"), rArr);
+        }
         if (!ownerScopes.isEmpty()) {
             root.insert(QStringLiteral("owner_scopes"), ownerScopes);
         }
@@ -1647,6 +1947,19 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
     }
     if (mep.present) {
         root.insert(QStringLiteral("mep"), mep.toJson());
+    }
+    if (structural.present && !structural.isEmpty()) {
+        root.insert(QStringLiteral("structural"), structural.toJson());
+    }
+    if (!ports.isEmpty()) {
+        QJsonArray pArr;
+        for (const AiTwinPort3d &p : ports) pArr.append(p.toJson());
+        root.insert(QStringLiteral("ports"), pArr);
+    }
+    if (!routes3d.isEmpty()) {
+        QJsonArray rArr;
+        for (const AiTwinRoute3d &r : routes3d) rArr.append(r.toJson());
+        root.insert(QStringLiteral("routes_3d"), rArr);
     }
     if (!ownerScopes.isEmpty()) {
         root.insert(QStringLiteral("owner_scopes"), ownerScopes);
@@ -1827,11 +2140,11 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
 
     {
         // Keys that another section replaces (levels next to datums, walls next to domain_data) are kept as they are too.
-        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "datums", "domain_data", "owner_scopes", "interface_requests", "artifacts"};
+        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "ports", "routes_3d", "datums", "domain_data", "owner_scopes", "interface_requests", "artifacts"};
         if (!obj.contains(QStringLiteral("datums"))) used << QStringLiteral("grid") << QStringLiteral("levels");
         if (!obj.contains(QStringLiteral("domain_data")))
             used << QStringLiteral("wall_types") << QStringLiteral("walls") << QStringLiteral("openings") << QStringLiteral("shafts")
-                 << QStringLiteral("rooms") << QStringLiteral("roof") << QStringLiteral("mep");
+                 << QStringLiteral("rooms") << QStringLiteral("roof") << QStringLiteral("mep") << QStringLiteral("structural");
         for (auto it = obj.begin(); it != obj.end(); ++it) {
             if (!used.contains(it.key())) ir.rootExtra.insert(it.key(), it.value());
         }
@@ -1841,6 +2154,38 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
                 return false;
             }
             ir.ownerScopes = obj.value(QStringLiteral("owner_scopes")).toObject();
+        }
+        if (obj.contains(QStringLiteral("ports"))) {
+            if (!obj.value(QStringLiteral("ports")).isArray()) {
+                if (errOut) *errOut = QStringLiteral("Поле 'ports' должно быть массивом.");
+                return false;
+            }
+            const QJsonArray pArr = obj.value(QStringLiteral("ports")).toArray();
+            for (int i = 0; i < pArr.size(); ++i) {
+                if (!pArr.at(i).isObject()) {
+                    if (errOut) *errOut = QStringLiteral("Элемент ports[%1] должен быть объектом.").arg(i);
+                    return false;
+                }
+                AiTwinPort3d p;
+                if (!AiTwinPort3d::fromJson(pArr.at(i).toObject(), p, errOut)) return false;
+                ir.ports.append(p);
+            }
+        }
+        if (obj.contains(QStringLiteral("routes_3d"))) {
+            if (!obj.value(QStringLiteral("routes_3d")).isArray()) {
+                if (errOut) *errOut = QStringLiteral("Поле 'routes_3d' должно быть массивом.");
+                return false;
+            }
+            const QJsonArray rArr = obj.value(QStringLiteral("routes_3d")).toArray();
+            for (int i = 0; i < rArr.size(); ++i) {
+                if (!rArr.at(i).isObject()) {
+                    if (errOut) *errOut = QStringLiteral("Элемент routes_3d[%1] должен быть объектом.").arg(i);
+                    return false;
+                }
+                AiTwinRoute3d r;
+                if (!AiTwinRoute3d::fromJson(rArr.at(i).toObject(), r, errOut)) return false;
+                ir.routes3d.append(r);
+            }
         }
         if (obj.contains(QStringLiteral("interface_requests"))) {
             if (!obj.value(QStringLiteral("interface_requests")).isArray()) {
@@ -1871,7 +2216,8 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
         domainObj = obj.value(QStringLiteral("domain_data")).toObject();
         static const QSet<QString> kKnownAecDomainKeys = {
             QStringLiteral("wall_types"), QStringLiteral("walls"), QStringLiteral("openings"),
-            QStringLiteral("shafts"), QStringLiteral("rooms"), QStringLiteral("roof"), QStringLiteral("mep")
+            QStringLiteral("shafts"), QStringLiteral("rooms"), QStringLiteral("roof"), QStringLiteral("mep"),
+            QStringLiteral("structural")
         };
         for (auto it = domainObj.begin(); it != domainObj.end(); ++it) {
             if (!kKnownAecDomainKeys.contains(it.key())) {
@@ -1881,6 +2227,16 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
     } else if (hasTwoLayer && aec && !obj.contains(QStringLiteral("walls"))) {
         if (errOut) *errOut = QStringLiteral("Отсутствует обязательный объект 'domain_data'.");
         return false;
+    }
+
+    if (domainObj.contains(QStringLiteral("structural"))) {
+        if (!domainObj.value(QStringLiteral("structural")).isObject()) {
+            if (errOut) *errOut = QStringLiteral("Поле 'structural' должно быть объектом.");
+            return false;
+        }
+        if (!AiBuildingStructural::fromJson(domainObj.value(QStringLiteral("structural")).toObject(), ir.structural, errOut)) return false;
+    } else if (obj.contains(QStringLiteral("structural")) && obj.value(QStringLiteral("structural")).isObject()) {
+        if (!AiBuildingStructural::fromJson(obj.value(QStringLiteral("structural")).toObject(), ir.structural, errOut)) return false;
     }
 
     if (aec) {
@@ -2862,6 +3218,13 @@ AiIrValidationReport AiBuildingIr::validate() const
         for (const AiElectricalPanel &p : mep.electricalPanels) if (!p.id.isEmpty()) knownIds.insert(normKey(p.id));
         for (const AiMepSegment &seg : mep.segments) if (!seg.id.isEmpty()) knownIds.insert(normKey(seg.id));
         for (const AiMepTerminal &term : mep.terminals) if (!term.id.isEmpty()) knownIds.insert(normKey(term.id));
+        for (const AiStructuralBoxItem &it : structural.footings) if (!it.id.isEmpty()) knownIds.insert(normKey(it.id));
+        for (const AiStructuralBoxItem &it : structural.columns) if (!it.id.isEmpty()) knownIds.insert(normKey(it.id));
+        for (const AiStructuralLinearItem &it : structural.beams) if (!it.id.isEmpty()) knownIds.insert(normKey(it.id));
+        for (const AiStructuralBoxItem &it : structural.slabs) if (!it.id.isEmpty()) knownIds.insert(normKey(it.id));
+        for (const AiStructuralLinearItem &it : structural.members) if (!it.id.isEmpty()) knownIds.insert(normKey(it.id));
+        for (const AiTwinPort3d &p : ports) if (!p.id.isEmpty()) knownIds.insert(normKey(p.id));
+        for (const AiTwinRoute3d &r : routes3d) if (!r.id.isEmpty()) knownIds.insert(normKey(r.id));
         for (const QJsonValue &nv : nodes) {
             const QString nid = nv.toObject().value(QStringLiteral("id")).toString().trimmed();
             if (!nid.isEmpty()) knownIds.insert(normKey(nid));
@@ -2902,6 +3265,63 @@ AiIrValidationReport AiBuildingIr::validate() const
         }
     }
 
+    if (!ports.isEmpty() || !routes3d.isEmpty()) {
+        QSet<QString> knownOwnerIds;
+        for (const QJsonValue &nv : nodes) {
+            const QString nid = nv.toObject().value(QStringLiteral("id")).toString().trimmed();
+            if (!nid.isEmpty()) knownOwnerIds.insert(normKey(nid));
+        }
+        for (const AiBuildingWall &w : walls) if (!w.id.isEmpty()) knownOwnerIds.insert(normKey(w.id));
+        for (const AiBuildingRoom &r : rooms) if (!r.id.isEmpty()) knownOwnerIds.insert(normKey(r.id));
+        for (const AiMepTerminal &t : mep.terminals) if (!t.id.isEmpty()) knownOwnerIds.insert(normKey(t.id));
+        for (const AiElectricalPanel &p : mep.electricalPanels) if (!p.id.isEmpty()) knownOwnerIds.insert(normKey(p.id));
+
+        QSet<QString> portIds;
+        for (const AiTwinPort3d &p : ports) {
+            const QString pk = normKey(p.id);
+            if (portIds.contains(pk)) {
+                addError(3, QStringLiteral("duplicate_port_id"), p.id,
+                         QStringLiteral("Дублирующийся id порта '%1'.").arg(p.id));
+            }
+            portIds.insert(pk);
+            const double dirLen = std::sqrt(p.direction[0] * p.direction[0] + p.direction[1] * p.direction[1] + p.direction[2] * p.direction[2]);
+            if (dirLen < 1e-6) {
+                addError(1, QStringLiteral("port_zero_direction"), p.id,
+                         QStringLiteral("Порт '%1' имеет нулевой вектор направления.").arg(p.id));
+            }
+            if (!p.nodeId.trimmed().isEmpty() && !knownOwnerIds.isEmpty() && !knownOwnerIds.contains(normKey(p.nodeId))) {
+                addError(3, QStringLiteral("port_unknown_node"), p.id,
+                         QStringLiteral("Порт '%1' ссылается на несуществующий узел '%2'.").arg(p.id, p.nodeId));
+            }
+            if (p.diameterMm < 0.0 || p.widthMm < 0.0 || p.heightMm < 0.0) {
+                addError(1, QStringLiteral("port_negative_size"), p.id,
+                         QStringLiteral("Порт '%1' имеет отрицательный размер.").arg(p.id));
+            }
+        }
+
+        QSet<QString> routeIds;
+        for (const AiTwinRoute3d &rt : routes3d) {
+            const QString rk = normKey(rt.id);
+            if (routeIds.contains(rk)) {
+                addError(3, QStringLiteral("duplicate_route_id"), rt.id,
+                         QStringLiteral("Дублирующийся id трассы '%1'.").arg(rt.id));
+            }
+            routeIds.insert(rk);
+            if (!rt.fromPortId.trimmed().isEmpty() && !portIds.contains(normKey(rt.fromPortId))) {
+                addError(3, QStringLiteral("route_unknown_port"), rt.id,
+                         QStringLiteral("Трасса '%1' ссылается на несуществующий from_port_id '%2'.").arg(rt.id, rt.fromPortId));
+            }
+            if (!rt.toPortId.trimmed().isEmpty() && !portIds.contains(normKey(rt.toPortId))) {
+                addError(3, QStringLiteral("route_unknown_port"), rt.id,
+                         QStringLiteral("Трасса '%1' ссылается на несуществующий to_port_id '%2'.").arg(rt.id, rt.toPortId));
+            }
+            if (!rt.waypointsMm.isEmpty() && rt.waypointsMm.size() < 2) {
+                addError(1, QStringLiteral("route_insufficient_waypoints"), rt.id,
+                         QStringLiteral("Трасса '%1' должна содержать не менее 2 точек.").arg(rt.id));
+            }
+        }
+    }
+
     const QString dom = effectiveDomain();
     const IAiTwinDomainPack *pack = AiTwinDomainRegistry::instance().findPack(dom);
     if (pack) {
@@ -2919,9 +3339,13 @@ AiIrValidationReport AiBuildingIr::validate() const
                        .arg(dom));
     }
 
+    AiTwinGeometryChecks::verify3dConstraints(*this, report);
+
     report.summary.insert(QStringLiteral("domain"), dom);
     report.summary.insert(QStringLiteral("nodes"), nodes.size());
     report.summary.insert(QStringLiteral("constraints"), constraints.size());
+    if (!ports.isEmpty()) report.summary.insert(QStringLiteral("ports"), ports.size());
+    if (!routes3d.isEmpty()) report.summary.insert(QStringLiteral("routes_3d"), routes3d.size());
     if (!interfaceRequests.isEmpty()) {
         report.summary.insert(QStringLiteral("interface_requests"), interfaceRequests.size());
     }

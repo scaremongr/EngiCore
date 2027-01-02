@@ -1042,6 +1042,24 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
         }
     }
 
+    {
+        diffById(oldIr.interfaceRequests, newIr.interfaceRequests, QStringLiteral("interface_request:"), [&](const QString &) {
+            changedTokens.insert(QStringLiteral("interface_requests"));
+        });
+        diffById(oldIr.ports, newIr.ports, QStringLiteral("port:"), [&](const QString &) {
+            changedTokens.insert(QStringLiteral("ports"));
+        });
+        diffById(oldIr.routes3d, newIr.routes3d, QStringLiteral("route_3d:"), [&](const QString &) {
+            changedTokens.insert(QStringLiteral("routes_3d"));
+        });
+        auto structChanged = [&](const QString &) { changedTokens.insert(QStringLiteral("structural")); };
+        diffById(oldIr.structural.footings, newIr.structural.footings, QStringLiteral("footing:"), structChanged);
+        diffById(oldIr.structural.columns, newIr.structural.columns, QStringLiteral("column:"), structChanged);
+        diffById(oldIr.structural.beams, newIr.structural.beams, QStringLiteral("beam:"), structChanged);
+        diffById(oldIr.structural.slabs, newIr.structural.slabs, QStringLiteral("struct_slab:"), structChanged);
+        diffById(oldIr.structural.members, newIr.structural.members, QStringLiteral("member:"), structChanged);
+    }
+
     // Universal 2-layer diff: parameters, nodes, constraints + domain derived deltas
     {
         const QStringList oldParamKeys = oldIr.parameters.keys();
