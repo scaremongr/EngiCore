@@ -136,6 +136,17 @@ public:
                                            int splitIndex,
                                            const QString &summaryMarkdown);
 
+    /// Extracts the pinned original engineer brief verbatim (skipping synthetic summaries/digests/vision turns).
+    static QString extractPinnedInitialBrief(const QJsonArray &messages, int endIndex = -1);
+
+    /// Extracts the newest prior semantic summary body if present in messages[1 .. endIndex-1].
+    static QString extractLatestPriorSummary(const QJsonArray &messages, int endIndex = -1);
+
+    /// Builds a single role="user" handoff message combining pinned brief, prior semantic summary, and working digest.
+    static QJsonObject buildUnifiedHandoffUserMessage(const QString &pinnedBrief,
+                                                      const QString &priorSemanticSummary,
+                                                      const QString &workingDigestBlock);
+
     /// Deterministic offline fallback preserving key IDs, paths, user goals, and assistant conclusions.
     static bool applyDeterministicFallbackDigest(QJsonArray &messages, int keepTail = 8);
 

@@ -422,7 +422,18 @@ int defaultContextForCliModel(AiProviderType type, const QString &modelId, int e
         return explicitCtx;
     }
     if (type == AiProviderType::AntigravityCli) {
-        return 1000000;
+        const QString idTrim = modelId.trimmed();
+        if (idTrim.isEmpty() ||
+            idTrim.contains(QLatin1String("gemini"), Qt::CaseInsensitive) ||
+            idTrim.contains(QLatin1String("[1m]"), Qt::CaseInsensitive) ||
+            idTrim.endsWith(QLatin1String("-1m"), Qt::CaseInsensitive)) {
+            return 1000000;
+        }
+        if (idTrim.contains(QLatin1String("gpt-5"), Qt::CaseInsensitive) ||
+            idTrim.contains(QLatin1String("codex"), Qt::CaseInsensitive)) {
+            return 272000;
+        }
+        return 200000;
     }
     if (type == AiProviderType::ClaudeCli) {
         if (modelId.contains(QLatin1String("[1m]"), Qt::CaseInsensitive) ||

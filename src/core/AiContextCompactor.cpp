@@ -1488,22 +1488,54 @@ QJsonArray AiContextCompactor::buildSemanticCompactionRequest(const QJsonArray &
     const int countToSummarize = split - 1;
     const int maxToolChars = qBound(1200, 90000 / qMax(1, countToSummarize), 6000);
 
-    QStringList transcriptBlocks;
-    int totalChars = 0;
+    QStringList rawBlocks;
+    int rawTotalChars = 0;
     constexpr int kMaxTotalInputChars = 110000;
+    constexpr int kHeadBudgetChars = 35000;
+    constexpr int kTailBudgetChars = kMaxTotalInputChars - kHeadBudgetChars;
     for (int i = 1; i < split; ++i) {
         const QString block = formatMessageForSummarizer(messages.at(i).toObject(), maxToolChars);
         if (block.isEmpty()) continue;
-        if (totalChars + block.size() > kMaxTotalInputChars) {
-            const int remain = kMaxTotalInputChars - totalChars;
-            if (remain > 400) {
-                transcriptBlocks << block.left(remain);
+        rawBlocks << block;
+        rawTotalChars += block.size();
+    }
+
+    QStringList transcriptBlocks;
+    if (rawTotalChars <= kMaxTotalInputChars) {
+        transcriptBlocks = rawBlocks;
+    } else {
+        int headUsed = 0;
+        int headCount = 0;
+        for (int i = 0; i < rawBlocks.size(); ++i) {
+            const QString &b = rawBlocks.at(i);
+            if (headUsed + b.size() > kHeadBudgetChars) {
+                const int rem = kHeadBudgetChars - headUsed;
+                if (headCount == 0 && rem > 400) {
+                    transcriptBlocks << b.left(rem);
+                    headCount = 1;
+                }
+                break;
             }
-            transcriptBlocks << QStringLiteral("[...часть промежуточных технических выводов усечена...]");
-            break;
+            transcriptBlocks << b;
+            headUsed += b.size();
+            ++headCount;
         }
-        transcriptBlocks << block;
-        totalChars += block.size();
+        transcriptBlocks << QStringLiteral("[...часть промежуточных шагов усечена; ключевые ID и файлы сохранены в реестре фактов...]");
+        QStringList tailBlocks;
+        int tailUsed = 0;
+        for (int i = rawBlocks.size() - 1; i >= headCount; --i) {
+            const QString &b = rawBlocks.at(i);
+            if (tailUsed + b.size() > kTailBudgetChars) {
+                const int rem = kTailBudgetChars - tailUsed;
+                if (tailBlocks.isEmpty() && rem > 400) {
+                    tailBlocks.prepend(b.right(rem));
+                }
+                break;
+            }
+            tailBlocks.prepend(b);
+            tailUsed += b.size();
+        }
+        transcriptBlocks.append(tailBlocks);
     }
 
     const QString sysPrompt = QStringLiteral(
@@ -1591,7 +1623,22 @@ QString extractMessageTextForPin(const QJsonObject &msg)
 
 QString extractPinnedBrief(const QJsonArray &messages, int splitIndex)
 {
-    const int limit = qMin(splitIndex, messages.size());
+    return AiContextCompactor::extractPinnedInitialBrief(messages, splitIndex);
+}
+
+bool isSyntheticUserBlock(const QJsonObject &msg, const QString &trimmedText)
+{
+    if (msg.value(QStringLiteral("_aicore_vision_turn")).toBool(false)) return true;
+    return trimmedText.startsWith(QLatin1String("[Сжатая инженерная сводка")) ||
+           trimmedText.startsWith(QLatin1String("[WORKING_CONTEXT_DIGEST]")) ||
+           trimmedText.contains(QLatin1String("[Автоприкреплённый рендер"));
+}
+
+} // namespace
+
+QString AiContextCompactor::extractPinnedInitialBrief(const QJsonArray &messages, int endIndex)
+{
+    const int limit = (endIndex < 0) ? messages.size() : qMin(endIndex, messages.size());
     // 1. Reuse already-pinned brief verbatim across repeated compactions
     for (int i = 1; i < limit; ++i) {
         const QJsonObject m = messages.at(i).toObject();
@@ -1600,20 +1647,27 @@ QString extractPinnedBrief(const QJsonArray &messages, int splitIndex)
         const int hPos = text.indexOf(kPinnedBriefHeader);
         if (hPos >= 0) {
             const int bodyStart = hPos + kPinnedBriefHeader.size();
-            const QString sepAndSum = kSummarySeparator + kSummaryHeader;
-            const int sepPos = text.indexOf(sepAndSum, bodyStart);
-            const QString extracted = (sepPos >= 0 ? text.mid(bodyStart, sepPos - bodyStart) : text.mid(bodyStart)).trimmed();
+            int stopPos = -1;
+            for (const QString &marker : {
+                     kSummarySeparator + kSummaryHeader,
+                     kSummarySeparator + QStringLiteral("[WORKING_CONTEXT_DIGEST]"),
+                     QStringLiteral("\n\n[WORKING_CONTEXT_DIGEST]")
+                 }) {
+                const int p = text.indexOf(marker, bodyStart);
+                if (p >= 0 && (stopPos < 0 || p < stopPos)) stopPos = p;
+            }
+            const QString extracted = (stopPos >= 0 ? text.mid(bodyStart, stopPos - bodyStart) : text.mid(bodyStart)).trimmed();
             if (!extracted.isEmpty()) {
                 return extracted;
             }
         }
     }
-    // 2. Otherwise capture the first genuine user message verbatim (skipping legacy summaries)
+    // 2. Otherwise capture the first genuine user message verbatim (skipping synthetic summaries/digests/vision)
     for (int i = 1; i < limit; ++i) {
         const QJsonObject m = messages.at(i).toObject();
         if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
         const QString text = extractMessageTextForPin(m).trimmed();
-        if (text.isEmpty() || text.startsWith(QLatin1String("[Сжатая инженерная сводка"))) {
+        if (text.isEmpty() || isSyntheticUserBlock(m, text)) {
             continue;
         }
         if (text.size() > 12000) {
@@ -1624,7 +1678,47 @@ QString extractPinnedBrief(const QJsonArray &messages, int splitIndex)
     return QString();
 }
 
-} // namespace
+QString AiContextCompactor::extractLatestPriorSummary(const QJsonArray &messages, int endIndex)
+{
+    const int limit = (endIndex < 0) ? messages.size() : qMin(endIndex, messages.size());
+    for (int i = limit - 1; i >= 1; --i) {
+        const QJsonObject m = messages.at(i).toObject();
+        if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        const QString text = extractMessageTextForPin(m);
+        const int hPos = text.indexOf(kSummaryHeader);
+        if (hPos < 0) continue;
+        const int bodyStart = hPos + kSummaryHeader.size();
+        const int digestPos = text.indexOf(QStringLiteral("\n\n[WORKING_CONTEXT_DIGEST]"), bodyStart);
+        const QString body = (digestPos >= 0 ? text.mid(bodyStart, digestPos - bodyStart) : text.mid(bodyStart)).trimmed();
+        if (!body.isEmpty()) {
+            return body;
+        }
+    }
+    return QString();
+}
+
+QJsonObject AiContextCompactor::buildUnifiedHandoffUserMessage(const QString &pinnedBrief,
+                                                               const QString &priorSemanticSummary,
+                                                               const QString &workingDigestBlock)
+{
+    QStringList sections;
+    const QString pb = pinnedBrief.trimmed();
+    const QString ps = priorSemanticSummary.trimmed();
+    const QString wd = workingDigestBlock.trimmed();
+    if (!pb.isEmpty()) {
+        sections << (kPinnedBriefHeader + pb);
+    }
+    if (!ps.isEmpty()) {
+        sections << (kSummaryHeader + ps);
+    }
+    if (!wd.isEmpty()) {
+        sections << wd;
+    }
+    return QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), sections.join(kSummarySeparator)}
+    };
+}
 
 QJsonArray AiContextCompactor::applySemanticSummary(const QJsonArray &messages,
                                                     int splitIndex,

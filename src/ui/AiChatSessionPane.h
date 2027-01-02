@@ -720,6 +720,7 @@ private:
     bool mPendingCompactResumeChat = false;
     bool mPendingCompactUserInitiated = false;
     bool mOverflowRetryPending = false;
+    bool mSkipPreTurnSemanticCompactionOnce = false;
 
     QList<AiProviderProfile> mProfiles;
     int mActiveProfileIndex = 0;

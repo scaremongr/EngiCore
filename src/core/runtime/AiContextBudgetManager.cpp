@@ -230,6 +230,12 @@ QString AiWorkingContextDigest::toSummaryBlock() const
     QStringList lines;
     lines << QStringLiteral("[WORKING_CONTEXT_DIGEST]");
 
+    if (!userRequirementsTrail.isEmpty()) {
+        lines << QStringLiteral("- UserAmendments:");
+        for (const QString &amend : userRequirementsTrail) {
+            lines << QStringLiteral("  * %1").arg(amend);
+        }
+    }
     if (!latestUserCorrection.trimmed().isEmpty()) {
         lines << QStringLiteral("- LatestUserCorrection: %1").arg(latestUserCorrection.trimmed());
     }
@@ -289,6 +295,8 @@ QJsonObject AiWorkingContextDigest::toJson() const
         {QStringLiteral("locators"), locsArr},
         {QStringLiteral("invalidated_locator_reasons"), QJsonArray::fromStringList(invalidatedLocatorReasons)},
         {QStringLiteral("open_questions"), QJsonArray::fromStringList(openQuestions)},
+        {QStringLiteral("initial_user_brief"), initialUserBrief},
+        {QStringLiteral("user_requirements_trail"), QJsonArray::fromStringList(userRequirementsTrail)},
         {QStringLiteral("latest_user_correction"), latestUserCorrection},
         {QStringLiteral("facts_ledger"), factsLedger.toJson()},
         {QStringLiteral("recent_messages"), recentMessages}
@@ -314,6 +322,11 @@ bool AiWorkingContextDigest::fromJson(const QJsonObject &obj, AiWorkingContextDi
     }
     for (const QJsonValue &v : obj.value(QStringLiteral("open_questions")).toArray()) {
         out.openQuestions.append(v.toString());
+    }
+    out.initialUserBrief = obj.value(QStringLiteral("initial_user_brief")).toString();
+    for (const QJsonValue &v : obj.value(QStringLiteral("user_requirements_trail")).toArray()) {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) out.userRequirementsTrail.append(s);
     }
     out.latestUserCorrection = obj.value(QStringLiteral("latest_user_correction")).toString();
     if (obj.value(QStringLiteral("facts_ledger")).isObject()) {
@@ -402,15 +415,33 @@ void AiContextBudgetManager::updateDigestFromMessages(const QJsonArray &messages
 
         if (role == QLatin1String("user") && !attachedPreview && !content.trimmed().isEmpty()) {
             const QString trimmed = content.trimmed();
-            if (!trimmed.startsWith(QLatin1String("[WORKING_CONTEXT_DIGEST]"))) {
-                if (isExplicitCorrection(trimmed) ||
-                    digestInOut.latestUserCorrection.isEmpty() ||
-                    !isTrivialContinuation(trimmed)) {
+            const bool isSynthetic =
+                trimmed.startsWith(QLatin1String("[WORKING_CONTEXT_DIGEST]")) ||
+                trimmed.startsWith(QLatin1String("[Закреплённое исходное ТЗ")) ||
+                trimmed.startsWith(QLatin1String("[Сжатая инженерная сводка")) ||
+                trimmed.contains(QLatin1String("[Автоприкреплённый рендер"));
+            if (!isSynthetic) {
+                if (digestInOut.initialUserBrief.isEmpty()) {
+                    const QString extracted = AiContextCompactor::extractPinnedInitialBrief(messages);
+                    digestInOut.initialUserBrief = !extracted.isEmpty() ? extracted : trimmed.left(12000);
+                }
+                const bool isCorrection = isExplicitCorrection(trimmed);
+                const bool isSubstantive = !isTrivialContinuation(trimmed);
+                if (isCorrection || digestInOut.latestUserCorrection.isEmpty() || isSubstantive) {
                     digestInOut.latestUserCorrection = trimmed;
                 }
-            }
-            if (trimmed.contains(QLatin1Char('?'))) {
-                appendUnique(digestInOut.openQuestions, trimmed);
+                if (trimmed != digestInOut.initialUserBrief && (isCorrection || isSubstantive)) {
+                    const QString amend = trimmed.left(800);
+                    if (!digestInOut.userRequirementsTrail.contains(amend)) {
+                        digestInOut.userRequirementsTrail.append(amend);
+                        while (digestInOut.userRequirementsTrail.size() > 8) {
+                            digestInOut.userRequirementsTrail.removeFirst();
+                        }
+                    }
+                }
+                if (trimmed.contains(QLatin1Char('?'))) {
+                    appendUnique(digestInOut.openQuestions, trimmed);
+                }
             }
         }
         extractIdsFromText(content, digestInOut);
@@ -624,30 +655,13 @@ AiContextCompactionResult AiContextBudgetManager::compactPreservingWorkingState(
         break;
     }
 
-    // Inject lossless working digest block as user/system handoff
-    out.append(QJsonObject{
-        {QStringLiteral("role"), QStringLiteral("system")},
-        {QStringLiteral("content"), digest.toSummaryBlock()}
-    });
-
-    // If the latest user correction fell before tailStart, inject it explicitly before the tail
-    bool latestCorrectionInTail = false;
-    if (!digest.latestUserCorrection.isEmpty()) {
-        for (int i = tailStart; i < n; ++i) {
-            const QJsonObject m = messages.at(i).toObject();
-            if (m.value(QStringLiteral("role")).toString() == QLatin1String("user") &&
-                AiMessageDialect::contentText(m.value(QStringLiteral("content"))).trimmed() == digest.latestUserCorrection) {
-                latestCorrectionInTail = true;
-                break;
-            }
-        }
-        if (!latestCorrectionInTail) {
-            out.append(QJsonObject{
-                {QStringLiteral("role"), QStringLiteral("user")},
-                {QStringLiteral("content"), digest.latestUserCorrection}
-            });
-        }
+    // Preserve pinned initial brief, prior semantic summary, and working digest inside ONE role="user" handoff message.
+    // Never emit a second role="system" message (rejected by Qwen3.5, GigaChat, Anthropic, and strict gateways).
+    QString pinnedBrief = AiContextCompactor::extractPinnedInitialBrief(messages, tailStart);
+    if (pinnedBrief.isEmpty()) {
+        pinnedBrief = digest.initialUserBrief;
     }
+    const QString priorSummary = AiContextCompactor::extractLatestPriorSummary(messages, tailStart);
 
     // Append tail, skipping any trailing assistant message with unanswered tool_calls at very end of history if dangling
     QJsonArray tailSlice;
@@ -682,6 +696,36 @@ AiContextCompactionResult AiContextBudgetManager::compactPreservingWorkingState(
                 }
             }
         }
+    }
+
+    // Omit latestUserCorrection from the digest block only if it is already verbatim in tailSlice OR identical to pinnedBrief.
+    AiWorkingContextDigest handoffDigest = digest;
+    if (!handoffDigest.latestUserCorrection.isEmpty() &&
+        handoffDigest.latestUserCorrection.trimmed() == pinnedBrief.trimmed()) {
+        handoffDigest.latestUserCorrection.clear();
+    } else if (!handoffDigest.latestUserCorrection.isEmpty()) {
+        for (int i = 0; i < tailSlice.size(); ++i) {
+            const QJsonObject m = tailSlice.at(i).toObject();
+            if (m.value(QStringLiteral("role")).toString() == QLatin1String("user") &&
+                AiMessageDialect::contentText(m.value(QStringLiteral("content"))).trimmed() == handoffDigest.latestUserCorrection.trimmed()) {
+                handoffDigest.latestUserCorrection.clear();
+                break;
+            }
+        }
+    }
+
+    out.append(AiContextCompactor::buildUnifiedHandoffUserMessage(
+        pinnedBrief, priorSummary, handoffDigest.toSummaryBlock()));
+
+    // Maintain strict user/assistant alternation across all providers (Anthropic/Gemini/Qwen/GigaChat/OpenAI):
+    // if tailSlice begins with role="user", insert a synthetic role="assistant" ACK before it.
+    if (!tailSlice.isEmpty() &&
+        tailSlice.first().toObject().value(QStringLiteral("role")).toString() == QLatin1String("user")) {
+        out.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QStringLiteral(
+                "Принял сводку рабочего контекста, закреплённое ТЗ и реестр инженерных фактов. Продолжаю выполнение текущего шага.")}
+        });
     }
 
     for (const QJsonValue &v : tailSlice) {

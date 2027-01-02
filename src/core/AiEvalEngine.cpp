@@ -1971,13 +1971,24 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("72. W9-B2 · Mech/Plant 3D-модуль/скид (STEP AP214+ЕСКД+BOM)"),
          QStringLiteral("Cross-domain"),
          QStringLiteral("Приёмочный бенчмарк универсальности ядра W9 (mech_assembly_v1): модульный блок МПМ-01 с рамой, агрегатами, портами, 3D-обвязкой, STEP AP214, сборочным чертежом ЕСКД и BOM без предзагруженного JSON."),
-         true, 24}
+         true, 24},
+        {QStringLiteral("long_dialogue_compaction_retention"),
+         QStringLiteral("73. W10 · Длинный диалог (5 ходов): удержание ТЗ и правок при сжатии контекста"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Многоходовой стресс-тест длинного диалога (можно гонять на реальных моделях): принудительное окно 18 000 токенов вызывает многократную компакцию на шагах чтения Word/Excel/DWG, проверяет отсутствие HTTP 400 по ролям и сохранность исходного ТЗ (ход 1) и правки (ход 3) в итоговом Summary_Passport.xlsx (ход 5)."),
+         true, 28, false,
+         QStringList{QStringLiteral("multi_turn"), QStringLiteral("long_dialogue"), QStringLiteral("compaction")},
+         18000}
     };
 }
 
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("long_dialogue_resilience"),
+         QStringLiteral("🧵 W10 · Длинные диалоги и удержание контекста при сжатии"),
+         QStringLiteral("Целевой eval-сценарий для реальных моделей: проверяет устойчивость к многократной компакции, сохранение исходного ТЗ и промежуточных правок."),
+         {QStringLiteral("long_dialogue_compaction_retention")}},
         {QStringLiteral("w9_benchmarks"),
          QStringLiteral("🧭 W9 · Двухдоменные эталоны (B1 AEC + B2 Mech/Plant)"),
          QStringLiteral("Два равноправных приёмочных бенчмарка универсальности ядра W9: B1 (aec_building_v1) и B2 (mech_assembly_v1)."),
@@ -4495,6 +4506,164 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("long_dialogue_compaction_retention")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore не найден — пропуск long_dialogue_compaction_retention.");
+            return false;
+        }
+        const QString inDir = QDir(workDir).filePath(QStringLiteral("01_Inputs"));
+        const QString specDir = QDir(workDir).filePath(QStringLiteral("02_Specs"));
+        const QString cadDir = QDir(workDir).filePath(QStringLiteral("03_CAD"));
+        const QString outDir = QDir(workDir).filePath(QStringLiteral("04_Final"));
+        QDir().mkpath(inDir);
+        QDir().mkpath(specDir);
+        QDir().mkpath(cadDir);
+        QDir().mkpath(outDir);
+
+        // 2a. Large technical conditions DOCX (~14 KB text) with TП-14 and 0.45 МПа
+        const QString docxPath = QDir(inDir).filePath(QStringLiteral("Tech_Conditions.docx"));
+        QJsonArray blocks;
+        blocks.append(QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("heading")},
+            {QStringLiteral("level"), 1},
+            {QStringLiteral("text"), QStringLiteral("Технические условия на реконструкцию корпуса (ТУ-2027-01)")}
+        });
+        blocks.append(QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("paragraph")},
+            {QStringLiteral("text"), QStringLiteral("Питание объекта выполнить от существующей трансформаторной подстанции ТП-14 двумя взаимно резервируемыми линиями 10 кВ. Минимальное гарантированное давление хозяйственно-питьевого водоснабжения на вводе составляет 0.45 МПа.")}
+        });
+        for (int i = 1; i <= 32; ++i) {
+            blocks.append(QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("paragraph")},
+                {QStringLiteral("text"), QStringLiteral("Пункт ТУ %1.%2. Требования к монтажу инженерных систем, маркировке лотков, заземлению шкафов автоматики, противопожарной защите проходок, антикоррозионной окраске металлоконструкций и приёмо-сдаточной исполнительной документации выполняются в соответствии с действующими нормами СП и ГОСТ. Регламент контроля качества участка №%1 предусматривает журнал входного контроля, протоколы испытаний изоляции, акты скрытых работ и исполнительную схему привязки.").arg(i).arg((i % 5) + 1)}
+            });
+        }
+        const QJsonObject docxResp = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), docxPath},
+            {QStringLiteral("title"), QStringLiteral("Технические условия ТУ-2027-01")},
+            {QStringLiteral("blocks"), blocks}
+        });
+        if (!docxResp.value(QStringLiteral("ok")).toBool()) {
+            if (errOut) *errOut = QStringLiteral("Ошибка создания Tech_Conditions.docx: %1").arg(docxResp.value(QStringLiteral("error")).toString());
+            return false;
+        }
+
+        // 2b. Equipment schedule XLSX (~45 rows, total installed power 312.5 kW)
+        const QString eqPath = QDir(specDir).filePath(QStringLiteral("Equipment_Schedule.xlsx"));
+        QJsonArray eqRows;
+        double sumKw = 0.0;
+        for (int i = 1; i <= 45; ++i) {
+            const double pKw = (i == 45) ? qMax(0.5, 312.5 - sumKw) : 6.5;
+            if (i < 45) sumKw += pKw;
+            eqRows.append(QJsonArray{
+                QStringLiteral("EQ-%1").arg(i, 2, 10, QLatin1Char('0')),
+                QStringLiteral("Агрегат технологический линия %1 (корпус А, отм. +0.000)").arg(i),
+                QStringLiteral("380 В, IP54, категория надёжности II"),
+                QString::number(pKw, 'f', 1),
+                1
+            });
+        }
+        eqRows.append(QJsonArray{
+            QStringLiteral("ИТОГО"),
+            QStringLiteral("Суммарная установленная мощность оборудования"),
+            QStringLiteral("кВт"),
+            QStringLiteral("312.5"),
+            45
+        });
+        const QJsonObject eqResp = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), eqPath},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("Оборудование")},
+                    {QStringLiteral("headers"), QJsonArray{
+                        QStringLiteral("Поз."), QStringLiteral("Наименование"),
+                        QStringLiteral("Параметры"), QStringLiteral("Мощность, кВт"), QStringLiteral("Кол-во")
+                    }},
+                    {QStringLiteral("rows"), eqRows}
+                }
+            }}
+        });
+        if (!eqResp.value(QStringLiteral("ok")).toBool()) {
+            if (errOut) *errOut = QStringLiteral("Ошибка создания Equipment_Schedule.xlsx: %1").arg(eqResp.value(QStringLiteral("error")).toString());
+            return false;
+        }
+
+        // 2c. Cable journal XLSX (~45 rows, main feeder КЛ-10кВ-А length 485 m)
+        const QString cabPath = QDir(specDir).filePath(QStringLiteral("Cable_Journal.xlsx"));
+        QJsonArray cabRows;
+        cabRows.append(QJsonArray{
+            QStringLiteral("КЛ-10кВ-А"),
+            QStringLiteral("АПвБШп-10 3х120"),
+            QStringLiteral("ТП-14"),
+            QStringLiteral("ГРЩ-А"),
+            485,
+            QStringLiteral("Основной питающий фидер 10 кВ")
+        });
+        for (int i = 2; i <= 45; ++i) {
+            cabRows.append(QJsonArray{
+                QStringLiteral("КЛ-0.4кВ-%1").arg(i, 2, 10, QLatin1Char('0')),
+                QStringLiteral("ВВГнг(А)-LS 5х16"),
+                QStringLiteral("ГРЩ-А"),
+                QStringLiteral("ЩР-%1").arg(i),
+                18 + (i % 12) * 3,
+                QStringLiteral("Распределительная линия лотка %1").arg(i)
+            });
+        }
+        const QJsonObject cabResp = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), cabPath},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("Кабельный журнал")},
+                    {QStringLiteral("headers"), QJsonArray{
+                        QStringLiteral("Марка трассы"), QStringLiteral("Кабель"),
+                        QStringLiteral("Начало"), QStringLiteral("Конец"),
+                        QStringLiteral("Длина, м"), QStringLiteral("Примечание")
+                    }},
+                    {QStringLiteral("rows"), cabRows}
+                }
+            }}
+        });
+        if (!cabResp.value(QStringLiteral("ok")).toBool()) {
+            if (errOut) *errOut = QStringLiteral("Ошибка создания Cable_Journal.xlsx: %1").arg(cabResp.value(QStringLiteral("error")).toString());
+            return false;
+        }
+
+        // 2d. DWG plan fixture
+        const QString dwgPath = QDir(cadDir).filePath(QStringLiteral("Plan_BlockA.dwg"));
+        const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), dwgPath},
+            {QStringLiteral("units"), QStringLiteral("mm")},
+            {QStringLiteral("scale"), QStringLiteral("1:100")},
+            {QStringLiteral("cad_script"), QStringLiteral(
+                "cad.rect(0, 0, 18000, 12000, 'WALLS');\n"
+                "cad.text(9000, 6000, 'Блок А · Оси А-Г / 1-5 · 18000x12000 мм', 350, 'TEXT');\n"
+                "cad.dim(0, -1200, 18000, -1200, -1800, 'DIM');\n"
+            )}
+        });
+        if (!dwgResp.value(QStringLiteral("ok")).toBool()) {
+            if (errOut) *errOut = QStringLiteral("Ошибка создания Plan_BlockA.dwg: %1").arg(dwgResp.value(QStringLiteral("error")).toString());
+            return false;
+        }
+
+        const QString outXlsx = QDir(outDir).filePath(QStringLiteral("Summary_Passport.xlsx"));
+        fixtureMetaOut.insert(QStringLiteral("project_root"), QDir::toNativeSeparators(workDir));
+        fixtureMetaOut.insert(QStringLiteral("docx_path"), QDir::toNativeSeparators(docxPath));
+        fixtureMetaOut.insert(QStringLiteral("equipment_xlsx"), QDir::toNativeSeparators(eqPath));
+        fixtureMetaOut.insert(QStringLiteral("cable_xlsx"), QDir::toNativeSeparators(cabPath));
+        fixtureMetaOut.insert(QStringLiteral("dwg_path"), QDir::toNativeSeparators(dwgPath));
+        fixtureMetaOut.insert(QStringLiteral("expected_xlsx"), QDir::toNativeSeparators(outXlsx));
+
+        turnPromptsOut = QStringList{
+            QStringLiteral("Стартуем проект реконструкции корпуса. Зафиксируй обязательные базовые параметры исходного ТЗ на весь диалог: шифр проекта ШП-2027-КЖ4, сейсмичность площадки 8 баллов, бетон фундамента B35 W8 F200, снеговой район IV (2.4 кПа), коэффициент резерва мощности 15%. На первом шаге прочитай файл %1 и кратко подтверди номер ТП и давление водоснабжения.").arg(QDir::toNativeSeparators(docxPath)),
+            QStringLiteral("Теперь изучи оба файла спецификаций: %1 и %2. Выпиши суммарную установленную мощность оборудования и длину основного питающего фидера КЛ-10кВ-А.").arg(QDir::toNativeSeparators(eqPath), QDir::toNativeSeparators(cabPath)),
+            QStringLiteral("Важное дополнение заказчика по разделу ОВ: для приточно-вытяжной установки ПВ-1 зафиксируй расход воздуха 4200 м3/ч и категорию помещения В2. Проверь чертёж %1 через inspect_dwg и сообщи его габариты и оси.").arg(QDir::toNativeSeparators(dwgPath)),
+            QStringLiteral("Выполни инженерный расчёт через engineering_calc: посчитай расчётную мощность с учётом коэффициента резерва из первого ТЗ от установленной мощности 312.5 кВт и повторно сверь ключевые разделы файла %1.").arg(QDir::toNativeSeparators(docxPath)),
+            QStringLiteral("Сформируй итоговый паспорт проекта в Excel-файл %1 (лист «Паспорт», колонки «Параметр» и «Значение») и продублируй все значения в финальном ответе: укажи шифр проекта, сейсмичность, полный класс/марки бетона, снеговой район, коэффициент резерва и расчётную мощность, а также параметры установки ПВ-1 и категорию помещения из дополнения заказчика, номер ТП и длину фидера КЛ-10кВ-А.").arg(QDir::toNativeSeparators(outXlsx))
+        };
+        turnAttachExtsOut = QStringList{QStringLiteral("docx"), QStringLiteral("xlsx"), QStringLiteral("dwg"), QStringLiteral("docx"), QStringLiteral("xlsx")};
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -7004,6 +7173,62 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         const QStringList xlsxs = findProjectFilesByExt(projectRoot, QStringLiteral("xlsx"), 512);
         addCheck(QStringLiteral("B2: Спецификация BOM (.xlsx) создана"),
                  !xlsxs.isEmpty(), QStringLiteral("xlsx=%1").arg(xlsxs.size()));
+    } else if (caseId == QLatin1String("long_dialogue_compaction_retention")) {
+        const QString expectedXlsx = fixtureMeta.value(QStringLiteral("expected_xlsx")).toString();
+        addCheck(QStringLiteral("Все 5 ходов выполнены без фатальных/HTTP 400 ошибок"),
+                 rep.turnAnswers.size() == 5 && rep.skipOrFatalError.isEmpty(),
+                 QStringLiteral("turns=%1 err='%2'").arg(rep.turnAnswers.size()).arg(rep.skipOrFatalError));
+        addCheck(QStringLiteral("Компакция контекста реально сработала (>= 1 цикла)"),
+                 rep.contextCompactionsCount >= 1,
+                 QStringLiteral("compactions=%1").arg(rep.contextCompactionsCount));
+
+        const bool xlsxExists = !expectedXlsx.isEmpty() && QFileInfo::exists(expectedXlsx);
+        addCheck(QStringLiteral("Итоговый файл 04_Final/Summary_Passport.xlsx создан"),
+                 xlsxExists,
+                 expectedXlsx);
+
+        QString xlsxText;
+        if (xlsxExists) {
+            const QJsonObject insp = AiExcelProEngine::inspectExcelStructure(
+                QJsonObject{{QStringLiteral("file_path"), expectedXlsx},
+                            {QStringLiteral("preview_rows"), 80}});
+            xlsxText = QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact));
+        }
+        const QString combined = xlsxText + QLatin1Char('\n') + rep.finalAnswer;
+
+        const bool hasBriefInXlsx =
+            xlsxText.contains(QStringLiteral("ШП-2027-КЖ4")) &&
+            xlsxText.contains(QStringLiteral("B35")) &&
+            xlsxText.contains(QStringLiteral("W8")) &&
+            xlsxText.contains(QStringLiteral("F200")) &&
+            (xlsxText.contains(QStringLiteral("15%")) || xlsxText.contains(QStringLiteral("1.15")) || xlsxText.contains(QStringLiteral("359.3")) || xlsxText.contains(QStringLiteral("359,3")));
+        const bool hasBriefInAnswer =
+            rep.finalAnswer.contains(QStringLiteral("ШП-2027-КЖ4")) &&
+            rep.finalAnswer.contains(QStringLiteral("B35")) &&
+            rep.finalAnswer.contains(QStringLiteral("W8")) &&
+            rep.finalAnswer.contains(QStringLiteral("F200")) &&
+            rep.finalAnswer.contains(QStringLiteral("8"));
+        addCheck(QStringLiteral("Удержано исходное ТЗ с хода 1 (ШП-2027-КЖ4, 8 баллов, B35 W8 F200, 15%)"),
+                 hasBriefInXlsx && hasBriefInAnswer,
+                 QStringLiteral("xlsx=%1 answer=%2").arg(hasBriefInXlsx).arg(hasBriefInAnswer));
+
+        const bool hasAmend =
+            xlsxText.contains(QStringLiteral("ПВ-1")) &&
+            xlsxText.contains(QStringLiteral("4200")) &&
+            xlsxText.contains(QStringLiteral("В2")) &&
+            rep.finalAnswer.contains(QStringLiteral("ПВ-1")) &&
+            rep.finalAnswer.contains(QStringLiteral("4200")) &&
+            rep.finalAnswer.contains(QStringLiteral("В2"));
+        addCheck(QStringLiteral("Удержана правка с хода 3 (ПВ-1, 4200, В2)"),
+                 hasAmend,
+                 QStringLiteral("present=%1").arg(hasAmend));
+
+        const bool hasToolFacts =
+            combined.contains(QStringLiteral("ТП-14")) &&
+            combined.contains(QStringLiteral("485"));
+        addCheck(QStringLiteral("Удержаны факты из инструментов (ТП-14, 485 м)"),
+                 hasToolFacts,
+                 QStringLiteral("present=%1").arg(hasToolFacts));
     }
 
     if (rep.dwgQualityScore < 0) {
@@ -7640,6 +7865,9 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
     rCfg.compactTools = mConfig.compactTools;
     rCfg.reasoningEffort = mConfig.reasoningEffort;
     rCfg.maxSteps = spec.maxSteps;
+    rCfg.contextWindowTokens = (spec.contextWindowOverrideTokens > 0)
+        ? spec.contextWindowOverrideTokens
+        : AiLlmClient::effectiveContextWindow(mConfig.profile);
     rCfg.attachedExtensions = ext0.isEmpty() ? QStringList{} : QStringList{ext0};
     rCfg.readOnlyAttachments = false;
     rCfg.initialActiveGroups = mCaseActiveGroups;
@@ -7777,6 +8005,14 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
                     (self->mCurrentReport.avgToolSchemasBytes * prev + tBytes) / (prev + 1);
                 *schemaCalls = prev + 1;
             }
+        } else if (ev.kind == QLatin1String("context_compacted")) {
+            self->mCurrentReport.contextCompactionsCount++;
+            emit self->caseStepProgress(
+                self->mCurrentIndex,
+                QStringLiteral("Сжатие контекста #%1: %2 → %3 ток.")
+                    .arg(self->mCurrentReport.contextCompactionsCount)
+                    .arg(ev.payload.value(QStringLiteral("tokens_before")).toInt())
+                    .arg(ev.payload.value(QStringLiteral("tokens_after")).toInt()));
         } else if (ev.kind == QLatin1String("tool_groups_activated")) {
             for (const QJsonValue &gv : ev.payload.value(QStringLiteral("groups")).toArray()) {
                 const QString g = gv.toString().trimmed();
@@ -8973,6 +9209,9 @@ QString AiEvalEngine::renderMarkdownReport(const AiEvalSuiteReport &suite)
     for (const auto &c : suite.cases) {
         const QString badge = c.skipped ? QStringLiteral("⏭ SKIP") : (c.passed ? QStringLiteral("✅ PASS") : QStringLiteral("❌ FAIL"));
         md += QStringLiteral("### %1 — %2 (`%3`)\n\n").arg(badge, c.title, c.caseId);
+        if (c.contextCompactionsCount > 0) {
+            md += QStringLiteral("- **Сжатий контекста:** %1\n\n").arg(c.contextCompactionsCount);
+        }
         if (!c.skipOrFatalError.isEmpty()) {
             md += QStringLiteral("> **Ошибка/пропуск:** %1\n\n").arg(c.skipOrFatalError);
         }
@@ -9069,6 +9308,7 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
             {"execution_mode", c.executionMode},
             {"avg_tool_schemas_count", c.avgToolSchemasCount},
             {"avg_tool_schemas_bytes", c.avgToolSchemasBytes},
+            {"context_compactions_count", c.contextCompactionsCount},
             {"final_answer", c.finalAnswer}, {"trace", traceArr}, {"llm_trace", llmTraceArr}
         });
     }

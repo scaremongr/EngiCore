@@ -98,6 +98,7 @@ struct AiEvalCaseSpec {
     int maxSteps = 10;
     bool isCustom = false;
     QStringList tags;
+    int contextWindowOverrideTokens = 0;
 };
 
 struct AiEvalCaseReport {
@@ -148,6 +149,7 @@ struct AiEvalCaseReport {
     int avgToolSchemasCount = 0;
     qint64 avgToolSchemasBytes = 0;
     QStringList schemaRecoveryNotes;
+    int contextCompactionsCount = 0;
 };
 
 struct AiEvalRunConfig {

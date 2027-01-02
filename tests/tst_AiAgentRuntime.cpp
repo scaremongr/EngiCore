@@ -1,5 +1,7 @@
 #include "AiAgentService.h"
+#include "AiContextCompactor.h"
 #include "AiDwgEngine.h"
+#include "AiEvalEngine.h"
 #include "AiHostBridge.h"
 #include "AiHostRevisionCoordinator.h"
 #include "AiLlmClient.h"
@@ -55,6 +57,8 @@ private slots:
     void testOrch02ProjectTeamGipOrchestratorIsolationAndAssembly();
     void testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLimit();
     void testDegenerateResponseCleanAutoRetry();
+    void testLongDialogueCompactionPreservesBriefAmendmentsAndRoles();
+    void testLongDialogueCompactionRetentionEvalEndToEnd();
 };
 
 void tst_AiAgentRuntime::testAg04MeasuredSchemaBudgetAndLosslessCompaction()
@@ -2491,6 +2495,363 @@ void tst_AiAgentRuntime::testDegenerateResponseCleanAutoRetry()
         QCOMPARE(r.deliveryStatus(), AiRunDeliveryStatus::Error);
         QCOMPARE(r.degenerateRetryCount(), 2);
     }
+}
+
+void tst_AiAgentRuntime::testLongDialogueCompactionPreservesBriefAmendmentsAndRoles()
+{
+    auto verifyStrictRoleSequence = [](const QJsonArray &msgs, const char *label) {
+        QVERIFY2(!msgs.isEmpty(), label);
+        QCOMPARE(msgs.at(0).toObject().value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+        int sysCount = 0;
+        QString prevRole;
+        for (int i = 0; i < msgs.size(); ++i) {
+            const QString role = msgs.at(i).toObject().value(QStringLiteral("role")).toString();
+            if (role == QLatin1String("system")) ++sysCount;
+            if (i == 1) {
+                QVERIFY2(role == QLatin1String("user"), label);
+            }
+            if (prevRole == QLatin1String("user")) {
+                QVERIFY2(role != QLatin1String("user"), qPrintable(QStringLiteral("%1: adjacent user->user at %2").arg(label).arg(i)));
+            }
+            if (prevRole == QLatin1String("system")) {
+                QVERIFY2(role != QLatin1String("assistant"), qPrintable(QStringLiteral("%1: system->assistant at %2").arg(label).arg(i)));
+            }
+            prevRole = role;
+        }
+        QCOMPARE(sysCount, 1);
+        QVERIFY2(AiContextBudgetManager::areToolPairsBalanced(msgs), label);
+    };
+
+    const QString turn1Brief = QStringLiteral(
+        "Стартуем проект реконструкции. Обязательные параметры: шифр ШП-2027-КЖ4, сейсмичность 8 баллов, "
+        "бетон B35 W8 F200, снеговой район IV (2.4 кПа), резерв мощности 15%.");
+    const QString turn3Amend = QStringLiteral(
+        "Важное дополнение заказчика по разделу ОВ: для приточно-вытяжной установки ПВ-1 "
+        "зафиксируй расход воздуха 4200 м3/ч и категорию помещения В2.");
+
+    QJsonArray msgs;
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("Ты инженер-проектировщик.")}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), turn1Brief}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Принял исходное ТЗ ШП-2027-КЖ4.")}});
+
+    AiWorkingContextDigest digest;
+    AiContextBudgetManager::updateDigestFromMessages(msgs, digest);
+    QVERIFY(digest.initialUserBrief.contains(QStringLiteral("ШП-2027-КЖ4")));
+
+    // First semantic summary simulating AiContextCompactor between turns
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Изучи спецификацию оборудования и кабельный журнал, зафиксируй ключевые показатели.")}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Суммарная мощность 312.5 кВт, фидер КЛ-10кВ-А = 485 м.")}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), turn3Amend}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Зафиксировал ПВ-1 = 4200 м3/ч, категория В2.")}});
+    const int sp = AiContextCompactor::findSafeSplitIndex(msgs, 2);
+    QVERIFY(sp > 2);
+    msgs = AiContextCompactor::applySemanticSummary(
+        msgs, sp, QStringLiteral("## Инженерная сводка\n- Подстанция ТП-14, давление 0.45 МПа\n- Суммарная мощность 312.5 кВт"));
+
+    // Now run 3 repeated mid-turn budget compactions with long Turn 2+/4+ prompts (>80 chars)
+    for (int round = 1; round <= 3; ++round) {
+        msgs.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), QStringLiteral("Дополнительный шаг анализа #%1: проверь таблицы исходных данных и обнови расчётные заметки по разделу.").arg(round)}
+        });
+        const QString bigToolPayload(24000, QLatin1Char('X'));
+        const QString callId = QStringLiteral("call_ld_%1").arg(round);
+        msgs.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QString()},
+            {QStringLiteral("tool_calls"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), callId},
+                    {QStringLiteral("type"), QStringLiteral("function")},
+                    {QStringLiteral("function"), QJsonObject{
+                        {QStringLiteral("name"), QStringLiteral("read_document_content")},
+                        {QStringLiteral("arguments"), QStringLiteral("{}")}
+                    }}
+                }
+            }}
+        });
+        msgs.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("tool")},
+            {QStringLiteral("tool_call_id"), callId},
+            {QStringLiteral("name"), QStringLiteral("read_document_content")},
+            {QStringLiteral("content"), QStringLiteral("{\"ok\":true,\"data\":\"%1\"}").arg(bigToolPayload)}
+        });
+        msgs.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QStringLiteral("Шаг #%1 завершён.").arg(round)}
+        });
+
+        const AiContextCompactionResult comp = AiContextBudgetManager::compactPreservingWorkingState(
+            msgs, digest, /*contextWindowTokens=*/8192, /*measuredToolSchemaTokens=*/800,
+            /*keepTailMessages=*/(round == 3 ? 2 : 4), /*forceCompact=*/true);
+        QVERIFY(comp.compacted);
+        verifyStrictRoleSequence(comp.messages, qPrintable(QStringLiteral("round_%1").arg(round)));
+        msgs = comp.messages;
+        digest = comp.digest;
+    }
+
+    const QString serialized = QString::fromUtf8(QJsonDocument(msgs).toJson(QJsonDocument::Compact));
+    QVERIFY2(serialized.contains(QStringLiteral("ШП-2027-КЖ4")), "Turn-1 brief cipher lost after repeated compactions");
+    QVERIFY2(serialized.contains(QStringLiteral("B35 W8 F200")), "Turn-1 brief concrete grade lost");
+    QVERIFY2(serialized.contains(QStringLiteral("ПВ-1")) && serialized.contains(QStringLiteral("4200")), "Turn-3 amendment lost");
+    QVERIFY2(serialized.contains(QStringLiteral("ТП-14")), "Prior semantic summary lost in mid-turn compaction");
+
+    // Verify LD-5: buildSemanticCompactionRequest keeps BOTH head brief and newest pre-tail block over >130k chars
+    QJsonArray hugeMsgs;
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("sys")}});
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("HEAD_BRIEF_MARKER_КЖ4")}});
+    for (int i = 0; i < 40; ++i) {
+        hugeMsgs.append(QJsonObject{
+            {QStringLiteral("role"), (i % 2 == 0) ? QStringLiteral("assistant") : QStringLiteral("user")},
+            {QStringLiteral("content"), QStringLiteral("MIDDLE_STEP_%1 ").arg(i) + QString(4000, QLatin1Char('M'))}
+        });
+    }
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("NEWEST_PRE_TAIL_MARKER_999")}});
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("tail user 1")}});
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("tail asst 1")}});
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("tail user 2")}});
+    hugeMsgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("tail asst 2")}});
+    int splitOut = -1;
+    const QJsonArray sumReq = AiContextCompactor::buildSemanticCompactionRequest(hugeMsgs, 4, &splitOut);
+    QVERIFY(splitOut > 2);
+    const QString sumInput = sumReq.at(1).toObject().value(QStringLiteral("content")).toString();
+    QVERIFY2(sumInput.contains(QStringLiteral("HEAD_BRIEF_MARKER_КЖ4")), "LD-5: head brief missing from summarizer input");
+    QVERIFY2(sumInput.contains(QStringLiteral("NEWEST_PRE_TAIL_MARKER_999")), "LD-5: newest pre-tail block dropped from summarizer input");
+}
+
+void tst_AiAgentRuntime::testLongDialogueCompactionRetentionEvalEndToEnd()
+{
+    if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        QSKIP("AiDwgCore binary not available.");
+    }
+
+    // Verify preset and built-in case registration
+    bool foundPreset = false;
+    bool foundCase = false;
+    for (const auto &pr : AiEvalEngine::builtInPresets()) {
+        if (pr.id == QLatin1String("long_dialogue_resilience") &&
+            pr.caseIds.contains(QStringLiteral("long_dialogue_compaction_retention"))) {
+            foundPreset = true;
+        }
+    }
+    for (const auto &c : AiEvalEngine::builtInCases()) {
+        if (c.id == QLatin1String("long_dialogue_compaction_retention") &&
+            c.contextWindowOverrideTokens > 0) {
+            foundCase = true;
+        }
+    }
+    QVERIFY(foundPreset);
+    QVERIFY(foundCase);
+
+    class StrictRoleContractMockTransport final : public IAiModelTransport
+    {
+    public:
+        bool isOffline() const override { return true; }
+        void cancel() override {}
+
+        void sendRequest(const AiModelRequest &req,
+                         StreamTextFn,
+                         FinishedFn onFinished) override
+        {
+            // Strict contract check matching Anthropic/Gemini/Qwen/GigaChat gateways
+            QString contractErr;
+            int sysCount = 0;
+            QString prevRole;
+            if (req.messages.isEmpty()) {
+                contractErr = QStringLiteral("HTTP 400 invalid_request_error: empty messages");
+            } else if (req.messages.at(0).toObject().value(QStringLiteral("role")).toString() != QLatin1String("system")) {
+                contractErr = QStringLiteral("HTTP 400 invalid_request_error: messages[0] must be system");
+            }
+            for (int i = 0; i < req.messages.size() && contractErr.isEmpty(); ++i) {
+                const QString role = req.messages.at(i).toObject().value(QStringLiteral("role")).toString();
+                if (role == QLatin1String("system")) ++sysCount;
+                if (i == 1 && role != QLatin1String("user")) {
+                    contractErr = QStringLiteral("HTTP 400 invalid_request_error: messages[1] must be user, got %1").arg(role);
+                }
+                if (prevRole == QLatin1String("user") && role == QLatin1String("user")) {
+                    contractErr = QStringLiteral("HTTP 400 invalid_request_error: adjacent user->user at %1").arg(i);
+                }
+                if (prevRole == QLatin1String("system") && role == QLatin1String("assistant")) {
+                    contractErr = QStringLiteral("HTTP 400 invalid_request_error: system->assistant at %1").arg(i);
+                }
+                prevRole = role;
+            }
+            if (contractErr.isEmpty() && sysCount != 1) {
+                contractErr = QStringLiteral("HTTP 400 invalid_request_error: expected 1 system message, got %1").arg(sysCount);
+            }
+            if (contractErr.isEmpty() && !AiContextBudgetManager::areToolPairsBalanced(req.messages)) {
+                contractErr = QStringLiteral("HTTP 400 invalid_request_error: unbalanced tool_calls/tool pairs");
+            }
+            if (!contractErr.isEmpty()) {
+                AiLlmResponse bad;
+                bad.ok = false;
+                bad.error = contractErr;
+                onFinished(req.requestId + QStringLiteral("_400"), bad);
+                return;
+            }
+
+            const QString flat = QString::fromUtf8(QJsonDocument(req.messages).toJson(QJsonDocument::Compact));
+            const QString lastUser = [&]() {
+                for (int i = req.messages.size() - 1; i >= 0; --i) {
+                    const QJsonObject o = req.messages.at(i).toObject();
+                    if (o.value(QStringLiteral("role")).toString() == QLatin1String("user")) {
+                        return o.value(QStringLiteral("content")).toString();
+                    }
+                }
+                return QString();
+            }();
+            const bool justGotTool = !req.messages.isEmpty() &&
+                req.messages.last().toObject().value(QStringLiteral("role")).toString() == QLatin1String("tool");
+
+            auto extractPath = [](const QString &text, const QString &suffix) -> QString {
+                const QRegularExpression re(
+                    QStringLiteral("([^\\s\"'\\[]+%1)").arg(QRegularExpression::escape(suffix)));
+                const QRegularExpressionMatch m = re.match(text);
+                return m.hasMatch() ? m.captured(1) : QString();
+            };
+
+            AiLlmResponse resp;
+            resp.ok = true;
+            resp.usage.promptTokens = AiContextBudgetManager::estimateTextTokens(flat);
+            resp.usage.completionTokens = 40;
+
+            if (lastUser.contains(QStringLiteral("Сформируй итоговый паспорт проекта"))) {
+                if (justGotTool) {
+                    // Emit final answer strictly from facts present in req.messages (proves retention across compactions!)
+                    const bool hasCipher = flat.contains(QStringLiteral("ШП-2027-КЖ4"));
+                    const bool hasConcrete = flat.contains(QStringLiteral("B35 W8 F200"));
+                    const bool hasSeis = flat.contains(QStringLiteral("8 баллов"));
+                    const bool hasPv = flat.contains(QStringLiteral("ПВ-1")) && flat.contains(QStringLiteral("4200"));
+                    const bool hasCat = flat.contains(QStringLiteral("В2"));
+                    const bool hasTp = flat.contains(QStringLiteral("ТП-14"));
+                    const bool hasCable = flat.contains(QStringLiteral("485"));
+                    resp.content = QStringLiteral("Итоговый паспорт сформирован:\n- Шифр: %1\n- Сейсмичность: %2\n- Бетон: %3\n- Вентиляция: %4\n- Категория: %5\n- ТП: %6\n- Длина КЛ-10кВ-А: %7")
+                        .arg(hasCipher ? QStringLiteral("ШП-2027-КЖ4") : QStringLiteral("MISSING"),
+                             hasSeis ? QStringLiteral("8 баллов") : QStringLiteral("MISSING"),
+                             hasConcrete ? QStringLiteral("B35 W8 F200") : QStringLiteral("MISSING"),
+                             hasPv ? QStringLiteral("ПВ-1, 4200 м3/ч") : QStringLiteral("MISSING"),
+                             hasCat ? QStringLiteral("В2") : QStringLiteral("MISSING"),
+                             hasTp ? QStringLiteral("ТП-14") : QStringLiteral("MISSING"),
+                             hasCable ? QStringLiteral("485 м") : QStringLiteral("MISSING"));
+                } else {
+                    const QString outXlsx = extractPath(lastUser, QStringLiteral("Summary_Passport.xlsx"));
+                    // Parse EVERY required fact strictly from req.messages — NO hardcoded fallback!
+                    const QRegularExpression reCipher(QStringLiteral("(ШП-\\d{4}-КЖ\\d)"));
+                    const QRegularExpression reConcrete(QStringLiteral("(B\\d+\\s+W\\d+\\s+F\\d+)"));
+                    const QRegularExpression reSeis(QStringLiteral("(\\d+\\s+баллов)"));
+                    const QRegularExpression reReserve(QStringLiteral("(\\d+%)"));
+                    const QRegularExpression rePv(QStringLiteral("(ПВ-\\d+)"));
+                    const QRegularExpression reFlow(QStringLiteral("(\\d{4})\\s*м3/ч"));
+                    const QRegularExpression reCat(QStringLiteral("помещения\\s+(В\\d)"));
+                    const QRegularExpression reTp(QStringLiteral("(ТП-\\d+)"));
+                    const QRegularExpression reLen(QStringLiteral("(485)"));
+
+                    QJsonArray rows;
+                    rows.append(QJsonArray{QStringLiteral("Шифр"), reCipher.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Сейсмичность"), reSeis.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Бетон"), reConcrete.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Резерв"), reReserve.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Установка"), rePv.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Расход"), reFlow.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Категория"), reCat.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("ТП"), reTp.match(flat).captured(1)});
+                    rows.append(QJsonArray{QStringLiteral("Фидер КЛ-10кВ-А"), reLen.match(flat).captured(1)});
+                    AiToolCall tc;
+                    tc.id = QStringLiteral("call_t5_xlsx");
+                    tc.name = QStringLiteral("build_excel_pro");
+                    tc.arguments = QJsonObject{
+                        {QStringLiteral("output_path"), outXlsx},
+                        {QStringLiteral("sheets"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("name"), QStringLiteral("Паспорт")},
+                                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Параметр"), QStringLiteral("Значение")}},
+                                {QStringLiteral("rows"), rows}
+                            }
+                        }}
+                    };
+                    resp.toolCalls.append(tc);
+                }
+            } else if (!justGotTool && lastUser.contains(QStringLiteral("Стартуем проект"))) {
+                AiToolCall tc;
+                tc.id = QStringLiteral("call_t1_docx");
+                tc.name = QStringLiteral("read_document_content");
+                tc.arguments = QJsonObject{{QStringLiteral("file_path"), extractPath(lastUser, QStringLiteral("Tech_Conditions.docx"))}};
+                resp.toolCalls.append(tc);
+            } else if (!justGotTool && lastUser.contains(QStringLiteral("изучи оба файла"))) {
+                AiToolCall tc1;
+                tc1.id = QStringLiteral("call_t2_eq");
+                tc1.name = QStringLiteral("inspect_excel_structure");
+                tc1.arguments = QJsonObject{
+                    {QStringLiteral("file_path"), extractPath(lastUser, QStringLiteral("Equipment_Schedule.xlsx"))},
+                    {QStringLiteral("preview_rows"), 50}
+                };
+                AiToolCall tc2;
+                tc2.id = QStringLiteral("call_t2_cab");
+                tc2.name = QStringLiteral("inspect_excel_structure");
+                tc2.arguments = QJsonObject{
+                    {QStringLiteral("file_path"), extractPath(lastUser, QStringLiteral("Cable_Journal.xlsx"))},
+                    {QStringLiteral("preview_rows"), 50}
+                };
+                resp.toolCalls = {tc1, tc2};
+            } else if (!justGotTool && lastUser.contains(QStringLiteral("дополнение заказчика"))) {
+                AiToolCall tc;
+                tc.id = QStringLiteral("call_t3_dwg");
+                tc.name = QStringLiteral("inspect_dwg");
+                tc.arguments = QJsonObject{{QStringLiteral("file_path"), extractPath(lastUser, QStringLiteral("Plan_BlockA.dwg"))}};
+                resp.toolCalls.append(tc);
+            } else if (!justGotTool && lastUser.contains(QStringLiteral("инженерный расчёт"))) {
+                AiToolCall tc1;
+                tc1.id = QStringLiteral("call_t4_calc");
+                tc1.name = QStringLiteral("engineering_calc");
+                tc1.arguments = QJsonObject{
+                    {QStringLiteral("mode"), QStringLiteral("notebook")},
+                    {QStringLiteral("script"), QStringLiteral("P_calc = 312.5 * 1.15;")}
+                };
+                AiToolCall tc2;
+                tc2.id = QStringLiteral("call_t4_docx");
+                tc2.name = QStringLiteral("read_document_content");
+                tc2.arguments = QJsonObject{{QStringLiteral("file_path"), extractPath(lastUser, QStringLiteral("Tech_Conditions.docx"))}};
+                resp.toolCalls = {tc1, tc2};
+            } else {
+                resp.content = QStringLiteral("Шаг выполнен, данные зафиксированы.");
+            }
+            onFinished(req.requestId, resp);
+        }
+    };
+
+    QTemporaryDir outDir;
+    QVERIFY(outDir.isValid());
+    AiAgentService svc;
+    AiEvalEngine engine(&svc);
+    engine.setUseCoreAgentRunner(true);
+    engine.setCustomModelTransport(std::make_shared<StrictRoleContractMockTransport>());
+
+    AiEvalRunConfig cfg;
+    cfg.profile.id = QStringLiteral("mock-strict");
+    cfg.profile.displayName = QStringLiteral("MockStrict");
+    cfg.profile.model = QStringLiteral("mock-strict-model");
+    cfg.profile.contextWindowTokens = 128000;
+    cfg.toolScope = AiToolScope::Auto;
+    cfg.compactTools = true;
+    cfg.selectedCaseIds = {QStringLiteral("long_dialogue_compaction_retention")};
+    cfg.outputDir = outDir.path();
+    cfg.executionMode = QStringLiteral("prepared_model_test");
+
+    QSignalSpy doneSpy(&engine, &AiEvalEngine::suiteFinished);
+    engine.startSuite(cfg);
+    QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 60000);
+
+    const AiEvalSuiteReport suite = qvariant_cast<AiEvalSuiteReport>(doneSpy.first().first());
+    QCOMPARE(suite.totalCases, 1);
+    const AiEvalCaseReport &cr = suite.cases.first();
+    QString diag;
+    for (const auto &chk : cr.checks) {
+        diag += QStringLiteral("[%1] %2: %3\n").arg(chk.passed ? QStringLiteral("PASS") : QStringLiteral("FAIL"), chk.name, chk.detail);
+    }
+    QVERIFY2(cr.passed, qPrintable(QStringLiteral("fatal='%1' compactions=%2\n%3\nfinalAnswer=%4")
+                                       .arg(cr.skipOrFatalError).arg(cr.contextCompactionsCount).arg(diag, cr.finalAnswer)));
+    QVERIFY2(cr.contextCompactionsCount >= 1, "Expected at least 1 real mid-turn context compaction");
+    QCOMPARE(cr.checksPassed, cr.checksTotal);
 }
 
 QTEST_MAIN(tst_AiAgentRuntime)

@@ -3228,7 +3228,10 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
         {"attached_docs", attachArr},
         {"attached_local_files", localFilesArr},
         {"attached_local_folders", localFoldersArr},
-        {"deliverables_slots", mDeliverables.toJson()}
+        {"deliverables_slots", mDeliverables.toJson()},
+        {"last_prompt_tokens", mLastPromptTokens},
+        {"msg_count_at_last_prompt", mMsgCountAtLastPrompt},
+        {"cli_session_id", mCliSessionId}
     };
     if (sync) {
         if (AiSessionStore::saveSession(mCurrentSessionId, payload, mCurrentSessionProjectId)) {
@@ -3473,9 +3476,13 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
     mForceOffReasoningNextStep = false;
-    mLastPromptTokens = 0;
-    mMsgCountAtLastPrompt = 0;
+    mLastPromptTokens = qMax(0, payload.value(QStringLiteral("last_prompt_tokens")).toInt(0));
+    mMsgCountAtLastPrompt = qMax(0, payload.value(QStringLiteral("msg_count_at_last_prompt")).toInt(0));
+    if (payload.contains(QStringLiteral("cli_session_id"))) {
+        mCliSessionId = payload.value(QStringLiteral("cli_session_id")).toString().trimmed();
+    }
     mOverflowRetryPending = false;
+    mSkipPreTurnSemanticCompactionOnce = false;
     mPendingCompactSplitIndex = -1;
     if (mCompactClient) mCompactClient->abort();
     for (const QJsonValue &v : payload.value("attached_docs").toArray()) {

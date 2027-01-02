@@ -41,6 +41,8 @@ struct AICORE_EXPORT AiWorkingContextDigest {
     QList<AiDocumentLocator> locators;
     QStringList invalidatedLocatorReasons;
     QStringList openQuestions;
+    QString initialUserBrief;
+    QStringList userRequirementsTrail;
     QString latestUserCorrection;
     AiEngineeringFactsLedger factsLedger;
     QJsonArray recentMessages;

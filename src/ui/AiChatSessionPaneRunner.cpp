@@ -1829,7 +1829,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
             }
         }
     }
-    if (usage.recommendedAction == AiCompactionAction::Tier2Semantic &&
+    const bool skipSemOnce = mSkipPreTurnSemanticCompactionOnce;
+    mSkipPreTurnSemanticCompactionOnce = false;
+    if (!skipSemOnce &&
+        usage.recommendedAction == AiCompactionAction::Tier2Semantic &&
         AiContextCompactor::findSafeSplitIndex(mMessages, 8) > 2) {
         startSemanticCompaction(/*resumeChatAfter=*/true, /*userInitiated=*/false);
         return;
@@ -4807,43 +4810,8 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
     }
 
     if (resumeAfter && mBusy) {
-        const auto profile = currentProfile();
-        // Cold stateless CLI subscription invocations (e.g. codex exec --ephemeral) re-send history on every turn:
-    // keep stale large tool outputs pruned aggressively to protect quota.
-    if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
-        const AiPruneStats cliT1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 6);
-        if (cliT1.changed) {
-            mLastPromptTokens = 0;
-            mMsgCountAtLastPrompt = 0;
-        }
-    }
-
-    mLastRequestHadImages = false;
-        for (const QJsonValue &mv : mMessages) {
-            if (mv.toObject().value("content").isArray()) {
-                mLastRequestHadImages = true;
-                break;
-            }
-        }
-        mStreamingBuffer.clear();
-        mStreamingReasoningBuffer.clear();
-        removeStreamingPreviewTail();
-        setBusyPhase(mAgentStepCount == 0
-            ? tr("Ожидание ответа ИИ...")
-            : tr("Анализ собранных данных… (цикл %1)").arg(mAgentStepCount + 1));
-        const QJsonArray tools = activeToolsForCurrentTurn();
-        AiChatOptions opts;
-        opts.enableStreaming = mEnableStreaming;
-        opts.enablePromptCaching = mEnablePromptCaching;
-        opts.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : mReasoningEffort;
-        opts.maxOutputTokens = profile.maxOutputTokens;
-        QJsonArray outboundMsgs;
-        bool usedMask = false;
-        if (!prepareProtectedOutbound(QStringLiteral("chat"), profile, mMessages, 0, outboundMsgs, opts, &usedMask, true)) {
-            return;
-        }
-        mCurrentRequestMasked = usedMask;
-        mLlmClient->sendChat(profile, outboundMsgs, tools, opts);
+        mSkipPreTurnSemanticCompactionOnce = true;
+        sendChatCompletionRequest();
     } else {
         setBusy(false);
         updateIdleStatusLabel();
