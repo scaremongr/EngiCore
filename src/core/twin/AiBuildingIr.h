@@ -338,6 +338,29 @@ struct AICORE_EXPORT AiTwinArtifact
     static bool fromJson(const QJsonObject &obj, AiTwinArtifact &out, QString *errOut = nullptr);
 };
 
+/// Universal cross-stage / cross-discipline interface request (W9-R1-02).
+struct AICORE_EXPORT AiInterfaceRequest
+{
+    QString id;
+    QString fromScope;
+    QString toScope;
+    QString kind; // opening | clearance | mount_point | load_budget | interface_port | clash_resolution
+    QString targetElementId;
+    bool hasLocation = false;
+    std::array<double, 3> locationMm{0.0, 0.0, 0.0};
+    bool hasSize = false;
+    std::array<double, 3> sizeMm{0.0, 0.0, 0.0};
+    QString status = QStringLiteral("open"); // open | accepted | rejected | resolved
+    QString reason;
+    QString resolutionRef;
+    QJsonObject extra; ///< unknown fields preserved unchanged
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiInterfaceRequest &out, QString *errOut = nullptr);
+    static QStringList allowedKinds();
+    static QStringList allowedStatuses();
+};
+
 struct AICORE_EXPORT AiResolvedWall
 {
     QString id;
@@ -399,6 +422,7 @@ public:
     QJsonObject domainDataExtra;
     QJsonObject datumsExtra; ///< unknown keys of "datums"
     QJsonObject ownerScopes; ///< W9-R1-01 optional ownership & freeze map ("owners", "frozen")
+    QList<AiInterfaceRequest> interfaceRequests; ///< W9-R1-02 universal cross-stage requests queue
     QJsonObject rootExtra;   ///< unknown top-level keys
     QList<AiTwinArtifact> artifacts;
 

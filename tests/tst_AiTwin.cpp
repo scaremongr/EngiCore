@@ -7,6 +7,7 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
+#include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
 #include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
@@ -74,6 +75,7 @@ private slots:
     void testS605MepInputErrorsAndForeignIfc();
     void testW9R001DualBenchmarkPackagesAndBaselineEval();
     void testW9R101ApplyTwinPatchScopeAndOptimisticLock();
+    void testW9R102InterfaceRequestsLifecycleAndBcf();
 };
 
 namespace {
@@ -4989,6 +4991,223 @@ void tst_AiTwin::testW9R101ApplyTwinPatchScopeAndOptimisticLock()
         {QStringLiteral("patch_ops"), QJsonArray{}}
     }, chatCtx);
     QVERIFY(!outsideRes.value(QStringLiteral("ok")).toBool());
+}
+
+void tst_AiTwin::testW9R102InterfaceRequestsLifecycleAndBcf()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString twinPath = tmp.filePath(QStringLiteral("b1_twin.json"));
+    const QString mdPath = tmp.filePath(QStringLiteral("interface_requests.md"));
+    const QString bcfPath = tmp.filePath(QStringLiteral("interface_requests.bcfzip"));
+
+    // 1. Seed a B1 AEC twin with all 6 interface_request kinds & custom extra field
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    QFile exFile(exPath);
+    QVERIFY(exFile.open(QIODevice::ReadOnly));
+    QJsonObject b1Obj = QJsonDocument::fromJson(exFile.readAll()).object();
+    b1Obj.insert(QStringLiteral("owner_scopes"), QJsonObject{
+        {QStringLiteral("owners"), QJsonObject{
+            {QStringLiteral("domain_data.walls:W1_AXIS_2"), QStringLiteral("struct/walls")}
+        }},
+        {QStringLiteral("frozen"), QJsonArray{QStringLiteral("struct/walls")}}
+    });
+    b1Obj.insert(QStringLiteral("interface_requests"), QJsonArray{
+        QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("IR-001")},
+            {QStringLiteral("from_scope"), QStringLiteral("mep/vk")},
+            {QStringLiteral("to_scope"), QStringLiteral("struct/walls")},
+            {QStringLiteral("kind"), QStringLiteral("opening")},
+            {QStringLiteral("target_element_id"), QStringLiteral("W1_AXIS_2")},
+            {QStringLiteral("location_mm"), QJsonArray{4200, 4500, 2600}},
+            {QStringLiteral("size_mm"), QJsonArray{200, 200, 250}},
+            {QStringLiteral("status"), QStringLiteral("open")},
+            {QStringLiteral("reason"), QStringLiteral("Pipe sleeve for V1 DN32")},
+            {QStringLiteral("custom_note"), QStringLiteral("KEEP_IR_EXTRA")}
+        }
+    });
+    QVERIFY(writeTextFile(twinPath, QJsonDocument(b1Obj).toJson(QJsonDocument::Indented)));
+
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, ir, &err), qPrintable(err));
+    QCOMPARE(ir.interfaceRequests.size(), 1);
+    QCOMPARE(ir.interfaceRequests.first().id, QStringLiteral("IR-001"));
+    QCOMPARE(ir.interfaceRequests.first().kind, QStringLiteral("opening"));
+    QCOMPARE(ir.interfaceRequests.first().status, QStringLiteral("open"));
+    QCOMPARE(ir.interfaceRequests.first().extra.value(QStringLiteral("custom_note")).toString(), QStringLiteral("KEEP_IR_EXTRA"));
+
+    const AiIrValidationReport valOk = ir.validate();
+    QVERIFY2(valOk.ok, qPrintable(QJsonDocument(valOk.toJson()).toJson(QJsonDocument::Compact)));
+
+    // 2. Referential integrity & enum validation errors
+    {
+        AiBuildingIr bad = ir;
+        bad.interfaceRequests[0].targetElementId = QStringLiteral("NO_SUCH_WALL");
+        const AiIrValidationReport vr = bad.validate();
+        QVERIFY(!vr.ok);
+        QVERIFY(hasIssueCode(vr, 3, QStringLiteral("interface_request_unknown_target")));
+    }
+    {
+        AiBuildingIr bad = ir;
+        bad.interfaceRequests[0].kind = QStringLiteral("unsupported_kind");
+        const AiIrValidationReport vr = bad.validate();
+        QVERIFY(!vr.ok);
+        QVERIFY(hasIssueCode(vr, 1, QStringLiteral("interface_request_invalid_kind")));
+    }
+    {
+        AiBuildingIr bad = ir;
+        bad.interfaceRequests[0].status = QStringLiteral("bogus_status");
+        const AiIrValidationReport vr = bad.validate();
+        QVERIFY(!vr.ok);
+        QVERIFY(hasIssueCode(vr, 1, QStringLiteral("interface_request_invalid_status")));
+    }
+
+    // 3. Cross-scope lifecycle via apply_twin_patch
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+    const QString sha0 = ir.computeModelSha256();
+
+    // 3a. from_scope ("mep/vk") can open a NEW request targeting "struct/walls"
+    const QJsonObject openRes = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha0},
+        {QStringLiteral("owner_scope"), QStringLiteral("mep/vk")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("upsert_by_id")},
+                {QStringLiteral("section"), QStringLiteral("interface_requests")},
+                {QStringLiteral("id"), QStringLiteral("IR-002")},
+                {QStringLiteral("value"), QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("IR-002")},
+                    {QStringLiteral("from_scope"), QStringLiteral("mep/vk")},
+                    {QStringLiteral("to_scope"), QStringLiteral("struct/walls")},
+                    {QStringLiteral("kind"), QStringLiteral("clearance")},
+                    {QStringLiteral("target_element_id"), QStringLiteral("W1_AXIS_2")},
+                    {QStringLiteral("location_mm"), QJsonArray{4200, 5000, 200}},
+                    {QStringLiteral("size_mm"), QJsonArray{150, 150, 250}},
+                    {QStringLiteral("status"), QStringLiteral("open")},
+                    {QStringLiteral("reason"), QStringLiteral("Sewer riser clearance")}
+                }}
+            }
+        }}
+    }, trusted);
+    QVERIFY2(openRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(openRes).toJson(QJsonDocument::Compact)));
+    const QString sha1 = openRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("new_ir_sha256")).toString();
+
+    // 3b. from_scope ("mep/vk") CANNOT self-accept a request addressed to "struct/walls"
+    const QJsonObject selfAccept = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha1},
+        {QStringLiteral("owner_scope"), QStringLiteral("mep/vk")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("upsert_by_id")},
+                {QStringLiteral("section"), QStringLiteral("interface_requests")},
+                {QStringLiteral("id"), QStringLiteral("IR-001")},
+                {QStringLiteral("value"), QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("IR-001")},
+                    {QStringLiteral("from_scope"), QStringLiteral("mep/vk")},
+                    {QStringLiteral("to_scope"), QStringLiteral("struct/walls")},
+                    {QStringLiteral("kind"), QStringLiteral("opening")},
+                    {QStringLiteral("target_element_id"), QStringLiteral("W1_AXIS_2")},
+                    {QStringLiteral("status"), QStringLiteral("accepted")},
+                    {QStringLiteral("reason"), QStringLiteral("Trying to self-accept")}
+                }}
+            }
+        }}
+    }, trusted);
+    QVERIFY(!selfAccept.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(selfAccept.value(QStringLiteral("error_code")).toString(), QStringLiteral("scope_ownership_violation"));
+
+    // 3c. to_scope ("struct/walls") transitions IR-001 open -> accepted -> resolved AND exports MD + BCF
+    const QJsonObject acceptRes = svc.executeTool(QStringLiteral("apply_twin_patch"), QJsonObject{
+        {QStringLiteral("file_path"), twinPath},
+        {QStringLiteral("base_ir_sha256"), sha1},
+        {QStringLiteral("owner_scope"), QStringLiteral("struct/walls")},
+        {QStringLiteral("patch_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("upsert_by_id")},
+                {QStringLiteral("section"), QStringLiteral("interface_requests")},
+                {QStringLiteral("id"), QStringLiteral("IR-001")},
+                {QStringLiteral("value"), QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("IR-001")},
+                    {QStringLiteral("from_scope"), QStringLiteral("mep/vk")},
+                    {QStringLiteral("to_scope"), QStringLiteral("struct/walls")},
+                    {QStringLiteral("kind"), QStringLiteral("opening")},
+                    {QStringLiteral("target_element_id"), QStringLiteral("W1_AXIS_2")},
+                    {QStringLiteral("location_mm"), QJsonArray{4200, 4500, 2600}},
+                    {QStringLiteral("size_mm"), QJsonArray{200, 200, 250}},
+                    {QStringLiteral("status"), QStringLiteral("resolved")},
+                    {QStringLiteral("reason"), QStringLiteral("Pipe sleeve for V1 DN32")},
+                    {QStringLiteral("resolution_ref"), QStringLiteral("OP_SLEEVE_V1")},
+                    {QStringLiteral("custom_note"), QStringLiteral("KEEP_IR_EXTRA")}
+                }}
+            }
+        }},
+        {QStringLiteral("export_interface_requests_md_path"), mdPath},
+        {QStringLiteral("export_interface_requests_bcf_path"), bcfPath}
+    }, trusted);
+    QVERIFY2(acceptRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(acceptRes).toJson(QJsonDocument::Compact)));
+    QVERIFY(QFileInfo::exists(mdPath));
+    QVERIFY(QFileInfo::exists(bcfPath));
+
+    // 4. Verify universal JSON & Markdown export
+    AiBuildingIr afterIr;
+    QVERIFY2(AiBuildingIr::loadFromFile(twinPath, afterIr, &err), qPrintable(err));
+    const QJsonObject exportedJson = AiProjectTwinSync::exportInterfaceRequestsJson(afterIr);
+    QCOMPARE(exportedJson.value(QStringLiteral("total_count")).toInt(), 2);
+    QCOMPARE(exportedJson.value(QStringLiteral("open_count")).toInt(), 1);
+    QCOMPARE(exportedJson.value(QStringLiteral("resolved_count")).toInt(), 1);
+
+    const QString md = AiProjectTwinSync::exportInterfaceRequestsMarkdown(afterIr);
+    QVERIFY(md.contains(QStringLiteral("IR-001")));
+    QVERIFY(md.contains(QStringLiteral("IR-002")));
+    QVERIFY(md.contains(QStringLiteral("OP_SLEEVE_V1")));
+
+    // 5. Verify BCF 2.1 archive validity and roundtrip import
+    QString bcfVer;
+    QStringList bcfTopicGuids;
+    QVERIFY2(AiBcfIssueExporter::validateBcfZip(bcfPath, &bcfVer, &bcfTopicGuids, nullptr, &err), qPrintable(err));
+    QCOMPARE(bcfVer, QStringLiteral("2.1"));
+    QCOMPARE(bcfTopicGuids.size(), 2);
+
+    QList<AiInterfaceRequest> imported;
+    QVERIFY2(AiBcfIssueExporter::importInterfaceRequestsFromBcf(bcfPath, imported, &err), qPrintable(err));
+    QCOMPARE(imported.size(), 2);
+    bool foundIr1 = false;
+    for (const AiInterfaceRequest &r : imported) {
+        if (r.id == QLatin1String("IR-001")) {
+            foundIr1 = true;
+            QCOMPARE(r.status, QStringLiteral("resolved"));
+            QCOMPARE(r.kind, QStringLiteral("opening"));
+        }
+    }
+    QVERIFY(foundIr1);
+
+    // 6. Verify all 6 kinds on B2 (mech_assembly_v1) without any AEC references
+    const QStringList allKinds = {
+        QStringLiteral("opening"), QStringLiteral("clearance"), QStringLiteral("mount_point"),
+        QStringLiteral("load_budget"), QStringLiteral("interface_port"), QStringLiteral("clash_resolution")
+    };
+    AiBuildingIr b2Ir;
+    b2Ir.domain = QStringLiteral("mech_assembly_v1");
+    b2Ir.project.code = QStringLiteral("MPM-01");
+    b2Ir.nodes = QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}}};
+    for (int i = 0; i < allKinds.size(); ++i) {
+        AiInterfaceRequest req;
+        req.id = QStringLiteral("B2-IR-%1").arg(i + 1);
+        req.fromScope = QStringLiteral("routing/piping_a");
+        req.toScope = QStringLiteral("struct/frame");
+        req.kind = allKinds.at(i);
+        req.targetElementId = QStringLiteral("FRM-1");
+        req.status = QStringLiteral("open");
+        req.reason = QStringLiteral("Check %1").arg(allKinds.at(i));
+        b2Ir.interfaceRequests.append(req);
+    }
+    const AiIrValidationReport b2Val = b2Ir.validate();
+    QVERIFY2(b2Val.ok, qPrintable(QJsonDocument(b2Val.toJson()).toJson(QJsonDocument::Compact)));
 }
 
 QTEST_MAIN(tst_AiTwin)

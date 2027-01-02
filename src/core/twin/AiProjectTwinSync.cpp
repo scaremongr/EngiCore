@@ -2816,8 +2816,9 @@ AiTwinPatchReport AiProjectTwinSync::applyTwinPatch(const AiTwinPatchRequest &re
             }
 
             const QString targetKey = QStringLiteral("%1:%2").arg(op.section, elemId);
+            const bool isInterfaceReqSection = (op.section == QLatin1String("interface_requests"));
             const QString existingOwner = lookupOwnerForTarget(ownersObj, op.section, elemId);
-            if (!isCoordinatorScope(rep.ownerScope)) {
+            if (!isInterfaceReqSection && !isCoordinatorScope(rep.ownerScope)) {
                 if (!existingOwner.isEmpty() && (isScopeFrozen(existingOwner, frozenArr) || !scopeAllowsTarget(rep.ownerScope, existingOwner))) {
                     return denyOwnership(targetKey, existingOwner, isScopeFrozen(existingOwner, frozenArr));
                 }
@@ -2843,6 +2844,31 @@ AiTwinPatchReport AiProjectTwinSync::applyTwinPatch(const AiTwinPatchRequest &re
                 }
             }
 
+            if (isInterfaceReqSection && !isCoordinatorScope(rep.ownerScope)) {
+                if (op.op == QLatin1String("remove_by_id")) {
+                    const QString reqTo = (foundIdx >= 0)
+                        ? normalizeScopePath(arr.at(foundIdx).toObject().value(QStringLiteral("to_scope")).toString())
+                        : QString();
+                    if (!reqTo.isEmpty() && !scopeAllowsTarget(rep.ownerScope, reqTo)) {
+                        return denyOwnership(targetKey, reqTo, false);
+                    }
+                } else if (op.value.isObject()) {
+                    const QJsonObject itemPreview = op.value.toObject();
+                    const QString incomingStatus = itemPreview.value(QStringLiteral("status")).toString().trimmed().toLower();
+                    const QString effectiveStatus = incomingStatus.isEmpty() ? QStringLiteral("open") : incomingStatus;
+                    const QString existingTo = (foundIdx >= 0)
+                        ? normalizeScopePath(arr.at(foundIdx).toObject().value(QStringLiteral("to_scope")).toString())
+                        : QString();
+                    const QString itemTo = normalizeScopePath(itemPreview.value(QStringLiteral("to_scope")).toString());
+                    const QString requiredTo = !existingTo.isEmpty() ? existingTo : itemTo;
+                    if (foundIdx < 0 && effectiveStatus == QLatin1String("open")) {
+                        // Any scope may open a NEW interface request addressed to another (even frozen) scope.
+                    } else if (requiredTo.isEmpty() || !scopeAllowsTarget(rep.ownerScope, requiredTo)) {
+                        return denyOwnership(targetKey, requiredTo.isEmpty() ? QStringLiteral("coord") : requiredTo, false);
+                    }
+                }
+            }
+
             if (op.op == QLatin1String("upsert_by_id")) {
                 if (!op.value.isObject()) {
                     rep.errorCode = QStringLiteral("invalid_input");
@@ -2853,11 +2879,14 @@ AiTwinPatchReport AiProjectTwinSync::applyTwinPatch(const AiTwinPatchRequest &re
                 if (itemObj.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
                     itemObj.insert(QStringLiteral("id"), elemId);
                 }
+                if (isInterfaceReqSection && itemObj.value(QStringLiteral("status")).toString().trimmed().isEmpty()) {
+                    itemObj.insert(QStringLiteral("status"), QStringLiteral("open"));
+                }
                 if (foundIdx >= 0) {
                     arr.replace(foundIdx, itemObj);
                 } else {
                     arr.append(itemObj);
-                    if (!rep.ownerScope.isEmpty() && !isCoordinatorScope(rep.ownerScope) && existingOwner.isEmpty()) {
+                    if (!isInterfaceReqSection && !rep.ownerScope.isEmpty() && !isCoordinatorScope(rep.ownerScope) && existingOwner.isEmpty()) {
                         ownersObj.insert(targetKey, rep.ownerScope);
                     }
                 }
@@ -2955,4 +2984,63 @@ AiTwinPatchReport AiProjectTwinSync::applyTwinPatch(const AiTwinPatchRequest &re
 
     rep.ok = true;
     return rep;
+}
+
+QJsonObject AiProjectTwinSync::exportInterfaceRequestsJson(const AiBuildingIr &ir)
+{
+    int openCount = 0;
+    int acceptedCount = 0;
+    int rejectedCount = 0;
+    int resolvedCount = 0;
+    QJsonArray reqArr;
+    for (const AiInterfaceRequest &r : ir.interfaceRequests) {
+        const QString st = r.status.trimmed().toLower();
+        if (st == QLatin1String("accepted")) {
+            acceptedCount++;
+        } else if (st == QLatin1String("rejected")) {
+            rejectedCount++;
+        } else if (st == QLatin1String("resolved")) {
+            resolvedCount++;
+        } else {
+            openCount++;
+        }
+        reqArr.append(r.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("domain"), ir.effectiveDomain()},
+        {QStringLiteral("project_code"), ir.project.code},
+        {QStringLiteral("total_count"), ir.interfaceRequests.size()},
+        {QStringLiteral("open_count"), openCount},
+        {QStringLiteral("accepted_count"), acceptedCount},
+        {QStringLiteral("rejected_count"), rejectedCount},
+        {QStringLiteral("resolved_count"), resolvedCount},
+        {QStringLiteral("requests"), reqArr}
+    };
+}
+
+QString AiProjectTwinSync::exportInterfaceRequestsMarkdown(const AiBuildingIr &ir)
+{
+    auto esc = [](QString s) {
+        return s.replace(QLatin1Char('|'), QStringLiteral("\\|")).replace(QLatin1Char('\n'), QStringLiteral(" "));
+    };
+    QStringList lines;
+    lines << QStringLiteral("# Interface Requests (%1)").arg(ir.project.code.isEmpty() ? ir.effectiveDomain() : ir.project.code);
+    lines << QString();
+    lines << QStringLiteral("| ID | From -> To | Kind | Target | Status | Reason | Resolution |");
+    lines << QStringLiteral("| --- | --- | --- | --- | --- | --- | --- |");
+    for (const AiInterfaceRequest &r : ir.interfaceRequests) {
+        lines << QStringLiteral("| %1 | %2 -> %3 | %4 | %5 | %6 | %7 | %8 |")
+                     .arg(esc(r.id),
+                          esc(r.fromScope),
+                          esc(r.toScope),
+                          esc(r.kind),
+                          esc(r.targetElementId),
+                          esc(r.status.isEmpty() ? QStringLiteral("open") : r.status),
+                          esc(r.reason),
+                          esc(r.resolutionRef));
+    }
+    if (ir.interfaceRequests.isEmpty()) {
+        lines << QStringLiteral("| — | — | — | — | — | No requests | — |");
+    }
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }

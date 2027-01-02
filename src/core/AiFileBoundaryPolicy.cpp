@@ -159,7 +159,8 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         "input_dir", "template_path",
         "base_file_path", "library_path", "organization_logo_path",
         "accoreconsole_path", "las_path", "old_file_path", "new_file_path", "dwg_path",
-        "project_root", "dir_path", "db_path", "plot_style_path", "lin_file_path", "lin_path"
+        "project_root", "dir_path", "db_path", "plot_style_path", "lin_file_path", "lin_path",
+        "import_bcf_path"
     };
     for (const char *rk : kTopReadKeys) {
         const QString k = QLatin1String(rk);
@@ -175,7 +176,8 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         "output_merged_dwg", "export_report_xlsx", "export_report_docx",
         "report_xlsx_path", "report_docx_path", "output_dir", "target_path",
         "output_zip_path", "output_csv_path", "output_json_path", "output_bcf_path",
-        "output_xlsx_path", "export_dxf_path", "output_diff_pdf"
+        "output_xlsx_path", "export_dxf_path", "output_diff_pdf",
+        "export_interface_requests_md_path", "export_interface_requests_bcf_path"
     };
     for (const char *wk : kWriteKeys) {
         const QString k = QLatin1String(wk);

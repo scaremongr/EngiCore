@@ -289,6 +289,9 @@ public:
     static AiTwinPatchReport applyTwinPatch(const AiTwinPatchRequest &request);
     static QString patchJournalPathForTwin(const QString &twinFilePath);
 
+    static QJsonObject exportInterfaceRequestsJson(const AiBuildingIr &ir);
+    static QString exportInterfaceRequestsMarkdown(const AiBuildingIr &ir);
+
     static AiProjectSyncReport checkProjectSync(const AiBuildingIr &ir,
                                                 const QString &projectRootDir,
                                                 const AiSheetOverrides *overrides = nullptr);

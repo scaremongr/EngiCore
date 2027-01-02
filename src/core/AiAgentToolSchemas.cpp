@@ -1798,7 +1798,10 @@ QJsonArray AiAgentService::coreToolDefinitions()
                 {"description", "Ops: upsert_by_id, remove_by_id, set_field, remove_field, claim_scope, freeze_scope, unfreeze_scope."}
             }},
             {"validate_after", propBool("Validate resulting IR (default true).")},
-            {"fail_on_validation_errors", propBool("Reject save on validation errors (default true).")}
+            {"fail_on_validation_errors", propBool("Reject save on validation errors (default true).")},
+            {"export_interface_requests_md_path", propString("Optional output path to export interface_requests[] as Markdown table.")},
+            {"export_interface_requests_bcf_path", propString("Optional output path to export interface_requests[] as BCF 2.1 archive.")},
+            {"import_bcf_path", propString("Optional input BCF archive path whose interface_requests are merged via upsert_by_id.")}
         },
         {"file_path", "owner_scope", "patch_ops"}));
 

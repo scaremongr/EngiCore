@@ -75,6 +75,9 @@ struct AICORE_EXPORT AiBcfExportResult
     QJsonObject toJson() const;
 };
 
+class AiBuildingIr;
+struct AiInterfaceRequest;
+
 class AICORE_EXPORT AiBcfIssueExporter
 {
 public:
@@ -87,6 +90,14 @@ public:
     static AiBcfExportResult exportBcfZip(const QString& outputPath,
                                           const QList<AiBcfTopic>& topics,
                                           const QString& bcfVersion = QStringLiteral("2.1"));
+
+    static AiBcfExportResult exportInterfaceRequestsToBcf(const QString& outputPath,
+                                                          const AiBuildingIr& ir,
+                                                          const QString& bcfVersion = QStringLiteral("2.1"));
+
+    static bool importInterfaceRequestsFromBcf(const QString& bcfPath,
+                                               QList<AiInterfaceRequest>& outRequests,
+                                               QString* errOut = nullptr);
 
     static bool validateBcfZip(const QString& bcfPath,
                                QString* detectedVersionOut = nullptr,

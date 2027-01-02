@@ -1445,6 +1445,82 @@ QJsonObject AiIrValidationReport::toJson() const
     };
 }
 
+QStringList AiInterfaceRequest::allowedKinds()
+{
+    return {
+        QStringLiteral("opening"),
+        QStringLiteral("clearance"),
+        QStringLiteral("mount_point"),
+        QStringLiteral("load_budget"),
+        QStringLiteral("interface_port"),
+        QStringLiteral("clash_resolution")
+    };
+}
+
+QStringList AiInterfaceRequest::allowedStatuses()
+{
+    return {
+        QStringLiteral("open"),
+        QStringLiteral("accepted"),
+        QStringLiteral("rejected"),
+        QStringLiteral("resolved")
+    };
+}
+
+QJsonObject AiInterfaceRequest::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("from_scope"), fromScope},
+        {QStringLiteral("to_scope"), toScope},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("status"), status.isEmpty() ? QStringLiteral("open") : status}
+    };
+    if (!targetElementId.isEmpty()) o.insert(QStringLiteral("target_element_id"), targetElementId);
+    if (hasLocation) o.insert(QStringLiteral("location_mm"), vec3ToJson(locationMm));
+    if (hasSize) o.insert(QStringLiteral("size_mm"), vec3ToJson(sizeMm));
+    if (!reason.isEmpty()) o.insert(QStringLiteral("reason"), reason);
+    if (!resolutionRef.isEmpty()) o.insert(QStringLiteral("resolution_ref"), resolutionRef);
+    return withExtra(o, extra);
+}
+
+bool AiInterfaceRequest::fromJson(const QJsonObject &obj, AiInterfaceRequest &out, QString *errOut)
+{
+    out = AiInterfaceRequest{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (out.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'interface_requests[].id' обязательно и не должно быть пустым.");
+        return false;
+    }
+    out.fromScope = obj.value(QStringLiteral("from_scope")).toString().trimmed();
+    out.toScope = obj.value(QStringLiteral("to_scope")).toString().trimmed();
+    out.kind = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+    out.targetElementId = obj.value(QStringLiteral("target_element_id")).toString().trimmed();
+    if (obj.contains(QStringLiteral("location_mm"))) {
+        if (!readVec3(obj.value(QStringLiteral("location_mm")), out.locationMm)) {
+            if (errOut) *errOut = QStringLiteral("Поле 'interface_requests[].location_mm' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+            return false;
+        }
+        out.hasLocation = true;
+    }
+    if (obj.contains(QStringLiteral("size_mm"))) {
+        if (!readVec3(obj.value(QStringLiteral("size_mm")), out.sizeMm)) {
+            if (errOut) *errOut = QStringLiteral("Поле 'interface_requests[].size_mm' для '%1' должно быть массивом из 3 чисел.").arg(out.id);
+            return false;
+        }
+        out.hasSize = true;
+    }
+    const QString st = obj.value(QStringLiteral("status")).toString().trimmed().toLower();
+    out.status = st.isEmpty() ? QStringLiteral("open") : st;
+    out.reason = obj.value(QStringLiteral("reason")).toString();
+    out.resolutionRef = obj.value(QStringLiteral("resolution_ref")).toString().trimmed();
+    out.extra = unknownFields(obj, {
+        "id", "from_scope", "to_scope", "kind", "target_element_id",
+        "location_mm", "size_mm", "status", "reason", "resolution_ref"
+    });
+    return true;
+}
+
 QString AiBuildingIr::effectiveDomain() const
 {
     const QString d = domain.trimmed();
@@ -1536,6 +1612,11 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
         if (!ownerScopes.isEmpty()) {
             root.insert(QStringLiteral("owner_scopes"), ownerScopes);
         }
+        if (!interfaceRequests.isEmpty()) {
+            QJsonArray irReqArr;
+            for (const AiInterfaceRequest &r : interfaceRequests) irReqArr.append(r.toJson());
+            root.insert(QStringLiteral("interface_requests"), irReqArr);
+        }
         if (includeArtifacts && !artifacts.isEmpty()) {
             QJsonArray artArr;
             for (const AiTwinArtifact &a : artifacts) artArr.append(a.toJson());
@@ -1569,6 +1650,11 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
     }
     if (!ownerScopes.isEmpty()) {
         root.insert(QStringLiteral("owner_scopes"), ownerScopes);
+    }
+    if (!interfaceRequests.isEmpty()) {
+        QJsonArray irReqArr;
+        for (const AiInterfaceRequest &r : interfaceRequests) irReqArr.append(r.toJson());
+        root.insert(QStringLiteral("interface_requests"), irReqArr);
     }
     if (includeArtifacts && !artifacts.isEmpty()) {
         QJsonArray artArr;
@@ -1741,7 +1827,7 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
 
     {
         // Keys that another section replaces (levels next to datums, walls next to domain_data) are kept as they are too.
-        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "datums", "domain_data", "owner_scopes", "artifacts"};
+        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "datums", "domain_data", "owner_scopes", "interface_requests", "artifacts"};
         if (!obj.contains(QStringLiteral("datums"))) used << QStringLiteral("grid") << QStringLiteral("levels");
         if (!obj.contains(QStringLiteral("domain_data")))
             used << QStringLiteral("wall_types") << QStringLiteral("walls") << QStringLiteral("openings") << QStringLiteral("shafts")
@@ -1755,6 +1841,22 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
                 return false;
             }
             ir.ownerScopes = obj.value(QStringLiteral("owner_scopes")).toObject();
+        }
+        if (obj.contains(QStringLiteral("interface_requests"))) {
+            if (!obj.value(QStringLiteral("interface_requests")).isArray()) {
+                if (errOut) *errOut = QStringLiteral("Поле 'interface_requests' должно быть массивом.");
+                return false;
+            }
+            const QJsonArray reqArr = obj.value(QStringLiteral("interface_requests")).toArray();
+            for (int i = 0; i < reqArr.size(); ++i) {
+                if (!reqArr.at(i).isObject()) {
+                    if (errOut) *errOut = QStringLiteral("Элемент interface_requests[%1] должен быть объектом.").arg(i);
+                    return false;
+                }
+                AiInterfaceRequest req;
+                if (!AiInterfaceRequest::fromJson(reqArr.at(i).toObject(), req, errOut)) return false;
+                ir.interfaceRequests.append(req);
+            }
         }
         ir.datumsExtra = unknownFields(obj.value(QStringLiteral("datums")).toObject(), {"x", "y", "z"});
     }
@@ -2748,6 +2850,58 @@ AiIrValidationReport AiBuildingIr::validate() const
         }
     }
 
+    if (!interfaceRequests.isEmpty()) {
+        const QStringList validKinds = AiInterfaceRequest::allowedKinds();
+        const QStringList validStatuses = AiInterfaceRequest::allowedStatuses();
+        QSet<QString> knownIds;
+        for (const AiBuildingLevel &l : levels) if (!l.id.isEmpty()) knownIds.insert(normKey(l.id));
+        for (const AiBuildingWall &w : walls) if (!w.id.isEmpty()) knownIds.insert(normKey(w.id));
+        for (const AiBuildingOpening &o : openings) if (!o.id.isEmpty()) knownIds.insert(normKey(o.id));
+        for (const AiBuildingShaft &s : shafts) if (!s.id.isEmpty()) knownIds.insert(normKey(s.id));
+        for (const AiBuildingRoom &r : rooms) if (!r.id.isEmpty()) knownIds.insert(normKey(r.id));
+        for (const AiElectricalPanel &p : mep.electricalPanels) if (!p.id.isEmpty()) knownIds.insert(normKey(p.id));
+        for (const AiMepSegment &seg : mep.segments) if (!seg.id.isEmpty()) knownIds.insert(normKey(seg.id));
+        for (const AiMepTerminal &term : mep.terminals) if (!term.id.isEmpty()) knownIds.insert(normKey(term.id));
+        for (const QJsonValue &nv : nodes) {
+            const QString nid = nv.toObject().value(QStringLiteral("id")).toString().trimmed();
+            if (!nid.isEmpty()) knownIds.insert(normKey(nid));
+        }
+
+        QSet<QString> seenReqIds;
+        for (const AiInterfaceRequest &req : interfaceRequests) {
+            const QString rk = normKey(req.id);
+            if (rk.isEmpty()) {
+                addError(1, QStringLiteral("interface_request_missing_id"), QString(),
+                         QStringLiteral("Запрос интерфейса не содержит 'id'."));
+                continue;
+            }
+            if (seenReqIds.contains(rk)) {
+                addError(3, QStringLiteral("duplicate_interface_request_id"), req.id,
+                         QStringLiteral("Дублирующийся id запроса интерфейса '%1'.").arg(req.id));
+            }
+            seenReqIds.insert(rk);
+
+            if (req.fromScope.trimmed().isEmpty() || req.toScope.trimmed().isEmpty()) {
+                addError(1, QStringLiteral("interface_request_missing_scope"), req.id,
+                         QStringLiteral("Запрос интерфейса '%1' должен содержать непустые from_scope и to_scope.").arg(req.id));
+            }
+            if (!validKinds.contains(normKey(req.kind))) {
+                addError(1, QStringLiteral("interface_request_invalid_kind"), req.id,
+                         QStringLiteral("Недопустимый kind '%1' в запросе интерфейса '%2'.").arg(req.kind, req.id));
+            }
+            const QString st = req.status.trimmed().isEmpty() ? QStringLiteral("open") : normKey(req.status);
+            if (!validStatuses.contains(st)) {
+                addError(1, QStringLiteral("interface_request_invalid_status"), req.id,
+                         QStringLiteral("Недопустимый status '%1' в запросе интерфейса '%2'.").arg(req.status, req.id));
+            }
+            if (!req.targetElementId.trimmed().isEmpty() && !knownIds.contains(normKey(req.targetElementId))) {
+                addError(3, QStringLiteral("interface_request_unknown_target"), req.id,
+                         QStringLiteral("Запрос интерфейса '%1' ссылается на несуществующий элемент '%2'.")
+                             .arg(req.id, req.targetElementId));
+            }
+        }
+    }
+
     const QString dom = effectiveDomain();
     const IAiTwinDomainPack *pack = AiTwinDomainRegistry::instance().findPack(dom);
     if (pack) {
@@ -2768,6 +2922,9 @@ AiIrValidationReport AiBuildingIr::validate() const
     report.summary.insert(QStringLiteral("domain"), dom);
     report.summary.insert(QStringLiteral("nodes"), nodes.size());
     report.summary.insert(QStringLiteral("constraints"), constraints.size());
+    if (!interfaceRequests.isEmpty()) {
+        report.summary.insert(QStringLiteral("interface_requests"), interfaceRequests.size());
+    }
     report.ok = report.errors.isEmpty();
     return report;
 }

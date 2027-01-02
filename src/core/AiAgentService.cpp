@@ -13,6 +13,7 @@
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiSystemSolvers.h"
 #include "AiExcelProEngine.h"
@@ -1704,9 +1705,72 @@ QJsonObject execApplyTwinPatchTool(const QJsonObject &arguments)
         req.ops.append(op);
     }
 
+    const QString importBcfPath = arguments.value(QStringLiteral("import_bcf_path")).toString().trimmed();
+    int importedBcfCount = 0;
+    if (!importBcfPath.isEmpty()) {
+        QList<AiInterfaceRequest> importedReqs;
+        QString impErr;
+        if (!AiBcfIssueExporter::importInterfaceRequestsFromBcf(importBcfPath, importedReqs, &impErr)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error_code"), QStringLiteral("import_failed")},
+                {QStringLiteral("error"), impErr.isEmpty() ? QStringLiteral("Failed to import BCF interface requests.") : impErr}
+            };
+        }
+        for (const AiInterfaceRequest &irReq : importedReqs) {
+            AiTwinPatchOp impOp;
+            impOp.op = QStringLiteral("upsert_by_id");
+            impOp.section = QStringLiteral("interface_requests");
+            impOp.id = irReq.id;
+            impOp.value = irReq.toJson();
+            req.ops.append(impOp);
+        }
+        importedBcfCount = importedReqs.size();
+    }
+
     const AiTwinPatchReport rep = AiProjectTwinSync::applyTwinPatch(req);
-    const QJsonObject repJson = rep.toJson();
+    QJsonObject repJson = rep.toJson();
+    if (importedBcfCount > 0) {
+        repJson.insert(QStringLiteral("imported_bcf_count"), importedBcfCount);
+    }
     if (rep.ok) {
+        const QString exportMdPath = arguments.value(QStringLiteral("export_interface_requests_md_path")).toString().trimmed();
+        const QString exportBcfPath = arguments.value(QStringLiteral("export_interface_requests_bcf_path")).toString().trimmed();
+        if (!exportMdPath.isEmpty() || !exportBcfPath.isEmpty()) {
+            AiBuildingIr updatedIr;
+            QString loadErr;
+            if (!AiBuildingIr::loadFromFile(rep.filePath, updatedIr, &loadErr)) {
+                return QJsonObject{
+                    {QStringLiteral("ok"), false},
+                    {QStringLiteral("error_code"), QStringLiteral("export_failed")},
+                    {QStringLiteral("error"), loadErr}
+                };
+            }
+            if (!exportMdPath.isEmpty()) {
+                const QString mdText = AiProjectTwinSync::exportInterfaceRequestsMarkdown(updatedIr);
+                QString writeErr;
+                if (!AiFileBoundaryPolicy::writeFileAtomic(exportMdPath, mdText.toUtf8(), &writeErr)) {
+                    return QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error_code"), QStringLiteral("export_failed")},
+                        {QStringLiteral("error"), writeErr}
+                    };
+                }
+                repJson.insert(QStringLiteral("exported_md_path"), exportMdPath);
+            }
+            if (!exportBcfPath.isEmpty()) {
+                const AiBcfExportResult bcfRes = AiBcfIssueExporter::exportInterfaceRequestsToBcf(exportBcfPath, updatedIr);
+                if (!bcfRes.ok) {
+                    return QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error_code"), QStringLiteral("export_failed")},
+                        {QStringLiteral("error"), bcfRes.errorMessage}
+                    };
+                }
+                repJson.insert(QStringLiteral("exported_bcf_path"), exportBcfPath);
+                repJson.insert(QStringLiteral("exported_bcf_topics"), bcfRes.exportedTopicCount);
+            }
+        }
         return QJsonObject{
             {QStringLiteral("ok"), true},
             {QStringLiteral("result"), repJson}
