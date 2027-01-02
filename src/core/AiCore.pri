@@ -97,6 +97,8 @@ HEADERS += \
     $$PWD/engineering/AiMepGraphCalcVerifier.h \
     $$PWD/engineering/AiMepGraphExtractor.h \
     $$PWD/engineering/AiPointCloudSlicer.h \
+    $$PWD/engineering/AiComponentLibraryRegistry.h \
+    $$PWD/engineering/AiSpatial3dRouter.h \
     $$PWD/engineering/AiSpatialClashEngine.h \
     $$PWD/engineering/AiSystemSolvers.h \
     $$PWD/intl/AiComplexScriptEngine.h \
@@ -124,6 +126,7 @@ HEADERS += \
     $$PWD/runtime/AiProjectSemanticGraph.h \
     $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
+    $$PWD/runtime/AiArtifactVisualReviewer.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
     $$PWD/runtime/AiToolCatalog.h \
     $$PWD/security/AiChannelAuthzGuard.h \
@@ -139,6 +142,7 @@ HEADERS += \
     $$PWD/security/AiUnifiedPolicyEngine.h \
     $$PWD/security/AiVisionPrivacyGate.h \
     $$PWD/twin/AiBuildingIr.h \
+    $$PWD/twin/AiAnnotationDeconflictor.h \
     $$PWD/twin/AiLayout2dEngine.h \
     $$PWD/twin/AiTwinDomainPack.h \
     $$PWD/twin/AiTwinGeometryChecks.h \
@@ -239,6 +243,8 @@ SOURCES += \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
     $$PWD/engineering/AiMepGraphExtractor.cpp \
     $$PWD/engineering/AiPointCloudSlicer.cpp \
+    $$PWD/engineering/AiComponentLibraryRegistry.cpp \
+    $$PWD/engineering/AiSpatial3dRouter.cpp \
     $$PWD/engineering/AiSpatialClashEngine.cpp \
     $$PWD/engineering/AiSystemSolvers.cpp \
     $$PWD/intl/AiComplexScriptEngine.cpp \
@@ -266,6 +272,7 @@ SOURCES += \
     $$PWD/runtime/AiProjectSemanticGraph.cpp \
     $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
+    $$PWD/runtime/AiArtifactVisualReviewer.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
     $$PWD/security/AiChannelAuthzGuard.cpp \
@@ -281,6 +288,7 @@ SOURCES += \
     $$PWD/security/AiUnifiedPolicyEngine.cpp \
     $$PWD/security/AiVisionPrivacyGate.cpp \
     $$PWD/twin/AiBuildingIr.cpp \
+    $$PWD/twin/AiAnnotationDeconflictor.cpp \
     $$PWD/twin/AiLayout2dEngine.cpp \
     $$PWD/twin/AiTwinDomainPack.cpp \
     $$PWD/twin/AiTwinGeometryChecks.cpp \

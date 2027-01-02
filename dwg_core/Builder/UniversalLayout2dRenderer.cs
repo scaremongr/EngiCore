@@ -469,6 +469,28 @@ namespace AiDwgCore.Builder
                             contentEnv.Include(ePt);
                         }
                     }
+                    else if (spKind == "line")
+                    {
+                        var p0 = props["start"] != null ? PrimitiveBuilder.ParseXY(props["start"]) : new XY(0, 0);
+                        var p1 = props["end"] != null ? PrimitiveBuilder.ParseXY(props["end"]) : new XY(0, 0);
+                        if (GeometryMath2D.Distance(p0, p1) > 0.1)
+                        {
+                            double lw = PrimitiveBuilder.ToDouble(props["lineweight_mm"], 0.35);
+                            short col = (short)Math.Max(1, Math.Min(255, props.Value<int?>("color") ?? 7));
+                            string lt = (props.Value<string>("linetype") ?? "Continuous").Trim();
+                            var lnLyr = GostStandards.EnsureLayer(doc, spLayerName, col, lw, lt);
+                            var ln = new Line(new XYZ(p0.X, p0.Y, 0), new XYZ(p1.X, p1.Y, 0))
+                            {
+                                Layer = lnLyr,
+                                LineWeight = GostStandards.MillimetersToLineWeight(lw)
+                            };
+                            if (!lt.Equals("Continuous", StringComparison.OrdinalIgnoreCase))
+                                ln.LineTypeScale = Math.Max(0.25, scale * 0.55);
+                            Emit(ln);
+                            contentEnv.Include(p0);
+                            contentEnv.Include(p1);
+                        }
+                    }
                     else if (spKind == "section_cut")
                     {
                         var p0 = props["start"] != null ? PrimitiveBuilder.ParseXY(props["start"]) : new XY(0, 0);

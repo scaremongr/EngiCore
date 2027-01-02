@@ -539,6 +539,11 @@ QJsonObject AiIfcBuildResult::toJson() const
         {QStringLiteral("system_count"), systemCount},
         {QStringLiteral("flow_segment_count"), flowSegmentCount},
         {QStringLiteral("flow_terminal_count"), flowTerminalCount},
+        {QStringLiteral("footing_count"), footingCount},
+        {QStringLiteral("column_count"), columnCount},
+        {QStringLiteral("beam_count"), beamCount},
+        {QStringLiteral("member_count"), memberCount},
+        {QStringLiteral("structural_count"), structuralCount},
         {QStringLiteral("warnings"), QJsonArray::fromStringList(warnings)},
         {QStringLiteral("assumptions"), QJsonArray::fromStringList(assumptions)}
     };
@@ -666,6 +671,7 @@ private:
     void writeRooms();
     void writeShafts();
     void writeMep();
+    void writeStructural();
     void writeNodesWithoutGeometry();
     void writeSlabs();
     void writeRoof();
@@ -1194,6 +1200,40 @@ void IfcCompiler::writeMep()
         contain(lvl, elemId);
         m_out.mepCount++;
         m_out.flowSegmentCount++;
+    }
+
+    for (const AiTwinRoute3d &rt : m_ir.routes3d) {
+        if (rt.waypointsMm.size() < 2) continue;
+        if (!(rt.isRound() || (rt.widthMm > 0.0 && rt.heightMm > 0.0))) continue;
+        const bool isPipe = rt.kind == QLatin1String("pipe") || rt.kind == QLatin1String("conduit");
+        const bool isTray = rt.kind == QLatin1String("cable_tray");
+        const QString size = rt.isRound() ? QStringLiteral("Ø") + sizeText(rt.diameterMm)
+                                          : sizeText(rt.widthMm) + QLatin1Char('x') + sizeText(rt.heightMm);
+        const QString objType = isPipe ? QStringLiteral("PipeSegment")
+                                       : (isTray ? QStringLiteral("CableCarrierSegment") : QStringLiteral("DuctSegment"));
+        for (int s = 1; s < rt.waypointsMm.size(); ++s) {
+            const auto &p0 = rt.waypointsMm[s - 1];
+            const auto &p1 = rt.waypointsMm[s];
+            const double dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+            const double lenMm = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (lenMm < 1.0) continue;
+            const QString segId = QStringLiteral("%1_%2").arg(rt.id).arg(s);
+            const QString owner = QStringLiteral("Трасса '%1'").arg(segId);
+            BuiltLevel &lvl = m_levels[levelOf(QString(), std::min(p0[2], p1[2]), owner)];
+            const Vec3 dir{dx / lenMm, dy / lenMm, dz / lenMm};
+            const double horiz = std::hypot(dir[0], dir[1]);
+            const Vec3 across = horiz > 1e-9 ? Vec3{-dir[1] / horiz, dir[0] / horiz, 0.0} : Vec3{1.0, 0.0, 0.0};
+            const int place = sw.placement(lvl.placementId, sw.axes({p0[0], p0[1], p0[2] - lvl.level.elevationMm}, dir, across));
+            const int profile = rt.isRound() ? sw.circle(0.5 * rt.diameterMm) : sw.rectangle(0.0, 0.0, rt.widthMm, rt.heightMm);
+            const int shape = sw.sweptShape({sw.extrusion(profile, sw.axes({0.0, 0.0, 0.0}), lenMm)});
+            const QString salt = QStringLiteral("rt3d_") + segId;
+            const int elemId = sw.element("IFCFLOWSEGMENT", salt, segId + QLatin1Char(' ') + size, objType, place, shape, segId);
+            sw.attachPropertySet(elemId, QStringLiteral("Pset_FlowSegmentCommon"), {sw.labelProp(QStringLiteral("Reference"), size)}, salt);
+            joinSystem(rt.system, owner, elemId);
+            contain(lvl, elemId);
+            m_out.mepCount++;
+            m_out.flowSegmentCount++;
+        }
     }
 
     for (const AiMepTerminal &term : m_ir.mep.terminals) {
@@ -1742,11 +1782,77 @@ void IfcCompiler::writeNodesWithGeometry()
         sw.attachIdentity(elemId, material, QString(), salt);
         contain(lvl, elemId);
         (cls == QLatin1String("IFCROOF") ? m_out.roofCount : m_out.proxyCount)++;
+        if (cls == QLatin1String("IFCFOOTING")) { m_out.footingCount++; m_out.structuralCount++; }
+        else if (cls == QLatin1String("IFCCOLUMN")) { m_out.columnCount++; m_out.structuralCount++; }
+        else if (cls == QLatin1String("IFCBEAM")) { m_out.beamCount++; m_out.structuralCount++; }
+        else if (cls == QLatin1String("IFCSLAB")) { m_out.slabCount++; m_out.structuralCount++; }
+        else if (cls == QLatin1String("IFCMEMBER")) { m_out.memberCount++; m_out.structuralCount++; }
     }
     openMeshes.removeDuplicates();
     if (!openMeshes.isEmpty()) {
         warn(QStringLiteral("Сетки не замкнуты и выгружены как поверхности, объёма у них нет: %1.").arg(idList(openMeshes)));
     }
+}
+
+void IfcCompiler::writeStructural()
+{
+    if (m_ir.structural.isEmpty()) return;
+
+    auto findLevelIdx = [&](const QString &lvlRef, double zMm) -> int {
+        const int idx = m_levelIdx.value(normKey(lvlRef), -1);
+        if (idx >= 0) return idx;
+        int best = 0;
+        for (int i = 0; i < m_levels.size(); ++i) {
+            if (m_levels.at(i).level.elevationMm <= zMm + 1.0) best = i;
+        }
+        return best;
+    };
+
+    auto emitBox = [&](const AiStructuralBoxItem &it, const char *ifcClass, const char *objType, const char *psetName, int &counter) {
+        if (it.sizeMm[0] <= 0.0 || it.sizeMm[1] <= 0.0 || it.sizeMm[2] <= 0.0) return;
+        const double x0 = it.isOriginCorner ? it.positionMm[0] : (it.positionMm[0] - 0.5 * it.sizeMm[0]);
+        const double y0 = it.isOriginCorner ? it.positionMm[1] : (it.positionMm[1] - 0.5 * it.sizeMm[1]);
+        const double z0 = it.positionMm[2];
+        BuiltLevel &lvl = m_levels[findLevelIdx(it.level, z0)];
+        const int place = sw.placement(lvl.placementId, sw.axes({x0, y0, z0 - lvl.level.elevationMm}));
+        const int shape = sw.sweptShape({sw.box(0.0, 0.0, 0.0, it.sizeMm[0], it.sizeMm[1], it.sizeMm[2])});
+        const QString salt = QStringLiteral("struct_") + QLatin1String(ifcClass) + QLatin1Char('_') + it.id;
+        QStringList own;
+        nodeClassAttributes(m_schema, QLatin1String(ifcClass), own);
+        const int elemId = sw.element(ifcClass, salt, it.name.isEmpty() ? it.id : it.name, QLatin1String(objType), place, shape, it.id, own);
+        sw.attachPropertySet(elemId, QLatin1String(psetName), {sw.labelProp(QStringLiteral("Reference"), it.id), sw.boolProp(QStringLiteral("LoadBearing"), true)}, salt);
+        sw.attachIdentity(elemId, it.material, it.id, salt);
+        contain(lvl, elemId);
+        ++counter;
+        ++m_out.structuralCount;
+    };
+
+    auto emitLinear = [&](const AiStructuralLinearItem &it, const char *ifcClass, const char *objType, const char *psetName, int &counter) {
+        const double lenMm = it.lengthMm();
+        if (lenMm < 1.0 || it.widthMm <= 0.0 || it.heightMm <= 0.0) return;
+        BuiltLevel &lvl = m_levels[findLevelIdx(it.level, std::min(it.startMm[2], it.endMm[2]))];
+        const Vec3 dir{(it.endMm[0] - it.startMm[0]) / lenMm, (it.endMm[1] - it.startMm[1]) / lenMm, (it.endMm[2] - it.startMm[2]) / lenMm};
+        const double horiz = std::hypot(dir[0], dir[1]);
+        const Vec3 across = horiz > 1e-9 ? Vec3{-dir[1] / horiz, dir[0] / horiz, 0.0} : Vec3{1.0, 0.0, 0.0};
+        const int place = sw.placement(lvl.placementId, sw.axes({it.startMm[0], it.startMm[1], it.startMm[2] - lvl.level.elevationMm}, dir, across));
+        const int profile = sw.rectangle(0.0, 0.0, it.widthMm, it.heightMm);
+        const int shape = sw.sweptShape({sw.extrusion(profile, sw.axes({0.0, 0.0, 0.0}), lenMm)});
+        const QString salt = QStringLiteral("struct_") + QLatin1String(ifcClass) + QLatin1Char('_') + it.id;
+        QStringList own;
+        nodeClassAttributes(m_schema, QLatin1String(ifcClass), own);
+        const int elemId = sw.element(ifcClass, salt, it.name.isEmpty() ? it.id : it.name, QLatin1String(objType), place, shape, it.id, own);
+        sw.attachPropertySet(elemId, QLatin1String(psetName), {sw.labelProp(QStringLiteral("Reference"), it.id), sw.boolProp(QStringLiteral("LoadBearing"), true)}, salt);
+        sw.attachIdentity(elemId, it.material, it.id, salt);
+        contain(lvl, elemId);
+        ++counter;
+        ++m_out.structuralCount;
+    };
+
+    for (const AiStructuralBoxItem &it : m_ir.structural.footings) emitBox(it, "IFCFOOTING", "Footing", "Pset_FootingCommon", m_out.footingCount);
+    for (const AiStructuralBoxItem &it : m_ir.structural.columns) emitBox(it, "IFCCOLUMN", "Column", "Pset_ColumnCommon", m_out.columnCount);
+    for (const AiStructuralLinearItem &it : m_ir.structural.beams) emitLinear(it, "IFCBEAM", "Beam", "Pset_BeamCommon", m_out.beamCount);
+    for (const AiStructuralBoxItem &it : m_ir.structural.slabs) emitBox(it, "IFCSLAB", "Slab", "Pset_SlabCommon", m_out.slabCount);
+    for (const AiStructuralLinearItem &it : m_ir.structural.members) emitLinear(it, "IFCMEMBER", "Member", "Pset_MemberCommon", m_out.memberCount);
 }
 
 void IfcCompiler::writeContainment()
@@ -1777,6 +1883,7 @@ bool IfcCompiler::run()
     if (m_opts.includeSpaces) writeRooms();
     writeShafts();
     if (m_opts.includeMep) writeMep();
+    writeStructural();
     writeNodesWithoutGeometry();
     if (m_opts.includeSlabsAndRoof) {
         writeSlabs();

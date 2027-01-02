@@ -2,11 +2,13 @@
 #include "../AiFileBoundaryPolicy.h"
 
 #include "AiOoxmlArchive.h"
+#include "twin/AiBuildingIr.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QUuid>
@@ -588,4 +590,158 @@ bool AiBcfIssueExporter::validateBcfZip(const QString& bcfPath,
     if (topicGuidsOut) *topicGuidsOut = foundTopics;
     if (selectedIfcGuidsOut) *selectedIfcGuidsOut = foundIfcGuids;
     return !foundTopics.isEmpty();
+}
+
+AiBcfExportResult AiBcfIssueExporter::exportInterfaceRequestsToBcf(const QString& outputPath,
+                                                                   const AiBuildingIr& ir,
+                                                                   const QString& bcfVersion)
+{
+    AiBcfExportResult res;
+    res.outputPath = outputPath;
+    res.bcfVersion = supportedBcfVersions().contains(bcfVersion.trimmed())
+        ? bcfVersion.trimmed()
+        : QStringLiteral("2.1");
+
+    const bool v3 = res.bcfVersion == QLatin1String("3.0");
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QList<AiBcfTopic> topics;
+    QJsonArray reqArr;
+    for (const AiInterfaceRequest& r : ir.interfaceRequests) {
+        reqArr.append(r.toJson());
+        AiBcfTopic t;
+        // Deterministic UUID from request ID so re-exporting keeps stable topic GUIDs.
+        t.topicGuid = QUuid::createUuidV5(QUuid(QStringLiteral("{6ba7b810-9dad-11d1-80b4-00c04fd430c8}")),
+                                          QStringLiteral("aicore.interface_request:%1").arg(r.id))
+                          .toString(QUuid::WithoutBraces).toLower();
+        t.title = xmlText(QStringLiteral("[%1] %2 -> %3 (%4)").arg(r.id, r.fromScope, r.toScope, r.kind), r.id);
+        QStringList descParts;
+        if (!r.targetElementId.isEmpty()) descParts << QStringLiteral("Target: %1").arg(r.targetElementId);
+        if (!r.reason.isEmpty()) descParts << r.reason;
+        if (!r.resolutionRef.isEmpty()) descParts << QStringLiteral("Resolution: %1").arg(r.resolutionRef);
+        t.description = xmlText(descParts.join(QLatin1Char('\n')));
+        t.author = xmlText(r.fromScope, QStringLiteral("AiCore"));
+        t.priority = (r.kind == QLatin1String("clash_resolution") || r.kind == QLatin1String("opening"))
+            ? QStringLiteral("High")
+            : QStringLiteral("Normal");
+        const QString st = r.status.trimmed().toLower();
+        if (st == QLatin1String("resolved") || st == QLatin1String("rejected")) {
+            t.topicStatus = QStringLiteral("Closed");
+        } else if (st == QLatin1String("accepted")) {
+            t.topicStatus = QStringLiteral("Active");
+        } else {
+            t.topicStatus = QStringLiteral("Open");
+        }
+        t.creationDate = now;
+        if (r.hasLocation) {
+            t.cameraPositionMeters = AiVec3d{r.locationMm[0] * 0.001, r.locationMm[1] * 0.001, r.locationMm[2] * 0.001};
+        }
+        topics.append(t);
+    }
+
+    QList<QPair<QString, QByteArray>> entries;
+    entries.append(qMakePair(QStringLiteral("bcf.version"), buildVersionXml(res.bcfVersion)));
+    if (v3) entries.append(qMakePair(QStringLiteral("extensions.xml"), buildExtensionsXml(topics)));
+    for (const AiBcfTopic& t : std::as_const(topics)) {
+        const QString vpFile = QStringLiteral("viewpoint.bcfv");
+        const QString vpGuid = QUuid::createUuidV5(QUuid(t.topicGuid), QStringLiteral("viewpoint")).toString(QUuid::WithoutBraces).toLower();
+        entries.append(qMakePair(t.topicGuid + QLatin1Char('/') + QStringLiteral("markup.bcf"), buildMarkupXml(t, vpFile, vpGuid, v3)));
+        entries.append(qMakePair(t.topicGuid + QLatin1Char('/') + vpFile, buildViewpointXml(t, vpGuid, v3)));
+    }
+    const QJsonObject payloadObj{
+        {QStringLiteral("schema"), QStringLiteral("aicore_interface_requests_v1")},
+        {QStringLiteral("domain"), ir.effectiveDomain()},
+        {QStringLiteral("project_code"), ir.project.code},
+        {QStringLiteral("requests"), reqArr}
+    };
+    entries.append(qMakePair(QStringLiteral("interface_requests.json"),
+                             QJsonDocument(payloadObj).toJson(QJsonDocument::Indented)));
+
+    QString ioErr;
+    if (!writeStoreZipArchive(outputPath, entries, &ioErr)) {
+        res.ok = false;
+        res.errorMessage = ioErr;
+        return res;
+    }
+    for (const auto& e : entries) {
+        res.archiveParts.append(e.first);
+    }
+    res.exportedTopicCount = topics.size();
+    res.ok = true;
+    return res;
+}
+
+bool AiBcfIssueExporter::importInterfaceRequestsFromBcf(const QString& bcfPath,
+                                                        QList<AiInterfaceRequest>& outRequests,
+                                                        QString* errOut)
+{
+    outRequests.clear();
+    AiOoxmlArchive arc;
+    QString openErr;
+    if (!arc.open(bcfPath, AiOoxmlArchive::effectiveDefaultLimits(), &openErr)) {
+        if (errOut) *errOut = openErr;
+        return false;
+    }
+
+    if (arc.hasPart(QStringLiteral("interface_requests.json"))) {
+        QByteArray jsonBytes;
+        if (!arc.readPart(QStringLiteral("interface_requests.json"), jsonBytes, errOut)) {
+            return false;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes);
+        if (!doc.isObject() || !doc.object().value(QStringLiteral("requests")).isArray()) {
+            if (errOut) *errOut = QStringLiteral("Invalid interface_requests.json inside BCF archive.");
+            return false;
+        }
+        const QJsonArray arr = doc.object().value(QStringLiteral("requests")).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            if (!arr.at(i).isObject()) continue;
+            AiInterfaceRequest req;
+            if (!AiInterfaceRequest::fromJson(arr.at(i).toObject(), req, errOut)) {
+                return false;
+            }
+            outRequests.append(req);
+        }
+        return true;
+    }
+
+    // Fallback for external BCF files without interface_requests.json
+    const QStringList markupParts = arc.matchingParts(QString(), QStringLiteral("markup.bcf"));
+    for (const QString& mp : markupParts) {
+        QByteArray mBytes;
+        if (!arc.readPart(mp, mBytes, errOut)) return false;
+        QXmlStreamReader mr(mBytes);
+        AiInterfaceRequest req;
+        QString topicStatus;
+        while (!mr.atEnd()) {
+            const auto tok = mr.readNext();
+            if (tok == QXmlStreamReader::StartElement) {
+                const QStringView nm = mr.name();
+                if (nm == QLatin1String("Topic")) {
+                    req.id = mr.attributes().value(QStringLiteral("Guid")).toString().trimmed();
+                    topicStatus = mr.attributes().value(QStringLiteral("TopicStatus")).toString().trimmed().toLower();
+                } else if (nm == QLatin1String("CreationAuthor")) {
+                    req.fromScope = mr.readElementText().trimmed();
+                } else if (nm == QLatin1String("Title")) {
+                    const QString title = mr.readElementText().trimmed();
+                    if (req.reason.isEmpty()) req.reason = title;
+                } else if (nm == QLatin1String("Description")) {
+                    req.reason = mr.readElementText().trimmed();
+                }
+            }
+        }
+        if (mr.hasError()) {
+            if (errOut) *errOut = QStringLiteral("XML error in %1: %2").arg(mp, mr.errorString());
+            return false;
+        }
+        if (!req.id.isEmpty()) {
+            if (req.fromScope.isEmpty()) req.fromScope = QStringLiteral("external/bcf");
+            req.toScope = QStringLiteral("coord");
+            req.kind = QStringLiteral("clash_resolution");
+            if (topicStatus == QLatin1String("closed")) req.status = QStringLiteral("resolved");
+            else if (topicStatus == QLatin1String("active")) req.status = QStringLiteral("accepted");
+            else req.status = QStringLiteral("open");
+            outRequests.append(req);
+        }
+    }
+    return true;
 }

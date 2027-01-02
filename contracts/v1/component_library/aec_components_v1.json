@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "domain": "aec_building_v1",
+  "components": [
+    {
+      "component_id": "aec.door.single_900",
+      "kind": "door",
+      "name": "Дверной блок однопольный 900x2100",
+      "designation": "ДГ-900",
+      "material": "Timber/Steel",
+      "unit": "pcs",
+      "mass_kg": 42.0,
+      "size_mm": [900, 120, 2100],
+      "symbol_2d_block": "DOOR_SINGLE",
+      "layer_2d": "IR_Двери",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcDoor",
+      "color_hex": "#8D6E63",
+      "tags": ["opening", "door"]
+    },
+    {
+      "component_id": "aec.window.double_1500",
+      "kind": "window",
+      "name": "Оконный блок двустворчатый 1500x1500",
+      "designation": "ОК-1500",
+      "material": "PVC/Glass",
+      "unit": "pcs",
+      "mass_kg": 58.0,
+      "size_mm": [1500, 160, 1500],
+      "symbol_2d_block": "WINDOW_DOUBLE",
+      "layer_2d": "IR_Окна",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcWindow",
+      "color_hex": "#90CAF9",
+      "tags": ["opening", "window"]
+    },
+    {
+      "component_id": "aec.panel.eom_shield",
+      "kind": "electrical_panel",
+      "name": "Щит распределительный ЩР-1",
+      "designation": "ЩР-1",
+      "material": "Steel",
+      "unit": "pcs",
+      "mass_kg": 24.0,
+      "size_mm": [500, 220, 650],
+      "symbol_2d_block": "EOM_PANEL",
+      "layer_2d": "IR_ЭОМ",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcElectricDistributionBoard",
+      "color_hex": "#F4A261",
+      "tags": ["eom", "panel"],
+      "ports": [
+        {"id_suffix": "pwr_in", "local_offset_mm": [250, 110, 650], "direction": [0, 0, 1], "medium": "power", "width_mm": 100, "height_mm": 50}
+      ]
+    },
+    {
+      "component_id": "aec.mep.valve_gate_dn50",
+      "kind": "valve",
+      "name": "Задвижка DN50",
+      "designation": "ЗД-50",
+      "material": "CastIron",
+      "unit": "pcs",
+      "mass_kg": 8.5,
+      "size_mm": [180, 140, 240],
+      "symbol_2d_block": "VALVE_GATE",
+      "layer_2d": "IR_Сети",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcValve",
+      "color_hex": "#2D7DD2",
+      "tags": ["vk", "valve", "dn50"],
+      "ports": [
+        {"id_suffix": "in", "local_offset_mm": [0, 70, 90], "direction": [-1, 0, 0], "medium": "water", "diameter_mm": 50},
+        {"id_suffix": "out", "local_offset_mm": [180, 70, 90], "direction": [1, 0, 0], "medium": "water", "diameter_mm": 50}
+      ]
+    }
+  ]
+}

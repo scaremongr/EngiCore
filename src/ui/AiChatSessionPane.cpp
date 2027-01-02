@@ -11,6 +11,7 @@
 #include "AiAgentTelemetryBar.h"
 #include "AiQualityBar.h"
 #include "AiQualityObserver.h"
+#include "AiStageProgressPanel.h"
 #include "AiPromptLibraryDialog.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
@@ -937,6 +938,9 @@ void AiChatSessionPane::applyThemeAndFont()
     if (mQualityBar) {
         mQualityBar->applyTheme(dark);
     }
+    if (mStageProgressPanel) {
+        mStageProgressPanel->applyTheme(dark);
+    }
 
     if (mDeliverablesBar) {
         if (dark) {
@@ -1148,6 +1152,9 @@ void AiChatSessionPane::setupUi()
     mQualityObserver = new AiQualityObserver(mQualityBar, this);
     mQualityObserver->setUserPromptVisible(mShowQualityFeedbackBar);
     root->addWidget(mQualityBar);
+    mStageProgressPanel = new AiStageProgressPanel(container);
+    mStageProgressPanel->hide();
+    root->addWidget(mStageProgressPanel);
     connect(mQualityBar, &AiQualityBar::mutePromptBarRequested, this, [this]() {
         mShowQualityFeedbackBar = false;
         emit qualityBarVisibilityChanged(false);

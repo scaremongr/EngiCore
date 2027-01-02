@@ -138,6 +138,8 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiMepGraphCalcVerifier.h
     src/core/engineering/AiMepGraphExtractor.h
     src/core/engineering/AiPointCloudSlicer.h
+    src/core/engineering/AiComponentLibraryRegistry.h
+    src/core/engineering/AiSpatial3dRouter.h
     src/core/engineering/AiSpatialClashEngine.h
     src/core/engineering/AiSystemSolvers.h
     src/core/intl/AiComplexScriptEngine.h
@@ -165,6 +167,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiProjectSemanticGraph.h
     src/core/runtime/AiRunCheckpointStore.h
     src/core/runtime/AiRunContext.h
+    src/core/runtime/AiArtifactVisualReviewer.h
     src/core/runtime/AiSpecialistDelegator.h
     src/core/runtime/AiToolCatalog.h
     src/core/security/AiChannelAuthzGuard.h
@@ -180,6 +183,7 @@ set(AICORE_CORE_HEADERS
     src/core/security/AiUnifiedPolicyEngine.h
     src/core/security/AiVisionPrivacyGate.h
     src/core/twin/AiBuildingIr.h
+    src/core/twin/AiAnnotationDeconflictor.h
     src/core/twin/AiLayout2dEngine.h
     src/core/twin/AiTwinDomainPack.h
     src/core/twin/AiTwinGeometryChecks.h
@@ -281,6 +285,8 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiMepGraphCalcVerifier.cpp
     src/core/engineering/AiMepGraphExtractor.cpp
     src/core/engineering/AiPointCloudSlicer.cpp
+    src/core/engineering/AiComponentLibraryRegistry.cpp
+    src/core/engineering/AiSpatial3dRouter.cpp
     src/core/engineering/AiSpatialClashEngine.cpp
     src/core/engineering/AiSystemSolvers.cpp
     src/core/intl/AiComplexScriptEngine.cpp
@@ -308,6 +314,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiProjectSemanticGraph.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
     src/core/runtime/AiRunContext.cpp
+    src/core/runtime/AiArtifactVisualReviewer.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
     src/core/runtime/AiToolCatalog.cpp
     src/core/security/AiChannelAuthzGuard.cpp
@@ -323,6 +330,7 @@ set(AICORE_CORE_SOURCES
     src/core/security/AiUnifiedPolicyEngine.cpp
     src/core/security/AiVisionPrivacyGate.cpp
     src/core/twin/AiBuildingIr.cpp
+    src/core/twin/AiAnnotationDeconflictor.cpp
     src/core/twin/AiLayout2dEngine.cpp
     src/core/twin/AiTwinDomainPack.cpp
     src/core/twin/AiTwinGeometryChecks.cpp
@@ -397,6 +405,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiCoreUi_global.h
         src/ui/AiAgentTelemetryBar.h
         src/ui/AiQualityBar.h
+        src/ui/AiStageProgressPanel.h
         src/ui/AiQualityObserver.h
         src/ui/AiQualityTrendChartWidget.h
         src/ui/AiArtifactPreviewPane.h
@@ -426,6 +435,7 @@ if(AICORE_BUILD_UI)
     set(AICORE_UI_SOURCES
         src/ui/AiAgentTelemetryBar.cpp
         src/ui/AiQualityBar.cpp
+        src/ui/AiStageProgressPanel.cpp
         src/ui/AiQualityObserver.cpp
         src/ui/AiQualityTrendChartWidget.cpp
         src/ui/AiArtifactPreviewPane.cpp

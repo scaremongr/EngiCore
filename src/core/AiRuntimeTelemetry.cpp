@@ -252,7 +252,7 @@ const QSet<QString> &standardToolNames()
         QStringLiteral("replace_dwg_text"), QStringLiteral("request_tool_group"),
         QStringLiteral("review_word_document"), QStringLiteral("run_autocad_script"),
         QStringLiteral("run_engineering_calc"), QStringLiteral("save_local_file"),
-        QStringLiteral("save_project_twin"), QStringLiteral("search_documents"),
+        QStringLiteral("save_project_twin"), QStringLiteral("apply_twin_patch"), QStringLiteral("route_3d_connections"), QStringLiteral("search_documents"),
         QStringLiteral("search_knowledge_base"), QStringLiteral("search_plots"),
         QStringLiteral("search_web_images"), QStringLiteral("search_workspace_files"),
         QStringLiteral("slice_ifc_to_dwg"), QStringLiteral("solve_engineering_calc"),

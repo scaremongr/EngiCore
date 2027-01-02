@@ -1961,13 +1961,28 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("70. Live · VProject plot_id → экспорт, доп. файлы и печать PDF"),
          QStringLiteral("VProject"),
          QStringLiteral("Сценарий с хост-мостом VProject: проверка карточки и доп. файлов чертежа #231984, экспорт основного DWG (export_plot_file) и печать в PDF."),
-         true, 10}
+         true, 10},
+        {QStringLiteral("w9_b1_aec_house"),
+         QStringLiteral("71. W9-B1 · AEC 2-этажный дом (АР+КР+ОВ+ВК+ЭОМ+IFC4+ВОР+ПЗ+PDF)"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Приёмочный бенчмарк универсальности ядра W9 (aec_building_v1): полный многодисциплинарный комплект дома 2026-ИЖС-01 без предзагруженного JSON и имён инструментов."),
+         true, 28},
+        {QStringLiteral("w9_b2_mech_module"),
+         QStringLiteral("72. W9-B2 · Mech/Plant 3D-модуль/скид (STEP AP214+ЕСКД+BOM)"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Приёмочный бенчмарк универсальности ядра W9 (mech_assembly_v1): модульный блок МПМ-01 с рамой, агрегатами, портами, 3D-обвязкой, STEP AP214, сборочным чертежом ЕСКД и BOM без предзагруженного JSON."),
+         true, 24}
     };
 }
 
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("w9_benchmarks"),
+         QStringLiteral("🧭 W9 · Двухдоменные эталоны (B1 AEC + B2 Mech/Plant)"),
+         QStringLiteral("Два равноправных приёмочных бенчмарка универсальности ядра W9: B1 (aec_building_v1) и B2 (mech_assembly_v1)."),
+         {QStringLiteral("w9_b1_aec_house"),
+          QStringLiteral("w9_b2_mech_module")}},
         {QStringLiteral("live_cad_vproject_regression"),
          QStringLiteral("🔧 Live CAD / AutoCAD / PDF-Diff / VProject Regression"),
          QStringLiteral("5 целевых регрессионных сценариев по реальным сбоям: печать AutoCAD Core Console vs AiDwgCore, скрипт AutoCAD, быстрый визуальный diff A3x3 (<30с), 2 чертежа без затирания, экспорт plot_id + доп. файлы VProject."),
@@ -4430,6 +4445,56 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("w9_b1_aec_house")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        for (const QString &sd : {QStringLiteral("00_Brief"), QStringLiteral("01_AR"), QStringLiteral("02_KR"),
+                                  QStringLiteral("03_MEP"), QStringLiteral("04_Docs"), QStringLiteral("05_PDF")}) {
+            QDir(workDir).mkpath(sd);
+        }
+        fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("domain"), QStringLiteral("aec_building_v1"));
+        fixtureMetaOut.insert(QStringLiteral("twin_path"), QDir(workDir).filePath(QStringLiteral("00_Brief/project_twin.json")));
+        fixtureMetaOut.insert(QStringLiteral("expected_code"), QStringLiteral("2026-ИЖС-01"));
+        fixtureMetaOut.insert(QStringLiteral("natural_language_only"), true);
+        turnAttachExtsOut << QString();
+        turnPromptsOut << QStringLiteral(
+            "Спроектируй с нуля двухэтажный индивидуальный жилой дом с холодным чердаком (шифр «2026-ИЖС-01», стадия Р) в папке проекта: %1\n\n"
+            "Требования: оси X 1(0), 2(4200), 3(7200), 4(10200) мм; оси Y А(0), Б(4200), В(9000) мм; уровни -0,450 / 0,000 / +3,100 / +6,200 м, двускатная кровля 28° с коньком +8,700 м; "
+            "наружные стены 400 мм, внутренние несущие 250 мм, перегородки 120 мм; сквозная лестница 2750×4475 мм и инженерная шахта 600×600 мм у 3/Б; 12 помещений (~152,3 м²); "
+            "разделы АР, КР (фундамент, колонны, балки, плиты, стропила), ОВ (котёл 18 кВт, 10 радиаторов), ВК (ХВС В1 Ø32, канализация К1 Ø110 с уклоном 2%), ЭОМ (ЩР-1 22 кВт, 6 групп). "
+            "Выпусти согласованные чертежи DWG (качество ≥ 85, без наложений, сети показаны на профильных листах), IFC4 без ошибок и коллизий, ВОР (.xlsx), ПЗ (.docx) и PDF-альбом (≥ 5 стр.).")
+            .arg(native(workDir));
+        return true;
+    }
+
+    if (caseId == QLatin1String("w9_b2_mech_module")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        for (const QString &sd : {QStringLiteral("00_Brief"), QStringLiteral("01_3D"), QStringLiteral("02_Drawings"),
+                                  QStringLiteral("03_Spec"), QStringLiteral("04_PDF")}) {
+            QDir(workDir).mkpath(sd);
+        }
+        fixtureMetaOut.insert(QStringLiteral("project_root"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("domain"), QStringLiteral("mech_assembly_v1"));
+        fixtureMetaOut.insert(QStringLiteral("twin_path"), QDir(workDir).filePath(QStringLiteral("00_Brief/project_twin.json")));
+        fixtureMetaOut.insert(QStringLiteral("expected_code"), QStringLiteral("МПМ-01"));
+        fixtureMetaOut.insert(QStringLiteral("natural_language_only"), true);
+        turnAttachExtsOut << QString();
+        turnPromptsOut << QStringLiteral(
+            "Спроектируй модульный технологический блок (скид) перекачки и теплообмена (шифр «МПМ-01», стадия РКД) в папке проекта: %1\n\n"
+            "Состав: несущая рама FRM-1 (2400×1400×120 мм, Ст3сп), насос PMP-1 (520×320×380, Сталь 45), теплообменник HEX-1 (950×360×420, 12Х18Н10Т), "
+            "вертикальный ресивер VSL-1 (Ø420×1150, 09Г2С), шкаф управления CAB-1 (600×300×900, Ст3). "
+            "Задай порты подключения и ограничения (зазоры обслуживания ≥ 80 мм, соосность, монтаж на раме), выполни 3D-трассировку трубопроводов DN50 (радиус гиба ≥ 75 мм) и кабельной трассы без коллизий. "
+            "Выпусти единую модель проекта, сборку STEP AP214, сборочный чертёж ЕСКД DWG (качество ≥ 85, без наложений) и спецификацию BOM (.xlsx).")
+            .arg(native(workDir));
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -6789,6 +6854,156 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
             }
         }
         addCheck(QStringLiteral("Сформирован валидный выходной PDF"), isValidPdf(outPdf), outPdf);
+    } else if (caseId == QLatin1String("w9_b1_aec_house")) {
+        const QString projectRoot = fixtureMeta.value(QStringLiteral("project_root")).toString();
+        QString twinPath = fixtureMeta.value(QStringLiteral("twin_path")).toString();
+        if ((twinPath.isEmpty() || !QFileInfo::exists(twinPath)) && !isExplicitPathOutsideRoot(twinPath, projectRoot)) {
+            twinPath = AiProjectTwinSync::findProjectTwinInFolder(projectRoot, true);
+        }
+        AiBuildingIr ir;
+        QString irErr;
+        const bool irOk = !twinPath.isEmpty() && QFileInfo::exists(twinPath) && AiBuildingIr::loadFromFile(twinPath, ir, &irErr);
+        const AiIrValidationReport val = irOk ? ir.validate() : AiIrValidationReport{};
+        addCheck(QStringLiteral("B1: Project Twin (aec_building_v1) валиден"),
+                 irOk && val.ok && val.errors.isEmpty() && ir.effectiveDomain() == QLatin1String("aec_building_v1"),
+                 QStringLiteral("loaded=%1 domain=%2 errors=%3 warnings=%4").arg(irOk).arg(ir.effectiveDomain()).arg(val.errors.size()).arg(val.warnings.size()));
+
+        const QStringList dwgs = findProjectFilesByExt(projectRoot, QStringLiteral("dwg"), 1024);
+        int minScore = 1000;
+        int totalPaperCols = 0;
+        int scoredCount = 0;
+        bool vkHasPipes = false;
+        for (const QString &dp : dwgs) {
+            const QJsonObject insp = AiDwgEngine::auditDwg(QJsonObject{{QStringLiteral("file_path"), dp}});
+            if (insp.value(QStringLiteral("ok")).toBool()) {
+                const QJsonObject qr = insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("quality_report")).toObject();
+                if (!qr.isEmpty()) {
+                    ++scoredCount;
+                    minScore = std::min(minScore, qr.value(QStringLiteral("score")).toInt(0));
+                    totalPaperCols += qr.value(QStringLiteral("paper_space_collisions")).toInt(0);
+                }
+            }
+            if (QFileInfo(dp).fileName().contains(QStringLiteral("VK"), Qt::CaseInsensitive)) {
+                const QJsonObject ex = AiDwgEngine::extractDwgData(QJsonObject{
+                    {QStringLiteral("file_path"), dp},
+                    {QStringLiteral("entity_types"), QJsonArray{QStringLiteral("line"), QStringLiteral("polyline")}}
+                });
+                const QString dump = QString::fromUtf8(QJsonDocument(ex).toJson(QJsonDocument::Compact));
+                if (dump.contains(QStringLiteral("IR_Сети"), Qt::CaseInsensitive) ||
+                    dump.contains(QStringLiteral("IR_Трубы"), Qt::CaseInsensitive) ||
+                    dump.contains(QStringLiteral("IR_Трассы"), Qt::CaseInsensitive)) {
+                    vkHasPipes = true;
+                }
+            }
+        }
+        if (scoredCount > 0) {
+            rep.dwgQualityScore = minScore;
+            rep.dwgPaperCollisions = totalPaperCols;
+        }
+        addCheck(QStringLiteral("B1: Комплект DWG (≥5 листов, DrawingQualityScorer ≥ 85, 0 коллизий)"),
+                 dwgs.size() >= 5 && scoredCount >= 1 && minScore >= 85 && totalPaperCols == 0,
+                 QStringLiteral("dwgs=%1 scored=%2 minScore=%3 paperCol=%4").arg(dwgs.size()).arg(scoredCount).arg(scoredCount > 0 ? minScore : -1).arg(totalPaperCols));
+        addCheck(QStringLiteral("B1: Трассы сетей нанесены на профильный DWG ВК (закрытие T4)"),
+                 vkHasPipes, vkHasPipes ? QStringLiteral("drawn") : QStringLiteral("missing_network_geometry"));
+
+        QString ifcPath = fixtureMeta.value(QStringLiteral("expected_ifc")).toString();
+        if (ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) {
+            const QStringList ifcs = findProjectFilesByExt(projectRoot, QStringLiteral("ifc"), 1024);
+            if (!ifcs.isEmpty()) ifcPath = ifcs.first();
+        }
+        bool ifcOk = false;
+        int structCnt = 0;
+        if (!ifcPath.isEmpty() && QFileInfo::exists(ifcPath)) {
+            const QJsonObject aud = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), ifcPath}});
+            if (aud.value(QStringLiteral("ok")).toBool()) {
+                const QJsonObject ar = aud.value(QStringLiteral("result")).toObject();
+                ifcOk = (ar.value(QStringLiteral("schema")).toString() == QLatin1String("IFC4")) &&
+                        (ar.value(QStringLiteral("error_count")).toInt(-1) == 0);
+            }
+            const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+            for (const auto &el : idx.elements()) {
+                const QString c = el.ifcClass.toUpper();
+                if (c == QLatin1String("IFCFOOTING") || c == QLatin1String("IFCCOLUMN") ||
+                    c == QLatin1String("IFCBEAM") || c == QLatin1String("IFCMEMBER")) {
+                    ++structCnt;
+                }
+            }
+        }
+        addCheck(QStringLiteral("B1: IFC4 валиден и содержит конструктивные классы (Footing/Column/Beam/Member)"),
+                 ifcOk && structCnt >= 4,
+                 QStringLiteral("ifcOk=%1 structuralElements=%2").arg(ifcOk).arg(structCnt));
+
+        const QStringList xlsxs = findProjectFilesByExt(projectRoot, QStringLiteral("xlsx"), 512);
+        const QStringList docxs = findProjectFilesByExt(projectRoot, QStringLiteral("docx"), 512);
+        const QStringList pdfs = findProjectFilesByExt(projectRoot, QStringLiteral("pdf"), 1024);
+        int pdfPages = 0;
+        if (!pdfs.isEmpty()) {
+            const QJsonObject pi = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{QStringLiteral("file_path"), pdfs.first()}});
+            pdfPages = pi.value(QStringLiteral("result")).toObject().value(QStringLiteral("total_pages")).toInt(0);
+        }
+        addCheck(QStringLiteral("B1: Выпущены ВОР (.xlsx), ПЗ (.docx) и PDF-альбом (≥ 5 стр.)"),
+                 !xlsxs.isEmpty() && !docxs.isEmpty() && pdfPages >= 5,
+                 QStringLiteral("xlsx=%1 docx=%2 pdfPages=%3").arg(xlsxs.size()).arg(docxs.size()).arg(pdfPages));
+    } else if (caseId == QLatin1String("w9_b2_mech_module")) {
+        const QString projectRoot = fixtureMeta.value(QStringLiteral("project_root")).toString();
+        QString twinPath = fixtureMeta.value(QStringLiteral("twin_path")).toString();
+        if ((twinPath.isEmpty() || !QFileInfo::exists(twinPath)) && !isExplicitPathOutsideRoot(twinPath, projectRoot)) {
+            twinPath = AiProjectTwinSync::findProjectTwinInFolder(projectRoot, true);
+        }
+        AiBuildingIr ir;
+        QString irErr;
+        const bool irOk = !twinPath.isEmpty() && QFileInfo::exists(twinPath) && AiBuildingIr::loadFromFile(twinPath, ir, &irErr);
+        const AiIrValidationReport val = irOk ? ir.validate() : AiIrValidationReport{};
+        addCheck(QStringLiteral("B2: Project Twin (mech_assembly_v1) валиден (≥5 узлов)"),
+                 irOk && val.ok && val.errors.isEmpty() && ir.effectiveDomain() == QLatin1String("mech_assembly_v1") && ir.nodes.size() >= 5,
+                 QStringLiteral("loaded=%1 domain=%2 nodes=%3 errors=%4").arg(irOk).arg(ir.effectiveDomain()).arg(ir.nodes.size()).arg(val.errors.size()));
+
+        const QJsonObject rootObj = irOk ? ir.toJson(false) : QJsonObject{};
+        const int portsCount = rootObj.value(QStringLiteral("ports")).toArray().size();
+        const int routesCount = rootObj.value(QStringLiteral("routes_3d")).toArray().size();
+        addCheck(QStringLiteral("B2: Заданы ports[] и 3D-трассы routes_3d[]"),
+                 portsCount >= 4 && routesCount >= 2,
+                 QStringLiteral("ports=%1 routes_3d=%2").arg(portsCount).arg(routesCount));
+
+        QString stepPath = fixtureMeta.value(QStringLiteral("expected_step")).toString();
+        if (stepPath.isEmpty() || !QFileInfo::exists(stepPath)) {
+            QStringList steps = findProjectFilesByExt(projectRoot, QStringLiteral("step"), 512);
+            if (steps.isEmpty()) steps = findProjectFilesByExt(projectRoot, QStringLiteral("stp"), 512);
+            if (!steps.isEmpty()) stepPath = steps.first();
+        }
+        bool stepOk = false;
+        int stepParts = 0;
+        double stepMass = 0.0;
+        if (!stepPath.isEmpty() && QFileInfo::exists(stepPath)) {
+            AiParametric3dModel stepModel;
+            AiStepInspectSummary sum;
+            if (AiStepExchange::importStep(stepPath, stepModel, &sum)) {
+                stepParts = sum.partsCount;
+                stepMass = stepModel.totalMassKg;
+                stepOk = (stepParts >= 5) && (stepMass > 0.0);
+            }
+        }
+        addCheck(QStringLiteral("B2: Сборка STEP AP214 валидна (≥5 тел, масса > 0)"),
+                 stepOk, QStringLiteral("exists=%1 parts=%2 massKg=%3").arg(QFileInfo::exists(stepPath)).arg(stepParts).arg(stepMass, 0, 'f', 2));
+
+        const QStringList dwgs = findProjectFilesByExt(projectRoot, QStringLiteral("dwg"), 1024);
+        int minScore = -1;
+        int paperCols = -1;
+        if (!dwgs.isEmpty()) {
+            const QJsonObject aud = AiDwgEngine::auditDwg(QJsonObject{{QStringLiteral("file_path"), dwgs.first()}});
+            const QJsonObject qr = aud.value(QStringLiteral("result")).toObject().value(QStringLiteral("quality_report")).toObject();
+            minScore = qr.value(QStringLiteral("score")).toInt(-1);
+            paperCols = qr.value(QStringLiteral("paper_space_collisions")).toInt(-1);
+        }
+        rep.dwgQualityScore = minScore;
+        rep.dwgPaperCollisions = paperCols;
+        addCheck(QStringLiteral("B2: Сборочный чертёж ЕСКД DWG (DrawingQualityScorer ≥ 85, 0 коллизий)"),
+                 !dwgs.isEmpty() && minScore >= 85 && paperCols == 0,
+                 QStringLiteral("dwgs=%1 score=%2 paperCol=%3").arg(dwgs.size()).arg(minScore).arg(paperCols));
+
+        const QStringList xlsxs = findProjectFilesByExt(projectRoot, QStringLiteral("xlsx"), 512);
+        addCheck(QStringLiteral("B2: Спецификация BOM (.xlsx) создана"),
+                 !xlsxs.isEmpty(), QStringLiteral("xlsx=%1").arg(xlsxs.size()));
     }
 
     if (rep.dwgQualityScore < 0) {

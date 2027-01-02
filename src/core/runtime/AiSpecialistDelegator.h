@@ -6,6 +6,8 @@
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiDependencyPlan.h"
 #include "runtime/AiModelTransport.h"
+#include "twin/AiBuildingIr.h"
+#include "twin/AiProjectTwinSync.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -167,6 +169,80 @@ struct AICORE_EXPORT AiSpecialistComparison {
     QJsonObject toJson() const;
 };
 
+/// Fresh, clean context assembled from on-disk project_twin.json for a single staged work package (W9-R3-01).
+struct AICORE_EXPORT AiWorkPackageStageContext {
+    AiWorkPackageSpec package;
+    QString twinFilePath;
+    QString irSha256;
+    QString twinDigestMarkdown;
+    QList<AiInterfaceRequest> openRequestsForScope;
+    int coordinationRound = 0;
+    int freshMessageCount = 0; // Guaranteed 0 on every stage entry (clean context reset)
+};
+
+/// Result returned by a single stage executor (deterministic or LLM-backed).
+struct AICORE_EXPORT AiWorkPackageStageOutcome {
+    bool ok = true;
+    bool hasClash = false;
+    bool needsFix = false;
+    QString summary;
+    QString error;
+    QList<AiTwinPatchOp> patchOps;
+    QStringList producedArtifacts;
+    int estimatedTokens = 0;
+};
+
+struct AICORE_EXPORT AiWorkPackageStageResult {
+    QString packageId;
+    QString ownerScope;
+    QString status; // verified | clash | needs_fix | stale | failed
+    int executionCount = 0;
+    int retryCount = 0;
+    int coordinationRoundsUsed = 0;
+    int openRequestsCount = 0;
+    int estimatedTokens = 0;
+    qint64 durationMs = 0;
+    QString checkpointPath;
+    QString error;
+    QString lastIrSha256;
+
+    QJsonObject toJson() const;
+};
+
+/// Configuration for the domain-neutral staged work package pipeline (W9-R3-01).
+/// Sequential execution (`maxConcurrency = 1`) with clean context reset is the default.
+struct AICORE_EXPORT AiWorkPackagePipelineRequest {
+    QString twinFilePath;
+    QString checkpointStoreDir;
+    int maxConcurrency = 1; // Sequential by default; >1 opt-in for disjoint leaf packages
+    int maxCoordinationRounds = 3;
+    QString restartFromPackageId;
+    std::function<AiWorkPackageStageOutcome(const AiWorkPackageStageContext &ctx)> stageExecutor;
+    std::function<bool(const AiBuildingIr &ir, int round, QStringList &issuesOut)> coordinationCheck;
+    std::shared_ptr<std::atomic_bool> cancelToken;
+};
+
+struct AICORE_EXPORT AiWorkPackagePipelineCallbacks {
+    std::function<void(const AiWorkPackageSpec &pkg, const QString &status)> onStageStatus;
+};
+
+struct AICORE_EXPORT AiWorkPackagePipelineReport {
+    bool ok = false;
+    bool cancelled = false;
+    QString error;
+    int maxConcurrencyUsed = 1;
+    int totalExecutions = 0;
+    int totalRetries = 0;
+    int coordinationRoundsRun = 0;
+    int totalEstimatedTokens = 0;
+    int openRequestsRemaining = 0;
+    qint64 wallClockMs = 0;
+    QString finalIrSha256;
+    QList<AiWorkPackageStageResult> stageResults;
+
+    QJsonObject toJson() const;
+};
+
 /// Executes specialized read-only sub-runners under strict privilege narrowing, shared budget
 /// accounting, minimal document refs, and recursion depth limits (AG11 / ORCH02).
 class AICORE_EXPORT AiSpecialistDelegator
@@ -195,6 +271,13 @@ public:
                                                             int singleEvidence,
                                                             double singleCostUsd,
                                                             const QList<AiSpecialistProposal> &proposals);
+
+    static QStringList invalidateWorkPackageAndDependents(AiBuildingIr &ir,
+                                                          const QString &packageId);
+
+    static AiWorkPackagePipelineReport runWorkPackagePipeline(
+        const AiWorkPackagePipelineRequest &request,
+        const AiWorkPackagePipelineCallbacks &callbacks = AiWorkPackagePipelineCallbacks());
 };
 
 #endif // AISPECIALISTDELEGATOR_H

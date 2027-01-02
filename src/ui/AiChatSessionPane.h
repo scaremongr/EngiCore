@@ -38,6 +38,7 @@ class QComboBox;
 class QFrame;
 class AiQualityBar;
 class AiQualityObserver;
+class AiStageProgressPanel;
 class QGridLayout;
 class QHBoxLayout;
 class QLabel;
@@ -116,6 +117,7 @@ public:
     void stopExecution();
     void saveSessionNow();
     void setQualityPilotDirectory(const QString &path);
+    AiStageProgressPanel *stageProgressPanel() const { return mStageProgressPanel; }
     void scheduleSessionSave(int delayMs = 250);
     void applySharedSettings(const AiSettingsData &shared,
                              bool hasCustomSystemPrompt,
@@ -605,6 +607,7 @@ private:
     QFrame *mDeliverablesBar = nullptr;
     AiQualityBar *mQualityBar = nullptr;
     AiQualityObserver *mQualityObserver = nullptr;
+    AiStageProgressPanel *mStageProgressPanel = nullptr;
     bool mShowQualityFeedbackBar = true;
     QVBoxLayout *mDeliverablesLayout = nullptr;
     QFrame *mStagingBar = nullptr;

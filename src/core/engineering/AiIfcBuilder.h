@@ -45,6 +45,11 @@ struct AICORE_EXPORT AiIfcBuildResult
     int systemCount = 0;
     int flowSegmentCount = 0;
     int flowTerminalCount = 0;
+    int footingCount = 0;
+    int columnCount = 0;
+    int beamCount = 0;
+    int memberCount = 0;
+    int structuralCount = 0;
     QStringList warnings;    // что не выгружено или выгружено иначе, чем в модели
     QStringList assumptions; // что принято условно, потому что в модели этого нет
 

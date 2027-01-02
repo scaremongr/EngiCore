@@ -222,6 +222,16 @@ struct AICORE_EXPORT AiLayout2dScene
     QJsonObject buildSummaryJson() const;
 };
 
+struct AICORE_EXPORT AiLayoutZoneSpec2d
+{
+    QString id;
+    double widthMm = 0.0;
+    double heightMm = 0.0;
+    double clearanceMm = 0.0;
+    int rowHint = 0;
+    AiRectMm placedBoundsMm;
+};
+
 class AICORE_EXPORT AiLayout2dEngine
 {
 public:
@@ -256,6 +266,11 @@ public:
 
     static void computeSheetComposition(const AiRectMm &totalModelBoundsMm,
                                         AiSheetComposition2d &sheet);
+
+    static bool solveZonePlacement(QList<AiLayoutZoneSpec2d> &zones,
+                                   const AiRectMm &container,
+                                   double defaultGapMm = 20.0,
+                                   QString *errOut = nullptr);
 
     static bool compose(AiLayout2dScene &scene,
                         const AiSheetOverrides *overrides = nullptr,

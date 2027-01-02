@@ -1776,6 +1776,77 @@ QJsonArray AiAgentService::coreToolDefinitions()
         }));
 
     tools.append(makeToolDef(
+        "apply_twin_patch",
+        "Atomically patch project_twin.json by owner_scope with base_ir_sha256 optimistic lock (no 3-way merge). Rejects foreign/frozen edits with scope_ownership_violation (use interface_requests[]) and outdated base hash with stale_base_ir + changed_sections[].",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Path to project_twin.json.")},
+            {"folder_path", propString("Optional folder containing project_twin.json.")},
+            {"base_ir_sha256", propString("Expected current model SHA-256.")},
+            {"owner_scope", propString("Caller hierarchical scope (e.g. 'struct/frame', 'routing/piping_a', 'mep/vk', 'coord').")},
+            {"patch_ops", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"op", itemStr()},
+                    {"section", itemStr()},
+                    {"id", itemStr()},
+                    {"key", itemStr()},
+                    {"value", QJsonObject{{"description", "JSON value for upsert_by_id/set_field."}}},
+                    {"target", itemStr()},
+                    {"scope", itemStr()}
+                })},
+                {"description", "Ops: upsert_by_id, remove_by_id, set_field, remove_field, claim_scope, freeze_scope, unfreeze_scope."}
+            }},
+            {"validate_after", propBool("Validate resulting IR (default true).")},
+            {"fail_on_validation_errors", propBool("Reject save on validation errors (default true).")},
+            {"export_interface_requests_md_path", propString("Optional output path to export interface_requests[] as Markdown table.")},
+            {"export_interface_requests_bcf_path", propString("Optional output path to export interface_requests[] as BCF 2.1 archive.")},
+            {"import_bcf_path", propString("Optional input BCF archive path whose interface_requests are merged via upsert_by_id.")}
+        },
+        {"file_path", "owner_scope", "patch_ops"}));
+
+    tools.append(makeToolDef(
+        "route_3d_connections",
+        "Deterministic domain-neutral 3D orthogonal router between ports[] avoiding obstacles with clearances, priority corridors, min bend radius, optional downward slope, and auto-generated interface_requests[] on barrier crossings.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Path to project_twin.json.")},
+            {"folder_path", propString("Optional folder containing project_twin.json.")},
+            {"owner_scope", propString("Caller hierarchical scope (e.g. 'mep/vk', 'routing/skid').")},
+            {"allow_barrier_penetration", propBool("Allow crossing penetrable barriers and emit opening interface_requests[] (default true).")},
+            {"write_to_twin", propBool("Persist routed routes_3d[] and interface_requests[] atomically to project_twin.json (default true).")},
+            {"corridors", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"id", itemStr()},
+                    {"min_mm", propArray("Min corner [x,y,z] mm.")},
+                    {"max_mm", propArray("Max corner [x,y,z] mm.")},
+                    {"cost_multiplier", propNumber("Cost factor < 1.0 (default 0.45).")}
+                })},
+                {"description", "Optional priority routing corridors."}
+            }},
+            {"connections", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"id", itemStr()},
+                    {"from_port_id", itemStr()},
+                    {"to_port_id", itemStr()},
+                    {"system", itemStr()},
+                    {"medium", itemStr()},
+                    {"kind", itemStr()},
+                    {"diameter_mm", propNumber("Round diameter mm.")},
+                    {"width_mm", propNumber("Rect width mm.")},
+                    {"height_mm", propNumber("Rect height mm.")},
+                    {"clearance_mm", propNumber("Minimum clearance mm (default 25).")},
+                    {"min_bend_radius_mm", propNumber("Minimum bend radius mm.")},
+                    {"slope_pct", propNumber("Optional downward gravity slope %.")}
+                })},
+                {"description", "Connections to route between ports[]."}
+            }}
+        },
+        {"file_path", "connections"}));
+
+    tools.append(makeToolDef(
         "diff_project_twin",
         "Compute engineering semantic diff between two Building IR v1 versions (axes_changed, levels_changed, elements_added/removed/modified, derived_deltas for room areas/wall lengths/loads, and topologically ordered stale_artifacts[]).",
         true, "bim",
@@ -1863,6 +1934,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"disciplines", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Optional array of discipline tags (e.g. ['AR','KR','EOM']); default = disciplines from twin.json / artifact paths, else ['AR']."}}},
             {"include_elevations_and_sections", propBool("Include the multi-sheet elevations/sections DWG bundle (default true).")},
             {"include_ifc", propBool("Include IFC4 model export (default true).")},
+            {"include_step", propBool("Include STEP AP214 assembly export (default true for mech_assembly_v1).")},
             {"include_pdf_album", propBool("Include merged PDF album of all generated DWG sheets (default true).")},
             {"plot_style", propString("Optional plot style preset forwarded to publish_dwg_album.")},
             {"plot_style_path", propString("Optional .ctb/.stb path forwarded to publish_dwg_album.")},
@@ -2309,6 +2381,10 @@ QJsonArray AiAgentService::coreToolDefinitions()
          QStringLiteral(" Example: {\"mode\":\"build_parametric\",\"name\":\"flange\",\"material\":\"Steel_45\",\"parts\":[{\"name\":\"base\",\"type\":\"cylinder\",\"radius\":60,\"height\":20}],\"export_step\":true}")},
         {QStringLiteral("save_project_twin"),
          QStringLiteral(" Example: {\"output_path\":\"00_Brief/project_twin.json\",\"twin_json\":{\"schema_version\":1,\"domain\":\"aec_building_v1\"}}")},
+        {QStringLiteral("apply_twin_patch"),
+         QStringLiteral(" Example: {\"file_path\":\"project_twin.json\",\"base_ir_sha256\":\"...\",\"owner_scope\":\"routing/piping_a\",\"patch_ops\":[{\"op\":\"set_field\",\"section\":\"parameters\",\"key\":\"p\",\"value\":1}]}")},
+        {QStringLiteral("route_3d_connections"),
+         QStringLiteral(" Example: {\"file_path\":\"project_twin.json\",\"owner_scope\":\"routing/skid\",\"connections\":[{\"id\":\"R1\",\"from_port_id\":\"P1\",\"to_port_id\":\"P2\",\"diameter_mm\":50,\"clearance_mm\":30}]}")},
         {QStringLiteral("delegate_engineering_task"),
          QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")},
         {QStringLiteral("query_project_graph"),

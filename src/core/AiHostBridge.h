@@ -284,6 +284,14 @@ public:
     virtual bool saveSharedPrompt(AiSharedPromptItem &itemInOut, QString *errOut = nullptr) const;
     virtual bool deleteSharedPrompt(qint64 promptId, QString *errOut = nullptr) const;
     virtual void incrementSharedPromptUsage(qint64 promptId) const;
+
+    // ── 9. Optional host component library hooks (W9-R2-03, ABI v4 safe) ──
+    virtual bool hasHostComponentLibrary() const;
+    virtual QJsonArray queryHostComponents(const QJsonObject &filter) const;
+    virtual bool resolveHostComponent(const QString &componentRef,
+                                      const QJsonObject &params,
+                                      QJsonObject &descriptorOut,
+                                      QString *errOut = nullptr) const;
 };
 
 /// Plugin interface allowing any host application to register domain-specific AI tools

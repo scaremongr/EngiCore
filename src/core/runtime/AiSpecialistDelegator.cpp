@@ -1,14 +1,19 @@
 #include "AiSpecialistDelegator.h"
 
+#include "runtime/AiRunCheckpointStore.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QSet>
 #include <QTimer>
+#include <future>
 
 namespace {
 
@@ -1022,4 +1027,560 @@ AiSpecialistComparison AiSpecialistDelegator::compareSingleVsSpecialist(int sing
         : QStringLiteral("Прирост качества не подтверждён (delta=%1, evidence_gain=%2) — оставляем один исполнитель.")
               .arg(cmp.improvementDelta).arg(cmp.evidenceGain);
     return cmp;
+}
+
+QJsonObject AiWorkPackageStageResult::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("package_id"), packageId},
+        {QStringLiteral("owner_scope"), ownerScope},
+        {QStringLiteral("status"), status},
+        {QStringLiteral("execution_count"), executionCount},
+        {QStringLiteral("retry_count"), retryCount},
+        {QStringLiteral("coordination_rounds_used"), coordinationRoundsUsed},
+        {QStringLiteral("open_requests_count"), openRequestsCount},
+        {QStringLiteral("estimated_tokens"), estimatedTokens},
+        {QStringLiteral("duration_ms"), static_cast<qint64>(durationMs)}
+    };
+    if (!checkpointPath.isEmpty()) o.insert(QStringLiteral("checkpoint_path"), checkpointPath);
+    if (!lastIrSha256.isEmpty()) o.insert(QStringLiteral("last_ir_sha256"), lastIrSha256);
+    if (!error.isEmpty()) o.insert(QStringLiteral("error"), error);
+    return o;
+}
+
+QJsonObject AiWorkPackagePipelineReport::toJson() const
+{
+    QJsonArray stages;
+    for (const AiWorkPackageStageResult &sr : stageResults) {
+        stages.append(sr.toJson());
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("cancelled"), cancelled},
+        {QStringLiteral("error"), error},
+        {QStringLiteral("max_concurrency_used"), maxConcurrencyUsed},
+        {QStringLiteral("total_executions"), totalExecutions},
+        {QStringLiteral("total_retries"), totalRetries},
+        {QStringLiteral("coordination_rounds_run"), coordinationRoundsRun},
+        {QStringLiteral("total_estimated_tokens"), totalEstimatedTokens},
+        {QStringLiteral("open_requests_remaining"), openRequestsRemaining},
+        {QStringLiteral("wall_clock_ms"), static_cast<qint64>(wallClockMs)},
+        {QStringLiteral("final_ir_sha256"), finalIrSha256},
+        {QStringLiteral("stages"), stages}
+    };
+}
+
+namespace {
+
+bool scopeMatchesTarget(const QString &reqToScope, const QString &pkgScope)
+{
+    const QString a = reqToScope.trimmed().toLower();
+    const QString b = pkgScope.trimmed().toLower();
+    if (a.isEmpty() || b.isEmpty()) return false;
+    return a == b || a.startsWith(b + QLatin1Char('/')) || b.startsWith(a + QLatin1Char('/'));
+}
+
+QList<AiInterfaceRequest> collectOpenRequestsForScope(const AiBuildingIr &ir, const QString &ownerScope)
+{
+    QList<AiInterfaceRequest> out;
+    for (const AiInterfaceRequest &r : ir.interfaceRequests) {
+        if (r.status == QLatin1String("open") && scopeMatchesTarget(r.toScope, ownerScope)) {
+            out.append(r);
+        }
+    }
+    return out;
+}
+
+int countTotalOpenRequests(const AiBuildingIr &ir)
+{
+    int n = 0;
+    for (const AiInterfaceRequest &r : ir.interfaceRequests) {
+        if (r.status == QLatin1String("open")) ++n;
+    }
+    return n;
+}
+
+bool computeTopologicalOrder(const QList<AiWorkPackageSpec> &pkgs, QList<int> &orderOut, QString *errOut)
+{
+    orderOut.clear();
+    QHash<QString, int> idxById;
+    for (int i = 0; i < pkgs.size(); ++i) {
+        idxById.insert(pkgs.at(i).id.trimmed().toLower(), i);
+    }
+    QList<int> indeg(pkgs.size(), 0);
+    QList<QList<int>> adj(pkgs.size());
+    for (int i = 0; i < pkgs.size(); ++i) {
+        for (const QString &dep : pkgs.at(i).dependsOn) {
+            const auto it = idxById.constFind(dep.trimmed().toLower());
+            if (it == idxById.constEnd()) {
+                if (errOut) {
+                    *errOut = QStringLiteral("Work package '%1' depends on unknown package '%2'.")
+                                  .arg(pkgs.at(i).id, dep);
+                }
+                return false;
+            }
+            adj[it.value()].append(i);
+            indeg[i] += 1;
+        }
+    }
+    QList<int> ready;
+    for (int i = 0; i < pkgs.size(); ++i) {
+        if (indeg[i] == 0) ready.append(i);
+    }
+    while (!ready.isEmpty()) {
+        const int u = ready.takeFirst();
+        orderOut.append(u);
+        for (int v : adj[u]) {
+            indeg[v] -= 1;
+            if (indeg[v] == 0) ready.append(v);
+        }
+    }
+    if (orderOut.size() != pkgs.size()) {
+        if (errOut) *errOut = QStringLiteral("Work package dependency graph contains a cycle.");
+        return false;
+    }
+    return true;
+}
+
+bool savePackageCheckpoint(const QString &storeDir,
+                           const AiWorkPackageSpec &pkg,
+                           const QString &status,
+                           const QString &irSha256,
+                           const QString &summary,
+                           const QStringList &producedArtifacts,
+                           QString *pathOut)
+{
+    if (storeDir.trimmed().isEmpty()) {
+        if (pathOut) pathOut->clear();
+        return true;
+    }
+    AiRunCheckpointStore store(storeDir);
+    AiRunCheckpoint ck;
+    ck.runId = QStringLiteral("wp_%1").arg(pkg.id);
+    ck.sessionId = QStringLiteral("w9_pipeline");
+    ck.channel = QStringLiteral("staged_pipeline");
+    ck.state = (status == QLatin1String("verified")) ? AiAgentRunState::Completed : AiAgentRunState::Failed;
+    ck.decisions = QStringList{
+        QStringLiteral("package_id=%1").arg(pkg.id),
+        QStringLiteral("owner_scope=%1").arg(pkg.ownerScope),
+        QStringLiteral("status=%1").arg(status),
+        QStringLiteral("ir_sha256=%1").arg(irSha256)
+    };
+    ck.producedArtifacts = producedArtifacts;
+    ck.finalAnswer = summary;
+    ck.savedAtUtcMs = QDateTime::currentMSecsSinceEpoch();
+    QString err;
+    if (!store.saveCheckpointAtomic(ck, &err)) {
+        return false;
+    }
+    if (pathOut) *pathOut = store.checkpointFilePath(ck.runId);
+    return true;
+}
+
+AiTwinPatchReport applyStagePatchWithRetry(const QString &twinFilePath,
+                                           const QString &ownerScope,
+                                           const QString &initialBaseSha,
+                                           const QList<AiTwinPatchOp> &ops,
+                                           int maxRetries,
+                                           int *retriesOut)
+{
+    if (ops.isEmpty()) {
+        AiBuildingIr cur;
+        AiTwinPatchReport noop;
+        if (AiBuildingIr::loadFromFile(twinFilePath, cur, &noop.error)) {
+            noop.ok = true;
+            noop.filePath = twinFilePath;
+            noop.ownerScope = ownerScope;
+            noop.baseIrSha256 = initialBaseSha;
+            noop.newIrSha256 = cur.computeModelSha256();
+        }
+        return noop;
+    }
+    QString baseSha = initialBaseSha;
+    AiTwinPatchReport last;
+    for (int attempt = 0; attempt <= maxRetries; ++attempt) {
+        AiTwinPatchRequest preq;
+        preq.filePath = twinFilePath;
+        preq.baseIrSha256 = baseSha;
+        preq.ownerScope = ownerScope;
+        preq.ops = ops;
+        preq.validateAfter = true;
+        preq.failOnValidationErrors = true;
+        last = AiProjectTwinSync::applyTwinPatch(preq);
+        if (last.ok || last.errorCode != QLatin1String("stale_base_ir")) {
+            return last;
+        }
+        if (retriesOut) *retriesOut += 1;
+        baseSha = last.currentIrSha256;
+    }
+    return last;
+}
+
+bool updateWorkPackagesOnDisk(const QString &twinFilePath,
+                              const QList<AiWorkPackageSpec> &updatedPkgs,
+                              QString *errOut)
+{
+    AiBuildingIr cur;
+    if (!AiBuildingIr::loadFromFile(twinFilePath, cur, errOut)) return false;
+    cur.workPackages = updatedPkgs;
+    return cur.saveToFile(twinFilePath, errOut);
+}
+
+} // namespace
+
+QStringList AiSpecialistDelegator::invalidateWorkPackageAndDependents(AiBuildingIr &ir,
+                                                                      const QString &packageId)
+{
+    const QString rootKey = packageId.trimmed().toLower();
+    if (rootKey.isEmpty()) return {};
+
+    QHash<QString, int> idxById;
+    QHash<QString, QStringList> children;
+    for (int i = 0; i < ir.workPackages.size(); ++i) {
+        const QString k = ir.workPackages.at(i).id.trimmed().toLower();
+        idxById.insert(k, i);
+        for (const QString &dep : ir.workPackages.at(i).dependsOn) {
+            children[dep.trimmed().toLower()].append(k);
+        }
+    }
+    if (!idxById.contains(rootKey)) return {};
+
+    QSet<QString> visited;
+    QStringList queue{rootKey};
+    QStringList invalidated;
+    while (!queue.isEmpty()) {
+        const QString cur = queue.takeFirst();
+        if (visited.contains(cur)) continue;
+        visited.insert(cur);
+        const int idx = idxById.value(cur, -1);
+        if (idx >= 0) {
+            ir.workPackages[idx].status = QStringLiteral("stale");
+            invalidated.append(ir.workPackages[idx].id);
+        }
+        for (const QString &ch : children.value(cur)) {
+            if (!visited.contains(ch)) queue.append(ch);
+        }
+    }
+    return invalidated;
+}
+
+AiWorkPackagePipelineReport AiSpecialistDelegator::runWorkPackagePipeline(
+    const AiWorkPackagePipelineRequest &request,
+    const AiWorkPackagePipelineCallbacks &callbacks)
+{
+    QElapsedTimer wallTimer;
+    wallTimer.start();
+
+    AiWorkPackagePipelineReport report;
+    report.maxConcurrencyUsed = std::max(1, request.maxConcurrency);
+
+    if (request.twinFilePath.trimmed().isEmpty() || !request.stageExecutor) {
+        report.error = QStringLiteral("runWorkPackagePipeline requires twinFilePath and stageExecutor.");
+        report.wallClockMs = wallTimer.elapsed();
+        return report;
+    }
+
+    AiBuildingIr ir;
+    if (!AiBuildingIr::loadFromFile(request.twinFilePath, ir, &report.error)) {
+        report.wallClockMs = wallTimer.elapsed();
+        return report;
+    }
+    if (ir.workPackages.isEmpty()) {
+        report.ok = true;
+        report.finalIrSha256 = ir.computeModelSha256();
+        report.openRequestsRemaining = countTotalOpenRequests(ir);
+        report.wallClockMs = wallTimer.elapsed();
+        return report;
+    }
+
+    const AiIrValidationReport initialVal = ir.validate();
+    if (!initialVal.ok) {
+        report.error = initialVal.errors.isEmpty()
+            ? QStringLiteral("Invalid work_packages DAG.")
+            : initialVal.errors.first().message;
+        report.wallClockMs = wallTimer.elapsed();
+        return report;
+    }
+
+    QList<int> topoOrder;
+    if (!computeTopologicalOrder(ir.workPackages, topoOrder, &report.error)) {
+        report.wallClockMs = wallTimer.elapsed();
+        return report;
+    }
+
+    if (!request.restartFromPackageId.trimmed().isEmpty()) {
+        invalidateWorkPackageAndDependents(ir, request.restartFromPackageId);
+        if (!ir.saveToFile(request.twinFilePath, &report.error)) {
+            report.wallClockMs = wallTimer.elapsed();
+            return report;
+        }
+    }
+
+    QHash<QString, AiWorkPackageStageResult> resultsById;
+    for (const AiWorkPackageSpec &wp : ir.workPackages) {
+        AiWorkPackageStageResult sr;
+        sr.packageId = wp.id;
+        sr.ownerScope = wp.ownerScope;
+        sr.status = wp.status;
+        sr.lastIrSha256 = wp.lastIrSha256;
+        sr.openRequestsCount = wp.openRequestsCount;
+        resultsById.insert(wp.id, sr);
+    }
+
+    const int maxRounds = std::max(1, request.maxCoordinationRounds);
+    for (int round = 0; round < maxRounds; ++round) {
+        if (request.cancelToken && request.cancelToken->load()) {
+            report.cancelled = true;
+            break;
+        }
+        report.coordinationRoundsRun = round + 1;
+
+        if (!AiBuildingIr::loadFromFile(request.twinFilePath, ir, &report.error)) {
+            report.wallClockMs = wallTimer.elapsed();
+            return report;
+        }
+
+        // Run all non-verified packages respecting DAG order and maxConcurrency.
+        QSet<QString> doneKeys;
+        QHash<QString, int> idxByKey;
+        for (int i = 0; i < ir.workPackages.size(); ++i) {
+            const QString k = ir.workPackages.at(i).id.trimmed().toLower();
+            idxByKey.insert(k, i);
+            if (ir.workPackages.at(i).status == QLatin1String("verified")) {
+                doneKeys.insert(k);
+            }
+        }
+
+        bool progress = true;
+        while (progress && doneKeys.size() < ir.workPackages.size()) {
+            if (request.cancelToken && request.cancelToken->load()) {
+                report.cancelled = true;
+                break;
+            }
+            progress = false;
+
+            // Gather ready wave in topological order.
+            QList<int> wave;
+            QSet<QString> usedScopes;
+            for (int idx : topoOrder) {
+                const AiWorkPackageSpec &wp = ir.workPackages.at(idx);
+                const QString k = wp.id.trimmed().toLower();
+                if (doneKeys.contains(k)) continue;
+                bool depsOk = true;
+                for (const QString &dep : wp.dependsOn) {
+                    if (!doneKeys.contains(dep.trimmed().toLower())) {
+                        depsOk = false;
+                        break;
+                    }
+                }
+                if (!depsOk) continue;
+
+                const QString scopeKey = wp.ownerScope.trimmed().toLower();
+                if (wave.isEmpty()) {
+                    wave.append(idx);
+                    usedScopes.insert(scopeKey);
+                } else if (report.maxConcurrencyUsed > 1 &&
+                           wave.size() < report.maxConcurrencyUsed &&
+                           !usedScopes.contains(scopeKey)) {
+                    wave.append(idx);
+                    usedScopes.insert(scopeKey);
+                }
+                if (report.maxConcurrencyUsed <= 1) {
+                    break; // strictly sequential: 1 package at a time
+                }
+            }
+
+            if (wave.isEmpty()) break;
+
+            // Build fresh, clean contexts strictly from on-disk project_twin.json (zero carry-over history).
+            AiBuildingIr freshDiskIr;
+            if (!AiBuildingIr::loadFromFile(request.twinFilePath, freshDiskIr, &report.error)) {
+                report.wallClockMs = wallTimer.elapsed();
+                return report;
+            }
+            const QString freshSha = freshDiskIr.computeModelSha256();
+            const AiProjectDigest digest = AiProjectTwinSync::generateProjectDigest(freshDiskIr, nullptr, 1200);
+
+            struct WaveItem {
+                int idx = 0;
+                AiWorkPackageStageContext ctx;
+                AiWorkPackageStageOutcome outcome;
+                qint64 durationMs = 0;
+            };
+            QList<WaveItem> items;
+            items.reserve(wave.size());
+            for (int idx : wave) {
+                WaveItem wi;
+                wi.idx = idx;
+                wi.ctx.package = freshDiskIr.workPackages.at(idx);
+                wi.ctx.twinFilePath = request.twinFilePath;
+                wi.ctx.irSha256 = freshSha;
+                wi.ctx.twinDigestMarkdown = digest.markdown;
+                wi.ctx.openRequestsForScope = collectOpenRequestsForScope(freshDiskIr, wi.ctx.package.ownerScope);
+                wi.ctx.coordinationRound = round;
+                wi.ctx.freshMessageCount = 0;
+                if (callbacks.onStageStatus) {
+                    callbacks.onStageStatus(wi.ctx.package, QStringLiteral("running"));
+                }
+                items.append(std::move(wi));
+            }
+
+            if (items.size() == 1 || report.maxConcurrencyUsed <= 1) {
+                for (WaveItem &wi : items) {
+                    QElapsedTimer st;
+                    st.start();
+                    wi.outcome = request.stageExecutor(wi.ctx);
+                    wi.durationMs = st.elapsed();
+                }
+            } else {
+                std::vector<std::future<std::pair<AiWorkPackageStageOutcome, qint64>>> futs;
+                futs.reserve(static_cast<size_t>(items.size()));
+                for (const WaveItem &wi : items) {
+                    const AiWorkPackageStageContext ctxCopy = wi.ctx;
+                    auto execFn = request.stageExecutor;
+                    futs.push_back(std::async(std::launch::async, [execFn, ctxCopy]() {
+                        QElapsedTimer st;
+                        st.start();
+                        AiWorkPackageStageOutcome out = execFn(ctxCopy);
+                        return std::make_pair(std::move(out), st.elapsed());
+                    }));
+                }
+                for (int i = 0; i < items.size(); ++i) {
+                    auto pair = futs[static_cast<size_t>(i)].get();
+                    items[i].outcome = std::move(pair.first);
+                    items[i].durationMs = pair.second;
+                }
+            }
+
+            // Apply patches through optimistic-lock applyTwinPatch & persist checkpoints.
+            for (const WaveItem &wi : items) {
+                AiWorkPackageSpec wp = ir.workPackages[wi.idx];
+                AiWorkPackageStageResult &sr = resultsById[wp.id];
+                sr.executionCount += 1;
+                sr.coordinationRoundsUsed = round + 1;
+                sr.estimatedTokens += wi.outcome.estimatedTokens;
+                sr.durationMs += wi.durationMs;
+                report.totalExecutions += 1;
+                report.totalEstimatedTokens += wi.outcome.estimatedTokens;
+
+                if (!wi.outcome.ok) {
+                    sr.status = QStringLiteral("failed");
+                    sr.error = wi.outcome.error.isEmpty() ? QStringLiteral("Stage execution failed.") : wi.outcome.error;
+                    wp.status = QStringLiteral("needs_fix");
+                    ir.workPackages[wi.idx] = wp;
+                    report.error = sr.error;
+                    updateWorkPackagesOnDisk(request.twinFilePath, ir.workPackages, nullptr);
+                    savePackageCheckpoint(request.checkpointStoreDir, wp, sr.status, freshSha, sr.error, wi.outcome.producedArtifacts, &sr.checkpointPath);
+                    if (callbacks.onStageStatus) callbacks.onStageStatus(wp, wp.status);
+                    report.wallClockMs = wallTimer.elapsed();
+                    for (const AiWorkPackageSpec &p : ir.workPackages) report.stageResults.append(resultsById.value(p.id));
+                    return report;
+                }
+
+                int retries = 0;
+                const AiTwinPatchReport patchRep = applyStagePatchWithRetry(
+                    request.twinFilePath, wp.ownerScope, freshSha, wi.outcome.patchOps, 3, &retries);
+                sr.retryCount += retries;
+                report.totalRetries += retries;
+
+                if (!patchRep.ok) {
+                    sr.status = QStringLiteral("failed");
+                    sr.error = patchRep.error;
+                    wp.status = QStringLiteral("needs_fix");
+                    ir.workPackages[wi.idx] = wp;
+                    report.error = patchRep.error;
+                    updateWorkPackagesOnDisk(request.twinFilePath, ir.workPackages, nullptr);
+                    savePackageCheckpoint(request.checkpointStoreDir, wp, sr.status, freshSha, sr.error, wi.outcome.producedArtifacts, &sr.checkpointPath);
+                    if (callbacks.onStageStatus) callbacks.onStageStatus(wp, wp.status);
+                    report.wallClockMs = wallTimer.elapsed();
+                    for (const AiWorkPackageSpec &p : ir.workPackages) report.stageResults.append(resultsById.value(p.id));
+                    return report;
+                }
+
+                if (wi.outcome.hasClash) {
+                    wp.status = QStringLiteral("clash");
+                } else if (wi.outcome.needsFix) {
+                    wp.status = QStringLiteral("needs_fix");
+                } else {
+                    wp.status = QStringLiteral("verified");
+                }
+                wp.lastIrSha256 = patchRep.newIrSha256;
+                sr.status = wp.status;
+                sr.lastIrSha256 = wp.lastIrSha256;
+                ir.workPackages[wi.idx] = wp;
+                doneKeys.insert(wp.id.trimmed().toLower());
+                progress = true;
+
+                savePackageCheckpoint(request.checkpointStoreDir, wp, wp.status, wp.lastIrSha256,
+                                      wi.outcome.summary, wi.outcome.producedArtifacts, &sr.checkpointPath);
+                if (callbacks.onStageStatus) callbacks.onStageStatus(wp, wp.status);
+            }
+
+            if (!updateWorkPackagesOnDisk(request.twinFilePath, ir.workPackages, &report.error)) {
+                report.wallClockMs = wallTimer.elapsed();
+                return report;
+            }
+        }
+
+        if (report.cancelled) break;
+
+        // Reload fresh model and evaluate coordination check across open interface_requests[].
+        AiBuildingIr postRoundIr;
+        if (!AiBuildingIr::loadFromFile(request.twinFilePath, postRoundIr, &report.error)) {
+            report.wallClockMs = wallTimer.elapsed();
+            return report;
+        }
+        report.finalIrSha256 = postRoundIr.computeModelSha256();
+        report.openRequestsRemaining = countTotalOpenRequests(postRoundIr);
+
+        for (AiWorkPackageSpec &wp : postRoundIr.workPackages) {
+            const int openCnt = collectOpenRequestsForScope(postRoundIr, wp.ownerScope).size();
+            wp.openRequestsCount = openCnt;
+            resultsById[wp.id].openRequestsCount = openCnt;
+        }
+
+        QStringList coordIssues;
+        const bool coordOk = request.coordinationCheck
+            ? request.coordinationCheck(postRoundIr, round, coordIssues)
+            : (report.openRequestsRemaining == 0);
+
+        if (coordOk) {
+            postRoundIr.saveToFile(request.twinFilePath, nullptr);
+            ir = postRoundIr;
+            break;
+        }
+
+        if (round + 1 < maxRounds) {
+            bool anyRequeued = false;
+            for (const AiWorkPackageSpec &wp : postRoundIr.workPackages) {
+                if (wp.openRequestsCount > 0) {
+                    invalidateWorkPackageAndDependents(postRoundIr, wp.id);
+                    for (AiWorkPackageSpec &w2 : postRoundIr.workPackages) {
+                        if (w2.id == wp.id) w2.status = QStringLiteral("needs_fix");
+                    }
+                    anyRequeued = true;
+                }
+            }
+            if (!anyRequeued) {
+                ir = postRoundIr;
+                postRoundIr.saveToFile(request.twinFilePath, nullptr);
+                break;
+            }
+            postRoundIr.saveToFile(request.twinFilePath, &report.error);
+            ir = postRoundIr;
+        } else {
+            ir = postRoundIr;
+            postRoundIr.saveToFile(request.twinFilePath, nullptr);
+        }
+    }
+
+    for (const AiWorkPackageSpec &wp : ir.workPackages) {
+        report.stageResults.append(resultsById.value(wp.id));
+    }
+    report.wallClockMs = wallTimer.elapsed();
+    report.ok = !report.cancelled && report.error.isEmpty() && (report.openRequestsRemaining == 0);
+    if (!report.ok && report.error.isEmpty() && report.openRequestsRemaining > 0) {
+        report.error = QStringLiteral("Unresolved open interface_requests remaining: %1").arg(report.openRequestsRemaining);
+    }
+    return report;
 }

@@ -338,6 +338,136 @@ struct AICORE_EXPORT AiTwinArtifact
     static bool fromJson(const QJsonObject &obj, AiTwinArtifact &out, QString *errOut = nullptr);
 };
 
+/// Universal cross-stage / cross-discipline interface request (W9-R1-02).
+struct AICORE_EXPORT AiInterfaceRequest
+{
+    QString id;
+    QString fromScope;
+    QString toScope;
+    QString kind; // opening | clearance | mount_point | load_budget | interface_port | clash_resolution
+    QString targetElementId;
+    bool hasLocation = false;
+    std::array<double, 3> locationMm{0.0, 0.0, 0.0};
+    bool hasSize = false;
+    std::array<double, 3> sizeMm{0.0, 0.0, 0.0};
+    QString status = QStringLiteral("open"); // open | accepted | rejected | resolved
+    QString reason;
+    QString resolutionRef;
+    QJsonObject extra; ///< unknown fields preserved unchanged
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiInterfaceRequest &out, QString *errOut = nullptr);
+    static QStringList allowedKinds();
+    static QStringList allowedStatuses();
+};
+
+/// Domain-neutral staged work package descriptor (W9-R3-01 Layer 1).
+struct AICORE_EXPORT AiWorkPackageSpec
+{
+    QString id;
+    QString title;
+    QString ownerScope;
+    QStringList dependsOn;
+    QStringList inputs;
+    QStringList outputs;
+    QString status = QStringLiteral("pending"); // pending | running | needs_fix | clash | verified | stale
+    QString lastIrSha256;
+    int openRequestsCount = 0;
+    QJsonObject extra; ///< unknown fields preserved unchanged
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiWorkPackageSpec &out, QString *errOut = nullptr);
+    static QStringList allowedStatuses();
+};
+
+/// Universal 3D connection port (W9-R1-03 Layer 1).
+struct AICORE_EXPORT AiTwinPort3d
+{
+    QString id;
+    QString nodeId;
+    std::array<double, 3> positionMm{0.0, 0.0, 0.0};
+    std::array<double, 3> direction{1.0, 0.0, 0.0};
+    QString medium;
+    double diameterMm = 0.0; // size_mm or diameter_mm
+    double widthMm = 0.0;
+    double heightMm = 0.0;
+    QJsonObject extra; ///< unknown fields preserved unchanged
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiTwinPort3d &out, QString *errOut = nullptr);
+};
+
+/// Universal 3D routed connection between ports (W9-R1-03 Layer 1).
+struct AICORE_EXPORT AiTwinRoute3d
+{
+    QString id;
+    QString fromPortId;
+    QString toPortId;
+    QString system;
+    QString medium;
+    QString kind = QStringLiteral("pipe"); // pipe | duct | cable_tray | conduit
+    double diameterMm = 0.0;
+    double widthMm = 0.0;
+    double heightMm = 0.0;
+    double minBendRadiusMm = 0.0;
+    double slopePct = 0.0;
+    QList<std::array<double, 3>> waypointsMm;
+    QJsonObject extra; ///< unknown fields preserved unchanged
+
+    bool isRound() const { return diameterMm > 0.0; }
+    double totalLengthMm() const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiTwinRoute3d &out, QString *errOut = nullptr);
+};
+
+/// AEC structural elements (W9-R1-03 aec_building_v1 -> IFC4).
+struct AICORE_EXPORT AiStructuralBoxItem
+{
+    QString id;
+    QString level;
+    QString name;
+    QString material;
+    std::array<double, 3> positionMm{0.0, 0.0, 0.0}; // footing/column base center or slab origin_mm
+    std::array<double, 3> sizeMm{0.0, 0.0, 0.0};
+    bool isOriginCorner = false;
+    QJsonObject extra;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiStructuralBoxItem &out, bool defaultOriginCorner = false, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiStructuralLinearItem
+{
+    QString id;
+    QString level;
+    QString name;
+    QString material;
+    std::array<double, 3> startMm{0.0, 0.0, 0.0};
+    std::array<double, 3> endMm{0.0, 0.0, 0.0};
+    double widthMm = 0.0;
+    double heightMm = 0.0;
+    QJsonObject extra;
+
+    double lengthMm() const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiStructuralLinearItem &out, QString *errOut = nullptr);
+};
+
+struct AICORE_EXPORT AiBuildingStructural
+{
+    bool present = false;
+    QList<AiStructuralBoxItem> footings;
+    QList<AiStructuralBoxItem> columns;
+    QList<AiStructuralLinearItem> beams;
+    QList<AiStructuralBoxItem> slabs;
+    QList<AiStructuralLinearItem> members;
+    QJsonObject extra;
+
+    bool isEmpty() const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiBuildingStructural &out, QString *errOut = nullptr);
+};
+
 struct AICORE_EXPORT AiResolvedWall
 {
     QString id;
@@ -389,6 +519,8 @@ public:
     QList<AiBuildingLevel> levels;
     QJsonArray nodes;
     QJsonArray constraints;
+    QList<AiTwinPort3d> ports;      ///< W9-R1-03 universal 3D connection ports
+    QList<AiTwinRoute3d> routes3d;  ///< W9-R1-03 universal 3D routed connections
     QList<AiWallType> wallTypes;
     QList<AiBuildingWall> walls;
     QList<AiBuildingOpening> openings;
@@ -396,8 +528,12 @@ public:
     QList<AiBuildingRoom> rooms;
     AiBuildingRoof roof;
     AiBuildingMep mep;
+    AiBuildingStructural structural; ///< W9-R1-03 AEC structural block
     QJsonObject domainDataExtra;
     QJsonObject datumsExtra; ///< unknown keys of "datums"
+    QJsonObject ownerScopes; ///< W9-R1-01 optional ownership & freeze map ("owners", "frozen")
+    QList<AiInterfaceRequest> interfaceRequests; ///< W9-R1-02 universal cross-stage requests queue
+    QList<AiWorkPackageSpec> workPackages;       ///< W9-R3-01 optional staged work package DAG
     QJsonObject rootExtra;   ///< unknown top-level keys
     QList<AiTwinArtifact> artifacts;
 

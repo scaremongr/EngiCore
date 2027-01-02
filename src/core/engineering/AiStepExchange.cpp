@@ -3,7 +3,9 @@
 
 #include "AiToolCancellation.h"
 #include "engineering/AiCalcInputReader.h"
+#include "engineering/AiComponentLibraryRegistry.h"
 #include "engineering/AiSolidMeshKernel.h"
+#include "twin/AiBuildingIr.h"
 
 #include <QColor>
 #include <QDateTime>
@@ -345,4 +347,286 @@ QJsonObject AiStepExchange::summaryJson(const AiParametric3dModel &model, const 
         outJson.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(summary.warnings));
     }
     return outJson;
+}
+
+namespace {
+
+constexpr double kStepPi = 3.14159265358979323846;
+
+AiParametric3dVec3 vSub(const AiParametric3dVec3 &a, const AiParametric3dVec3 &b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+AiParametric3dVec3 vAdd(const AiParametric3dVec3 &a, const AiParametric3dVec3 &b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+AiParametric3dVec3 vScale(const AiParametric3dVec3 &a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+double vLen(const AiParametric3dVec3 &a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+AiParametric3dVec3 vNorm(const AiParametric3dVec3 &a)
+{
+    const double l = vLen(a);
+    return l > 1e-9 ? AiParametric3dVec3{a.x / l, a.y / l, a.z / l} : AiParametric3dVec3{0.0, 0.0, 1.0};
+}
+AiParametric3dVec3 vCross(const AiParametric3dVec3 &a, const AiParametric3dVec3 &b)
+{
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+void orthoFrame(const AiParametric3dVec3 &zAxis, AiParametric3dVec3 &uOut, AiParametric3dVec3 &vOut)
+{
+    const AiParametric3dVec3 ref = std::abs(zAxis.z) < 0.9 ? AiParametric3dVec3{0.0, 0.0, 1.0} : AiParametric3dVec3{1.0, 0.0, 0.0};
+    uOut = vNorm(vCross(ref, zAxis));
+    vOut = vNorm(vCross(zAxis, uOut));
+}
+
+void appendBoxMesh(AiParametric3dPartMesh &pm, double x0, double y0, double z0, double x1, double y1, double z1)
+{
+    const int base = pm.vertices.size();
+    pm.vertices << AiParametric3dVec3{x0, y0, z0} << AiParametric3dVec3{x1, y0, z0}
+                << AiParametric3dVec3{x1, y1, z0} << AiParametric3dVec3{x0, y1, z0}
+                << AiParametric3dVec3{x0, y0, z1} << AiParametric3dVec3{x1, y0, z1}
+                << AiParametric3dVec3{x1, y1, z1} << AiParametric3dVec3{x0, y1, z1};
+    auto quad = [&](int a, int b, int c, int d) {
+        pm.triangles.append({base + a, base + b, base + c});
+        pm.triangles.append({base + a, base + c, base + d});
+    };
+    quad(0, 3, 2, 1); // -Z
+    quad(4, 5, 6, 7); // +Z
+    quad(0, 1, 5, 4); // -Y
+    quad(2, 3, 7, 6); // +Y
+    quad(0, 4, 7, 3); // -X
+    quad(1, 2, 6, 5); // +X
+}
+
+void appendPrismSegment(AiParametric3dPartMesh &pm,
+                        const AiParametric3dVec3 &a,
+                        const AiParametric3dVec3 &b,
+                        double radius,
+                        int sides = 12)
+{
+    const AiParametric3dVec3 d = vSub(b, a);
+    const double len = vLen(d);
+    if (len < 1e-3 || radius <= 0.0) return;
+    const AiParametric3dVec3 ax = vScale(d, 1.0 / len);
+    AiParametric3dVec3 u, v;
+    orthoFrame(ax, u, v);
+    const int base = pm.vertices.size();
+    for (int i = 0; i < sides; ++i) {
+        const double ang = (2.0 * kStepPi * i) / sides;
+        const AiParametric3dVec3 off = vAdd(vScale(u, radius * std::cos(ang)), vScale(v, radius * std::sin(ang)));
+        pm.vertices.append(vAdd(a, off));
+    }
+    for (int i = 0; i < sides; ++i) {
+        const double ang = (2.0 * kStepPi * i) / sides;
+        const AiParametric3dVec3 off = vAdd(vScale(u, radius * std::cos(ang)), vScale(v, radius * std::sin(ang)));
+        pm.vertices.append(vAdd(b, off));
+    }
+    const int cA = pm.vertices.size();
+    pm.vertices.append(a);
+    const int cB = pm.vertices.size();
+    pm.vertices.append(b);
+    for (int i = 0; i < sides; ++i) {
+        const int j = (i + 1) % sides;
+        pm.triangles.append({base + i, base + j, base + sides + j});
+        pm.triangles.append({base + i, base + sides + j, base + sides + i});
+        pm.triangles.append({cA, base + j, base + i});
+        pm.triangles.append({cB, base + sides + i, base + sides + j});
+    }
+}
+
+void appendRectSegment(AiParametric3dPartMesh &pm,
+                       const AiParametric3dVec3 &a,
+                       const AiParametric3dVec3 &b,
+                       double width,
+                       double height)
+{
+    const AiParametric3dVec3 d = vSub(b, a);
+    const double len = vLen(d);
+    if (len < 1e-3 || width <= 0.0 || height <= 0.0) return;
+    const AiParametric3dVec3 ax = vScale(d, 1.0 / len);
+    AiParametric3dVec3 u, v;
+    orthoFrame(ax, u, v);
+    const double hw = 0.5 * width, hh = 0.5 * height;
+    const AiParametric3dVec3 corners[4] = {
+        vAdd(vScale(u, -hw), vScale(v, -hh)),
+        vAdd(vScale(u,  hw), vScale(v, -hh)),
+        vAdd(vScale(u,  hw), vScale(v,  hh)),
+        vAdd(vScale(u, -hw), vScale(v,  hh))
+    };
+    const int base = pm.vertices.size();
+    for (int i = 0; i < 4; ++i) pm.vertices.append(vAdd(a, corners[i]));
+    for (int i = 0; i < 4; ++i) pm.vertices.append(vAdd(b, corners[i]));
+    auto quad = [&](int i0, int i1, int i2, int i3) {
+        pm.triangles.append({base + i0, base + i1, base + i2});
+        pm.triangles.append({base + i0, base + i2, base + i3});
+    };
+    quad(0, 3, 2, 1);
+    quad(4, 5, 6, 7);
+    for (int i = 0; i < 4; ++i) {
+        const int j = (i + 1) % 4;
+        quad(i, j, 4 + j, 4 + i);
+    }
+}
+
+bool readVec3Arr(const QJsonValue &v, AiParametric3dVec3 &out)
+{
+    if (!v.isArray()) return false;
+    const QJsonArray a = v.toArray();
+    if (a.size() < 3) return false;
+    out = {a.at(0).toDouble(0.0), a.at(1).toDouble(0.0), a.at(2).toDouble(0.0)};
+    return true;
+}
+
+QString colorForKind(const QString &kind)
+{
+    const QString k = kind.trimmed().toLower();
+    if (k == QLatin1String("frame") || k == QLatin1String("skid")) return QStringLiteral("#4C5D70");
+    if (k == QLatin1String("pump")) return QStringLiteral("#2D7DD2");
+    if (k == QLatin1String("heat_exchanger") || k == QLatin1String("hx")) return QStringLiteral("#E07A5F");
+    if (k == QLatin1String("tank") || k == QLatin1String("vessel")) return QStringLiteral("#3D9970");
+    if (k == QLatin1String("manifold") || k == QLatin1String("pipe")) return QStringLiteral("#6C8EAD");
+    if (k == QLatin1String("cable_tray") || k == QLatin1String("conduit")) return QStringLiteral("#D4A373");
+    if (k == QLatin1String("port")) return QStringLiteral("#F4A261");
+    return QStringLiteral("#8D99AE");
+}
+
+} // namespace
+
+bool AiStepExchange::buildParametricModelFromTwin(const AiBuildingIr &irIn,
+                                                  AiParametric3dModel &outModel,
+                                                  QString *errOut)
+{
+    AiBuildingIr expandedCopy;
+    const AiBuildingIr *irPtr = &irIn;
+    bool hasCompRef = false;
+    for (const QJsonValue &nv : irIn.nodes) {
+        const QJsonObject no = nv.toObject();
+        if (!no.value(QStringLiteral("component_ref")).toString().trimmed().isEmpty() ||
+            !no.value(QStringLiteral("cad_3d_ref")).toString().trimmed().isEmpty()) {
+            hasCompRef = true;
+            break;
+        }
+    }
+    if (hasCompRef) {
+        expandedCopy = irIn;
+        AiComponentLibraryRegistry::createDefaultRegistry().expandTwinComponents(expandedCopy, true);
+        irPtr = &expandedCopy;
+    }
+    const AiBuildingIr &ir = *irPtr;
+
+    outModel = AiParametric3dModel{};
+    outModel.modelName = ir.project.code.isEmpty() ? ir.project.name : ir.project.code;
+    if (outModel.modelName.isEmpty()) outModel.modelName = QStringLiteral("TwinAssembly");
+
+    double autoOffsetX = 0.0;
+    for (int i = 0; i < ir.nodes.size(); ++i) {
+        const QJsonObject no = ir.nodes.at(i).toObject();
+        const QString id = no.value(QStringLiteral("id")).toString().trimmed();
+        const QString name = no.value(QStringLiteral("name")).toString().trimmed();
+        const QString kind = no.value(QStringLiteral("kind")).toString().trimmed();
+        const QString mat = no.value(QStringLiteral("material")).toString().trimmed();
+
+        AiParametric3dPartMesh pm;
+        pm.name = name.isEmpty() ? (id.isEmpty() ? QStringLiteral("Part_%1").arg(i + 1) : id) : (id.isEmpty() ? name : (id + QLatin1Char('_') + name));
+        pm.material = mat.isEmpty() ? QStringLiteral("Steel") : mat;
+        pm.colorHex = colorForKind(kind);
+        pm.densityKgM3 = mat.contains(QStringLiteral("Al"), Qt::CaseInsensitive) ? 2700.0
+                       : (mat.contains(QStringLiteral("Cast"), Qt::CaseInsensitive) ? 7200.0 : 7850.0);
+
+        AiParametric3dVec3 orig{0.0, 0.0, 0.0};
+        const bool hasOrig = readVec3Arr(no.value(QStringLiteral("origin_mm")), orig);
+        AiParametric3dVec3 pos{0.0, 0.0, 0.0};
+        const bool hasPos = readVec3Arr(no.value(QStringLiteral("position_mm")), pos);
+
+        const double dx = no.value(QStringLiteral("dx_mm")).toDouble(0.0);
+        const double dy = no.value(QStringLiteral("dy_mm")).toDouble(0.0);
+        const double dz = no.value(QStringLiteral("dz_mm")).toDouble(0.0);
+        const double diam = no.value(QStringLiteral("diameter_mm")).toDouble(0.0);
+        const double len = no.value(QStringLiteral("props")).toObject().value(QStringLiteral("length_mm")).toDouble(
+            no.value(QStringLiteral("length_mm")).toDouble(0.0));
+        AiParametric3dVec3 sz{0.0, 0.0, 0.0};
+        const bool hasSz = readVec3Arr(no.value(QStringLiteral("size_mm")), sz);
+
+        if (hasSz || (dx > 0.0 && dy > 0.0 && dz > 0.0)) {
+            const double sx = hasSz ? sz.x : dx;
+            const double sy = hasSz ? sz.y : dy;
+            const double szVal = hasSz ? sz.z : dz;
+            if (!hasOrig && hasPos) {
+                orig = {pos.x - 0.5 * sx, pos.y - 0.5 * sy, pos.z - 0.5 * szVal};
+            } else if (!hasOrig) {
+                orig = {autoOffsetX, 0.0, 0.0};
+                autoOffsetX += sx + 100.0;
+            }
+            appendBoxMesh(pm, orig.x, orig.y, orig.z, orig.x + sx, orig.y + sy, orig.z + szVal);
+        } else if (diam > 0.0) {
+            const double cylLen = len > 0.0 ? len : (dx > 0.0 ? dx : (dz > 0.0 ? dz : diam));
+            const AiParametric3dVec3 base = hasOrig ? orig : (hasPos ? pos : AiParametric3dVec3{autoOffsetX, 0.0, 0.0});
+            if (!hasOrig && !hasPos) autoOffsetX += cylLen + 100.0;
+            const AiParametric3dVec3 tip = (kind.toLower() == QLatin1String("shaft"))
+                ? AiParametric3dVec3{base.x + cylLen, base.y, base.z}
+                : AiParametric3dVec3{base.x, base.y, base.z + cylLen};
+            appendPrismSegment(pm, base, tip, 0.5 * diam, 16);
+        } else {
+            const double s = 150.0;
+            const AiParametric3dVec3 base = hasOrig ? orig : (hasPos ? pos : AiParametric3dVec3{autoOffsetX, 0.0, 0.0});
+            if (!hasOrig && !hasPos) autoOffsetX += s + 100.0;
+            appendBoxMesh(pm, base.x, base.y, base.z, base.x + s, base.y + s, base.z + s);
+        }
+
+        if (!pm.triangles.isEmpty()) {
+            AiParametric3dEngine::recomputePartMassProperties(pm);
+            outModel.parts.append(pm);
+        }
+    }
+
+    for (const AiTwinPort3d &p : ir.ports) {
+        const double r = (p.diameterMm > 0.0) ? (0.5 * p.diameterMm) : 18.0;
+        const AiParametric3dVec3 dir = vNorm({p.direction[0], p.direction[1], p.direction[2]});
+        const AiParametric3dVec3 a{p.positionMm[0], p.positionMm[1], p.positionMm[2]};
+        const AiParametric3dVec3 b = vAdd(a, vScale(dir, std::max(25.0, r)));
+        AiParametric3dPartMesh pm;
+        pm.name = QStringLiteral("Port_%1").arg(p.id);
+        pm.material = QStringLiteral("Steel");
+        pm.colorHex = colorForKind(QStringLiteral("port"));
+        pm.densityKgM3 = 7850.0;
+        appendPrismSegment(pm, a, b, std::max(6.0, r), 12);
+        if (!pm.triangles.isEmpty()) {
+            AiParametric3dEngine::recomputePartMassProperties(pm);
+            outModel.parts.append(pm);
+        }
+    }
+
+    for (const AiTwinRoute3d &rt : ir.routes3d) {
+        if (rt.waypointsMm.size() < 2) continue;
+        AiParametric3dPartMesh pm;
+        pm.name = QStringLiteral("Route_%1").arg(rt.id);
+        pm.material = (rt.kind == QLatin1String("cable_tray")) ? QStringLiteral("Al") : QStringLiteral("Steel");
+        pm.colorHex = colorForKind(rt.kind);
+        pm.densityKgM3 = (rt.kind == QLatin1String("cable_tray")) ? 2700.0 : 7850.0;
+        for (int s = 1; s < rt.waypointsMm.size(); ++s) {
+            const AiParametric3dVec3 a{rt.waypointsMm[s - 1][0], rt.waypointsMm[s - 1][1], rt.waypointsMm[s - 1][2]};
+            const AiParametric3dVec3 b{rt.waypointsMm[s][0], rt.waypointsMm[s][1], rt.waypointsMm[s][2]};
+            if (rt.isRound()) {
+                appendPrismSegment(pm, a, b, 0.5 * rt.diameterMm, 12);
+            } else {
+                appendRectSegment(pm, a, b, std::max(10.0, rt.widthMm), std::max(10.0, rt.heightMm));
+            }
+        }
+        if (!pm.triangles.isEmpty()) {
+            AiParametric3dEngine::recomputePartMassProperties(pm);
+            outModel.parts.append(pm);
+        }
+    }
+
+    if (outModel.parts.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("No 3D nodes, ports, or routes found in project twin to export as STEP AP214.");
+        return false;
+    }
+    AiParametric3dEngine::recomputeModelMassProperties(outModel);
+    return true;
+}
+
+bool AiStepExchange::exportStepFromTwin(const AiBuildingIr &ir,
+                                        const QString &outputStepPath,
+                                        QString *errOut)
+{
+    AiParametric3dModel model;
+    if (!buildParametricModelFromTwin(ir, model, errOut)) {
+        return false;
+    }
+    return exportStepAp214(model, outputStepPath, errOut);
 }

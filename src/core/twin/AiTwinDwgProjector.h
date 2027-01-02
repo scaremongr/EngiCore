@@ -23,6 +23,8 @@ struct AICORE_EXPORT AiTwinProjectionOptions
     bool includeRoomExplication = true;
     bool includeOpeningMarks = true;
     bool includeMepPanels = true;
+    bool includeMepNetworks = false;
+    bool includeStructuralOverlay = false;
     bool failOnValidationErrors = true;
 
     // CADX02 section & multi-view options

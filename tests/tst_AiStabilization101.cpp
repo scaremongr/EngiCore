@@ -445,7 +445,7 @@ void tst_AiStabilization101::testVisibleToolsCoverHiddenFeatures()
         visible.insert(v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString());
     }
     QVERIFY2(visible.contains(QStringLiteral("slice_ifc_to_dwg")), "point clouds are out of reach for the model");
-    QVERIFY(visible.size() <= 51);
+    QVERIFY(visible.size() <= 53);
     QVERIFY(AiAgentService::detectToolGroupsForContext(QStringLiteral("Сделай план по облаку точек"), {}).contains(QStringLiteral("bim")));
     QVERIFY(AiAgentService::detectToolGroupsForContext(QString(), {QStringLiteral("las")}).contains(QStringLiteral("bim")));
 
