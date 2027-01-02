@@ -3,6 +3,7 @@
 
 #include "AiToolCancellation.h"
 #include "engineering/AiCalcInputReader.h"
+#include "engineering/AiComponentLibraryRegistry.h"
 #include "engineering/AiSolidMeshKernel.h"
 #include "twin/AiBuildingIr.h"
 
@@ -485,10 +486,28 @@ QString colorForKind(const QString &kind)
 
 } // namespace
 
-bool AiStepExchange::buildParametricModelFromTwin(const AiBuildingIr &ir,
+bool AiStepExchange::buildParametricModelFromTwin(const AiBuildingIr &irIn,
                                                   AiParametric3dModel &outModel,
                                                   QString *errOut)
 {
+    AiBuildingIr expandedCopy;
+    const AiBuildingIr *irPtr = &irIn;
+    bool hasCompRef = false;
+    for (const QJsonValue &nv : irIn.nodes) {
+        const QJsonObject no = nv.toObject();
+        if (!no.value(QStringLiteral("component_ref")).toString().trimmed().isEmpty() ||
+            !no.value(QStringLiteral("cad_3d_ref")).toString().trimmed().isEmpty()) {
+            hasCompRef = true;
+            break;
+        }
+    }
+    if (hasCompRef) {
+        expandedCopy = irIn;
+        AiComponentLibraryRegistry::createDefaultRegistry().expandTwinComponents(expandedCopy, true);
+        irPtr = &expandedCopy;
+    }
+    const AiBuildingIr &ir = *irPtr;
+
     outModel = AiParametric3dModel{};
     outModel.modelName = ir.project.code.isEmpty() ? ir.project.name : ir.project.code;
     if (outModel.modelName.isEmpty()) outModel.modelName = QStringLiteral("TwinAssembly");

@@ -7,7 +7,9 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
+#include "AiHostBridge.h"
 #include "engineering/AiBcfIssueExporter.h"
+#include "engineering/AiComponentLibraryRegistry.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
 #include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
@@ -80,6 +82,7 @@ private slots:
     void testW9R103Layer1PortsConstraintsAndDual3dProjections();
     void testW9R201Spatial3dRouterAndToolOnB1AndB2();
     void testW9R202Universal3dTo2dProjectionClosingT4AndDeconflictor();
+    void testW9R203ComponentLibraryRegistryAndHostBridgeAdapter();
 };
 
 namespace {
@@ -5978,6 +5981,176 @@ void tst_AiTwin::testW9R202Universal3dTo2dProjectionClosingT4AndDeconflictor()
     savePng(vkDwg, QStringLiteral("VK_L1_Plan.png"));
     savePng(krDwg, QStringLiteral("KR_L1_Plan.png"));
     savePng(b2Dwg, QStringLiteral("MPM-01_SB_3D.png"));
+}
+
+void tst_AiTwin::testW9R203ComponentLibraryRegistryAndHostBridgeAdapter()
+{
+    QString err;
+
+    // 1. Default registry loads cross-domain embedded/manifest catalog for both B1 (AEC) and B2 (Mech)
+    AiComponentLibraryRegistry reg = AiComponentLibraryRegistry::createDefaultRegistry();
+    QVERIFY(!reg.queryComponents(QStringLiteral("aec_building_v1")).isEmpty());
+    QVERIFY(!reg.queryComponents(QStringLiteral("mech_assembly_v1")).isEmpty());
+    QVERIFY(reg.hasComponent(QStringLiteral("aec.panel.eom_shield")));
+    QVERIFY(reg.hasComponent(QStringLiteral("mech.pump.centrifugal_dn50")));
+    QVERIFY(reg.hasComponent(QStringLiteral("mech.hx.shell_tube_dn50")));
+    QVERIFY(reg.hasComponent(QStringLiteral("mech.tank.buffer_420")));
+
+    // Verify JSON manifest loading from contracts/v1/component_library/
+    const QString manifestDir = QDir(QStringLiteral(QT_TESTCASE_SOURCEDIR)).filePath(QStringLiteral("contracts/v1/component_library"));
+    QVERIFY2(QDir(manifestDir).exists(), qPrintable(manifestDir));
+    AiComponentLibraryRegistry fileReg;
+    QStringList loadErrs;
+    const int loaded = fileReg.loadManifestDirectory(manifestDir, &loadErrs);
+    QVERIFY2(loaded >= 6 && loadErrs.isEmpty(), qPrintable(loadErrs.join(QStringLiteral("; "))));
+
+    // 2. Custom manifest + override + extra preservation on B2 node
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString customManifest = tmp.filePath(QStringLiteral("custom_components.json"));
+    {
+        QFile f(customManifest);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QJsonDocument(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("components"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("component_id"), QStringLiteral("plant.valve.ball_dn80")},
+                    {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+                    {QStringLiteral("kind"), QStringLiteral("valve")},
+                    {QStringLiteral("name"), QStringLiteral("Кран шаровой DN80")},
+                    {QStringLiteral("designation"), QStringLiteral("КШ-80-16")},
+                    {QStringLiteral("material"), QStringLiteral("09Г2С")},
+                    {QStringLiteral("unit"), QStringLiteral("pcs")},
+                    {QStringLiteral("mass_kg"), 18.5},
+                    {QStringLiteral("size_mm"), QJsonArray{280, 180, 220}},
+                    {QStringLiteral("symbol_2d_block"), QStringLiteral("VALVE_BALL")},
+                    {QStringLiteral("layer_2d"), QStringLiteral("IR_Сети")},
+                    {QStringLiteral("cad_3d_shape"), QStringLiteral("box")},
+                    {QStringLiteral("ifc_class"), QStringLiteral("IfcValve")},
+                    {QStringLiteral("color_hex"), QStringLiteral("#E76F51")},
+                    {QStringLiteral("tags"), QJsonArray{QStringLiteral("dn80"), QStringLiteral("isolation")}},
+                    {QStringLiteral("custom_vendor_code"), QStringLiteral("VND-7741")},
+                    {QStringLiteral("ports"), QJsonArray{
+                        QJsonObject{{QStringLiteral("id_suffix"), QStringLiteral("in")}, {QStringLiteral("local_offset_mm"), QJsonArray{0, 90, 110}}, {QStringLiteral("direction"), QJsonArray{-1, 0, 0}}, {QStringLiteral("medium"), QStringLiteral("water")}, {QStringLiteral("diameter_mm"), 80}},
+                        QJsonObject{{QStringLiteral("id_suffix"), QStringLiteral("out")}, {QStringLiteral("local_offset_mm"), QJsonArray{280, 90, 110}}, {QStringLiteral("direction"), QJsonArray{1, 0, 0}}, {QStringLiteral("medium"), QStringLiteral("water")}, {QStringLiteral("diameter_mm"), 80}}
+                    }}
+                }
+            }}
+        }).toJson());
+    }
+    QVERIFY2(fileReg.loadManifestFile(customManifest, &err), qPrintable(err));
+    QVERIFY(!fileReg.queryComponents(QString(), QStringLiteral("valve"), QStringLiteral("dn80")).isEmpty());
+
+    // 3. Expand twin nodes referencing component_ref (preserving explicit overrides & unknown extra fields)
+    AiBuildingIr b2Ir;
+    const QJsonObject b2Json{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("CL-01")}, {QStringLiteral("name"), QStringLiteral("Component Test")}}},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("PMP-1")},
+                {QStringLiteral("component_ref"), QStringLiteral("mech.pump.centrifugal_dn50")},
+                {QStringLiteral("origin_mm"), QJsonArray{100, 200, 120}},
+                {QStringLiteral("custom_note"), QStringLiteral("keep-me")},
+                {QStringLiteral("material"), QStringLiteral("12Х18Н10Т")} // explicit override must survive
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("VLV-1")},
+                {QStringLiteral("component_ref"), QStringLiteral("plant.valve.ball_dn80")},
+                {QStringLiteral("origin_mm"), QJsonArray{800, 250, 120}}
+            }
+        }}
+    };
+    QVERIFY2(AiBuildingIr::fromJson(b2Json, b2Ir, &err), qPrintable(err));
+    const AiComponentExpandReport exp = fileReg.expandTwinComponents(b2Ir, false);
+    QCOMPARE(exp.expandedNodes, 2);
+    QVERIFY(exp.addedPorts >= 4);
+    const QJsonObject pmpNode = b2Ir.nodes.at(0).toObject();
+    QCOMPARE(pmpNode.value(QStringLiteral("material")).toString(), QStringLiteral("12Х18Н10Т"));
+    QCOMPARE(pmpNode.value(QStringLiteral("custom_note")).toString(), QStringLiteral("keep-me"));
+    QVERIFY(pmpNode.value(QStringLiteral("dx_mm")).toDouble() > 0.0);
+    QVERIFY(!pmpNode.value(QStringLiteral("symbol_2d_block")).toString().isEmpty());
+    QVERIFY(!pmpNode.value(QStringLiteral("bom")).toObject().value(QStringLiteral("unit")).toString().isEmpty());
+    // World-transformed port coordinates on VLV-1 (origin 800,250,120 + offset 0,90,110)
+    bool foundVlvIn = false;
+    for (const AiTwinPort3d &pt : b2Ir.ports) {
+        if (pt.id == QStringLiteral("VLV-1_in")) {
+            foundVlvIn = true;
+            QVERIFY(qAbs(pt.positionMm[0] - 800.0) < 1e-3);
+            QVERIFY(qAbs(pt.positionMm[1] - 340.0) < 1e-3);
+            QVERIFY(qAbs(pt.positionMm[2] - 230.0) < 1e-3);
+        }
+    }
+    QVERIFY(foundVlvIn);
+
+    // Expanded dimensions & ports flow cleanly into STEP AP214 model generation
+    AiParametric3dModel stepModel;
+    QVERIFY2(AiStepExchange::buildParametricModelFromTwin(b2Ir, stepModel, &err), qPrintable(err));
+    QVERIFY(stepModel.parts.size() >= 6); // 2 nodes + 4 ports
+
+    // 4. Mock IAiHostBridge component library adapter via AiHostScopeGuard (zero VProject dependency in AiCore)
+    class MockHostComponentBridge : public IAiHostBridge
+    {
+    public:
+        bool hasHostComponentLibrary() const override { return true; }
+        QJsonArray queryHostComponents(const QJsonObject &filter) const override
+        {
+            const QString dom = filter.value(QStringLiteral("domain")).toString();
+            if (!dom.isEmpty() && dom != QLatin1String("mech_assembly_v1")) return {};
+            return QJsonArray{QJsonObject{
+                {QStringLiteral("component_id"), QStringLiteral("host.skid.sensor_pt100")},
+                {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+                {QStringLiteral("kind"), QStringLiteral("sensor")},
+                {QStringLiteral("name"), QStringLiteral("Датчик температуры Pt100")},
+                {QStringLiteral("material"), QStringLiteral("AISI316L")},
+                {QStringLiteral("mass_kg"), 1.2},
+                {QStringLiteral("size_mm"), QJsonArray{120, 80, 160}},
+                {QStringLiteral("symbol_2d_block"), QStringLiteral("HOST_SENS_T")},
+                {QStringLiteral("ports"), QJsonArray{
+                    QJsonObject{{QStringLiteral("id_suffix"), QStringLiteral("sig")}, {QStringLiteral("local_offset_mm"), QJsonArray{60, 40, 160}}, {QStringLiteral("direction"), QJsonArray{0, 0, 1}}, {QStringLiteral("medium"), QStringLiteral("signal")}, {QStringLiteral("diameter_mm"), 20}}
+                }}
+            }};
+        }
+        bool resolveHostComponent(const QString &componentRef,
+                                  const QJsonObject &params,
+                                  QJsonObject &descriptorOut,
+                                  QString *errOut) const override
+        {
+            Q_UNUSED(params);
+            if (componentRef == QLatin1String("host.skid.sensor_pt100")) {
+                descriptorOut = queryHostComponents({}).first().toObject();
+                return true;
+            }
+            if (errOut) *errOut = QStringLiteral("Not found in mock host");
+            return false;
+        }
+    };
+
+    {
+        MockHostComponentBridge mockHost;
+        AiHostScopeGuard guard(&mockHost);
+        QVERIFY(reg.hasComponent(QStringLiteral("host.skid.sensor_pt100"), true));
+        QVERIFY(!reg.hasComponent(QStringLiteral("host.skid.sensor_pt100"), false));
+
+        AiBuildingIr hostIr;
+        QVERIFY(AiBuildingIr::fromJson(QJsonObject{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+            {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("HST-1")}, {QStringLiteral("name"), QStringLiteral("Host Test")}}},
+            {QStringLiteral("nodes"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("TT-1")}, {QStringLiteral("component_ref"), QStringLiteral("host.skid.sensor_pt100")}, {QStringLiteral("origin_mm"), QJsonArray{500, 400, 300}}}
+            }}
+        }, hostIr, &err));
+        const AiComponentExpandReport hrep = reg.expandTwinComponents(hostIr, true);
+        QCOMPARE(hrep.expandedNodes, 1);
+        QCOMPARE(hrep.hostResolvedCount, 1);
+        QCOMPARE(hrep.addedPorts, 1);
+    }
+    // After guard release, standalone default has no host component library
+    QVERIFY(!reg.hasComponent(QStringLiteral("host.skid.sensor_pt100"), true));
+    QVERIFY(reg.hasComponent(QStringLiteral("mech.pump.centrifugal_dn50"), true));
 }
 
 QTEST_MAIN(tst_AiTwin)

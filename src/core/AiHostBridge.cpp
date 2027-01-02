@@ -698,6 +698,31 @@ void IAiHostBridge::incrementSharedPromptUsage(qint64 promptId) const
     }
 }
 
+bool IAiHostBridge::hasHostComponentLibrary() const
+{
+    return false;
+}
+
+QJsonArray IAiHostBridge::queryHostComponents(const QJsonObject &filter) const
+{
+    Q_UNUSED(filter);
+    return {};
+}
+
+bool IAiHostBridge::resolveHostComponent(const QString &componentRef,
+                                         const QJsonObject &params,
+                                         QJsonObject &descriptorOut,
+                                         QString *errOut) const
+{
+    Q_UNUSED(componentRef);
+    Q_UNUSED(params);
+    descriptorOut = QJsonObject{};
+    if (errOut) {
+        *errOut = QStringLiteral("Внешняя библиотека компонентов хоста не подключена в автономном режиме.");
+    }
+    return false;
+}
+
 // ── AiHostRegistry ─────────────────────────────────────────────────────────
 
 namespace {

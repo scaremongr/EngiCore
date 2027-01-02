@@ -138,6 +138,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiMepGraphCalcVerifier.h
     src/core/engineering/AiMepGraphExtractor.h
     src/core/engineering/AiPointCloudSlicer.h
+    src/core/engineering/AiComponentLibraryRegistry.h
     src/core/engineering/AiSpatial3dRouter.h
     src/core/engineering/AiSpatialClashEngine.h
     src/core/engineering/AiSystemSolvers.h
@@ -283,6 +284,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiMepGraphCalcVerifier.cpp
     src/core/engineering/AiMepGraphExtractor.cpp
     src/core/engineering/AiPointCloudSlicer.cpp
+    src/core/engineering/AiComponentLibraryRegistry.cpp
     src/core/engineering/AiSpatial3dRouter.cpp
     src/core/engineering/AiSpatialClashEngine.cpp
     src/core/engineering/AiSystemSolvers.cpp

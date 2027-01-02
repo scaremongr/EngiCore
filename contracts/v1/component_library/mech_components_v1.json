@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "domain": "mech_assembly_v1",
+  "components": [
+    {
+      "component_id": "mech.pump.centrifugal_dn50",
+      "kind": "pump",
+      "name": "Насос центробежный DN50",
+      "designation": "КМ-50-32-160",
+      "material": "СЧ20",
+      "unit": "pcs",
+      "mass_kg": 95.0,
+      "size_mm": [420, 320, 360],
+      "symbol_2d_block": "MECH_PUMP",
+      "layer_2d": "IR_Мех_Контуры",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcPump",
+      "color_hex": "#2D7DD2",
+      "tags": ["pump", "dn50"],
+      "ports": [
+        {"id_suffix": "in", "local_offset_mm": [0, 160, 180], "direction": [-1, 0, 0], "medium": "water", "diameter_mm": 50},
+        {"id_suffix": "out", "local_offset_mm": [420, 160, 180], "direction": [1, 0, 0], "medium": "water", "diameter_mm": 50}
+      ]
+    },
+    {
+      "component_id": "mech.hx.shell_tube_dn50",
+      "kind": "heat_exchanger",
+      "name": "Теплообменник кожухотрубный",
+      "designation": "ТК-50",
+      "material": "09Г2С",
+      "unit": "pcs",
+      "mass_kg": 240.0,
+      "size_mm": [650, 340, 380],
+      "symbol_2d_block": "MECH_HX",
+      "layer_2d": "IR_Мех_Контуры",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcHeatExchanger",
+      "color_hex": "#E07A5F",
+      "tags": ["hx", "thermal", "dn50"],
+      "ports": [
+        {"id_suffix": "in", "local_offset_mm": [0, 170, 190], "direction": [-1, 0, 0], "medium": "water", "diameter_mm": 50},
+        {"id_suffix": "out", "local_offset_mm": [650, 170, 190], "direction": [1, 0, 0], "medium": "water", "diameter_mm": 50}
+      ]
+    },
+    {
+      "component_id": "mech.tank.buffer_420",
+      "kind": "tank",
+      "name": "Бак буферный",
+      "designation": "ББ-420",
+      "material": "12Х18Н10Т",
+      "unit": "pcs",
+      "mass_kg": 185.0,
+      "size_mm": [420, 420, 720],
+      "symbol_2d_block": "MECH_TANK",
+      "layer_2d": "IR_Мех_Контуры",
+      "cad_3d_shape": "box",
+      "ifc_class": "IfcTank",
+      "color_hex": "#3D9970",
+      "tags": ["tank", "vessel"],
+      "ports": [
+        {"id_suffix": "in", "local_offset_mm": [0, 210, 190], "direction": [-1, 0, 0], "medium": "water", "diameter_mm": 50},
+        {"id_suffix": "vent", "local_offset_mm": [210, 210, 720], "direction": [0, 0, 1], "medium": "air", "diameter_mm": 25}
+      ]
+    },
+    {
+      "component_id": "mech.flange.dn50_pn16",
+      "kind": "flange",
+      "name": "Фланец плоский DN50 PN16",
+      "designation": "ФЛ-50-16",
+      "material": "Ст20",
+      "unit": "pcs",
+      "mass_kg": 2.1,
+      "size_mm": [160, 160, 18],
+      "symbol_2d_block": "MECH_FLANGE",
+      "layer_2d": "IR_Мех_Контуры",
+      "cad_3d_shape": "cylinder",
+      "ifc_class": "IfcPipeFitting",
+      "color_hex": "#6C8EAD",
+      "tags": ["flange", "dn50"]
+    }
+  ]
+}
