@@ -167,6 +167,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiProjectSemanticGraph.h
     src/core/runtime/AiRunCheckpointStore.h
     src/core/runtime/AiRunContext.h
+    src/core/runtime/AiArtifactVisualReviewer.h
     src/core/runtime/AiSpecialistDelegator.h
     src/core/runtime/AiToolCatalog.h
     src/core/security/AiChannelAuthzGuard.h
@@ -313,6 +314,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiProjectSemanticGraph.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
     src/core/runtime/AiRunContext.cpp
+    src/core/runtime/AiArtifactVisualReviewer.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
     src/core/runtime/AiToolCatalog.cpp
     src/core/security/AiChannelAuthzGuard.cpp

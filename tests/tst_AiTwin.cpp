@@ -6,6 +6,7 @@
 #include "AiToolCancellation.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
+#include "runtime/AiArtifactVisualReviewer.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiSpecialistDelegator.h"
@@ -86,6 +87,7 @@ private slots:
     void testW9R202Universal3dTo2dProjectionClosingT4AndDeconflictor();
     void testW9R203ComponentLibraryRegistryAndHostBridgeAdapter();
     void testW9R301StagedWorkPackagesSequentialDefaultCheckpointsAndRestart();
+    void testW9R302ArtifactVisualReviewer2dAnd3dWithBoundedFixLoop();
 };
 
 namespace {
@@ -6337,6 +6339,163 @@ void tst_AiTwin::testW9R301StagedWorkPackagesSequentialDefaultCheckpointsAndRest
     QVERIFY(b2After.parameters.value(QStringLiteral("done_frame")).toBool());
     QVERIFY(b2After.parameters.value(QStringLiteral("done_leaf_thermal")).toBool());
     QVERIFY(b2After.parameters.value(QStringLiteral("done_leaf_hydraulics")).toBool());
+}
+
+void tst_AiTwin::testW9R302ArtifactVisualReviewer2dAnd3dWithBoundedFixLoop()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto drawRectOnImage = [](QImage &img, int x0, int y0, int x1, int y1, const QColor &col) {
+        const int cx0 = std::max(0, x0), cy0 = std::max(0, y0);
+        const int cx1 = std::min(img.width() - 1, x1), cy1 = std::min(img.height() - 1, y1);
+        for (int y = cy0; y <= cy1; ++y) {
+            for (int x = cx0; x <= cx1; ++x) img.setPixelColor(x, y, col);
+        }
+    };
+
+    // 1. Clean 2D sheet PNG + passing quality report -> PASS
+    const QString clean2d = tmp.filePath(QStringLiteral("clean_2d.png"));
+    {
+        QImage img(400, 280, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        // Frame inside margins + title block + drawing geometry
+        drawRectOnImage(img, 20, 20, 380, 22, Qt::black);
+        drawRectOnImage(img, 20, 258, 380, 260, Qt::black);
+        drawRectOnImage(img, 20, 20, 22, 260, Qt::black);
+        drawRectOnImage(img, 378, 20, 380, 260, Qt::black);
+        drawRectOnImage(img, 70, 60, 240, 190, QColor(45, 110, 180));
+        drawRectOnImage(img, 260, 205, 376, 256, QColor(90, 90, 90));
+        QVERIFY(img.save(clean2d));
+    }
+    AiVisualReviewInput in2dClean;
+    in2dClean.artifactPath = clean2d;
+    in2dClean.artifactKind = QStringLiteral("sheet_2d");
+    in2dClean.qualityReport = QJsonObject{
+        {QStringLiteral("score"), 96},
+        {QStringLiteral("paper_space_collisions"), 0},
+        {QStringLiteral("overlapping_dimensions"), 0},
+        {QStringLiteral("geometry_text_crossings"), 0},
+        {QStringLiteral("has_title_block"), true}
+    };
+    const AiVisualReviewReport rep2dClean = AiArtifactVisualReviewer::reviewArtifact(in2dClean);
+    QCOMPARE(rep2dClean.verdict, QStringLiteral("PASS"));
+    QVERIFY(rep2dClean.defects.isEmpty());
+
+    // 2. Blank 2D PNG -> NEEDS_FIX
+    const QString blankPng = tmp.filePath(QStringLiteral("blank.png"));
+    {
+        QImage img(300, 200, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        QVERIFY(img.save(blankPng));
+    }
+    AiVisualReviewInput inBlank;
+    inBlank.artifactPath = blankPng;
+    inBlank.artifactKind = QStringLiteral("sheet_2d");
+    const AiVisualReviewReport repBlank = AiArtifactVisualReviewer::reviewArtifact(inBlank);
+    QCOMPARE(repBlank.verdict, QStringLiteral("NEEDS_FIX"));
+    QVERIFY(!repBlank.defects.isEmpty());
+
+    // 3. Edge-clipped 2D PNG + collision defect -> NEEDS_FIX with structured bboxNorm
+    const QString clippedPng = tmp.filePath(QStringLiteral("clipped.png"));
+    {
+        QImage img(300, 200, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        drawRectOnImage(img, 0, 20, 180, 180, Qt::black); // touches left border
+        QVERIFY(img.save(clippedPng));
+    }
+    AiVisualReviewInput inClip;
+    inClip.artifactPath = clippedPng;
+    inClip.artifactKind = QStringLiteral("sheet_2d");
+    inClip.qualityReport = QJsonObject{
+        {QStringLiteral("score"), 72},
+        {QStringLiteral("paper_space_collisions"), 2},
+        {QStringLiteral("overlapping_dimensions"), 1}
+    };
+    const AiVisualReviewReport repClip = AiArtifactVisualReviewer::reviewArtifact(inClip);
+    QCOMPARE(repClip.verdict, QStringLiteral("NEEDS_FIX"));
+    QVERIFY(repClip.defects.size() >= 2);
+    QCOMPARE(repClip.defects.first().bboxNorm.size(), 4);
+
+    // 4. Valid 3D render PNG -> PASS; uniform 3D PNG -> NEEDS_FIX
+    const QString valid3d = tmp.filePath(QStringLiteral("render_3d.png"));
+    {
+        QImage img(320, 240, QImage::Format_RGB32);
+        img.fill(QColor(240, 244, 248));
+        drawRectOnImage(img, 60, 50, 170, 180, QColor(70, 120, 180));
+        drawRectOnImage(img, 140, 75, 250, 165, QColor(210, 120, 90));
+        drawRectOnImage(img, 95, 110, 210, 130, QColor(60, 150, 110));
+        QVERIFY(img.save(valid3d));
+    }
+    AiVisualReviewInput in3dOk;
+    in3dOk.artifactPath = valid3d;
+    in3dOk.artifactKind = QStringLiteral("render_3d");
+    in3dOk.expectedElementCount = 3;
+    in3dOk.actualElementCount = 3;
+    QCOMPARE(AiArtifactVisualReviewer::reviewArtifact(in3dOk).verdict, QStringLiteral("PASS"));
+
+    AiVisualReviewInput in3dBlank;
+    in3dBlank.artifactPath = blankPng;
+    in3dBlank.artifactKind = QStringLiteral("render_3d");
+    QCOMPARE(AiArtifactVisualReviewer::reviewArtifact(in3dBlank).verdict, QStringLiteral("NEEDS_FIX"));
+
+    // 5. Optional Vision callback + bounded repair loop (maxFixIterations = 2)
+    // Case A: Vision reports NEEDS_FIX on iter 0 -> fix repairs -> PASS on iter 1
+    int visionCalls = 0;
+    int fixCalls = 0;
+    AiVisualReviewInput fixable = in2dClean;
+    const AiVisualReviewReport fixedRep = AiArtifactVisualReviewer::reviewWithBoundedRepair(
+        fixable,
+        [&](const AiVisualReviewInput &, int iter) -> AiVisualReviewReport {
+            ++visionCalls;
+            AiVisualReviewReport vr;
+            if (iter == 0) {
+                vr.verdict = QStringLiteral("NEEDS_FIX");
+                vr.defects.append(AiVisualReviewDefect{
+                    QStringLiteral("vision_overlap"),
+                    QStringLiteral("error"),
+                    QStringLiteral("Label overlaps pipe"),
+                    {0.2, 0.3, 0.4, 0.5}
+                });
+            } else {
+                vr.verdict = QStringLiteral("PASS");
+            }
+            return vr;
+        },
+        [&](int iter, const QList<AiVisualReviewDefect> &defects) -> bool {
+            Q_UNUSED(iter);
+            ++fixCalls;
+            return !defects.isEmpty();
+        },
+        2);
+    QCOMPARE(fixedRep.verdict, QStringLiteral("PASS"));
+    QCOMPARE(fixedRep.iterationsUsed, 1);
+    QCOMPARE(fixCalls, 1);
+    QCOMPARE(visionCalls, 2);
+
+    // Case B: Persistent defect past maxFixIterations = 2 -> honest NEEDS_FIX (NO silent green!)
+    int stubbornFixCalls = 0;
+    const AiVisualReviewReport stubbornRep = AiArtifactVisualReviewer::reviewWithBoundedRepair(
+        in2dClean,
+        [](const AiVisualReviewInput &, int) -> AiVisualReviewReport {
+            AiVisualReviewReport vr;
+            vr.verdict = QStringLiteral("NEEDS_FIX");
+            vr.defects.append(AiVisualReviewDefect{
+                QStringLiteral("persistent_clipping"),
+                QStringLiteral("error"),
+                QStringLiteral("Stamp edge still clipped"),
+                {0.8, 0.85, 1.0, 1.0}
+            });
+            return vr;
+        },
+        [&](int, const QList<AiVisualReviewDefect> &) -> bool {
+            ++stubbornFixCalls;
+            return true;
+        },
+        2);
+    QCOMPARE(stubbornRep.verdict, QStringLiteral("NEEDS_FIX"));
+    QCOMPARE(stubbornFixCalls, 2);
+    QVERIFY(!stubbornRep.unresolvedDefects.isEmpty());
 }
 
 QTEST_MAIN(tst_AiTwin)

@@ -126,6 +126,7 @@ HEADERS += \
     $$PWD/runtime/AiProjectSemanticGraph.h \
     $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
+    $$PWD/runtime/AiArtifactVisualReviewer.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
     $$PWD/runtime/AiToolCatalog.h \
     $$PWD/security/AiChannelAuthzGuard.h \
@@ -271,6 +272,7 @@ SOURCES += \
     $$PWD/runtime/AiProjectSemanticGraph.cpp \
     $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
+    $$PWD/runtime/AiArtifactVisualReviewer.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \
     $$PWD/runtime/AiToolCatalog.cpp \
     $$PWD/security/AiChannelAuthzGuard.cpp \
