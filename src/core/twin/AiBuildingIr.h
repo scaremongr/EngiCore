@@ -361,6 +361,25 @@ struct AICORE_EXPORT AiInterfaceRequest
     static QStringList allowedStatuses();
 };
 
+/// Domain-neutral staged work package descriptor (W9-R3-01 Layer 1).
+struct AICORE_EXPORT AiWorkPackageSpec
+{
+    QString id;
+    QString title;
+    QString ownerScope;
+    QStringList dependsOn;
+    QStringList inputs;
+    QStringList outputs;
+    QString status = QStringLiteral("pending"); // pending | running | needs_fix | clash | verified | stale
+    QString lastIrSha256;
+    int openRequestsCount = 0;
+    QJsonObject extra; ///< unknown fields preserved unchanged
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiWorkPackageSpec &out, QString *errOut = nullptr);
+    static QStringList allowedStatuses();
+};
+
 /// Universal 3D connection port (W9-R1-03 Layer 1).
 struct AICORE_EXPORT AiTwinPort3d
 {
@@ -514,6 +533,7 @@ public:
     QJsonObject datumsExtra; ///< unknown keys of "datums"
     QJsonObject ownerScopes; ///< W9-R1-01 optional ownership & freeze map ("owners", "frozen")
     QList<AiInterfaceRequest> interfaceRequests; ///< W9-R1-02 universal cross-stage requests queue
+    QList<AiWorkPackageSpec> workPackages;       ///< W9-R3-01 optional staged work package DAG
     QJsonObject rootExtra;   ///< unknown top-level keys
     QList<AiTwinArtifact> artifacts;
 

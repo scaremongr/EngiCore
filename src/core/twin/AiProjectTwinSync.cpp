@@ -1052,6 +1052,9 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
         diffById(oldIr.routes3d, newIr.routes3d, QStringLiteral("route_3d:"), [&](const QString &) {
             changedTokens.insert(QStringLiteral("routes_3d"));
         });
+        diffById(oldIr.workPackages, newIr.workPackages, QStringLiteral("work_package:"), [&](const QString &) {
+            changedTokens.insert(QStringLiteral("work_packages"));
+        });
         auto structChanged = [&](const QString &) { changedTokens.insert(QStringLiteral("structural")); };
         diffById(oldIr.structural.footings, newIr.structural.footings, QStringLiteral("footing:"), structChanged);
         diffById(oldIr.structural.columns, newIr.structural.columns, QStringLiteral("column:"), structChanged);

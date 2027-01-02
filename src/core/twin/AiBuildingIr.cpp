@@ -1521,6 +1521,66 @@ bool AiInterfaceRequest::fromJson(const QJsonObject &obj, AiInterfaceRequest &ou
     return true;
 }
 
+QStringList AiWorkPackageSpec::allowedStatuses()
+{
+    return {
+        QStringLiteral("pending"),
+        QStringLiteral("running"),
+        QStringLiteral("needs_fix"),
+        QStringLiteral("clash"),
+        QStringLiteral("verified"),
+        QStringLiteral("stale")
+    };
+}
+
+QJsonObject AiWorkPackageSpec::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("owner_scope"), ownerScope},
+        {QStringLiteral("status"), status.isEmpty() ? QStringLiteral("pending") : status}
+    };
+    if (!title.isEmpty()) o.insert(QStringLiteral("title"), title);
+    if (!dependsOn.isEmpty()) o.insert(QStringLiteral("depends_on"), QJsonArray::fromStringList(dependsOn));
+    if (!inputs.isEmpty()) o.insert(QStringLiteral("inputs"), QJsonArray::fromStringList(inputs));
+    if (!outputs.isEmpty()) o.insert(QStringLiteral("outputs"), QJsonArray::fromStringList(outputs));
+    if (!lastIrSha256.isEmpty()) o.insert(QStringLiteral("last_ir_sha256"), lastIrSha256);
+    if (openRequestsCount > 0) o.insert(QStringLiteral("open_requests_count"), openRequestsCount);
+    return withExtra(o, extra);
+}
+
+bool AiWorkPackageSpec::fromJson(const QJsonObject &obj, AiWorkPackageSpec &out, QString *errOut)
+{
+    out = AiWorkPackageSpec{};
+    out.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (out.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'work_packages[].id' обязательно и не должно быть пустым.");
+        return false;
+    }
+    out.title = obj.value(QStringLiteral("title")).toString().trimmed();
+    out.ownerScope = obj.value(QStringLiteral("owner_scope")).toString().trimmed();
+    auto readStrList = [](const QJsonValue &v) -> QStringList {
+        QStringList res;
+        for (const QJsonValue &it : v.toArray()) {
+            const QString s = it.toString().trimmed();
+            if (!s.isEmpty()) res.append(s);
+        }
+        return res;
+    };
+    out.dependsOn = readStrList(obj.value(QStringLiteral("depends_on")));
+    out.inputs = readStrList(obj.value(QStringLiteral("inputs")));
+    out.outputs = readStrList(obj.value(QStringLiteral("outputs")));
+    const QString st = obj.value(QStringLiteral("status")).toString().trimmed().toLower();
+    out.status = st.isEmpty() ? QStringLiteral("pending") : st;
+    out.lastIrSha256 = obj.value(QStringLiteral("last_ir_sha256")).toString().trimmed();
+    out.openRequestsCount = std::max(0, obj.value(QStringLiteral("open_requests_count")).toInt(0));
+    out.extra = unknownFields(obj, {
+        "id", "title", "owner_scope", "depends_on", "inputs", "outputs",
+        "status", "last_ir_sha256", "open_requests_count"
+    });
+    return true;
+}
+
 QJsonObject AiTwinPort3d::toJson() const
 {
     QJsonObject o{
@@ -1917,6 +1977,11 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
             for (const AiInterfaceRequest &r : interfaceRequests) irReqArr.append(r.toJson());
             root.insert(QStringLiteral("interface_requests"), irReqArr);
         }
+        if (!workPackages.isEmpty()) {
+            QJsonArray wpArr;
+            for (const AiWorkPackageSpec &wp : workPackages) wpArr.append(wp.toJson());
+            root.insert(QStringLiteral("work_packages"), wpArr);
+        }
         if (includeArtifacts && !artifacts.isEmpty()) {
             QJsonArray artArr;
             for (const AiTwinArtifact &a : artifacts) artArr.append(a.toJson());
@@ -1968,6 +2033,11 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
         QJsonArray irReqArr;
         for (const AiInterfaceRequest &r : interfaceRequests) irReqArr.append(r.toJson());
         root.insert(QStringLiteral("interface_requests"), irReqArr);
+    }
+    if (!workPackages.isEmpty()) {
+        QJsonArray wpArr;
+        for (const AiWorkPackageSpec &wp : workPackages) wpArr.append(wp.toJson());
+        root.insert(QStringLiteral("work_packages"), wpArr);
     }
     if (includeArtifacts && !artifacts.isEmpty()) {
         QJsonArray artArr;
@@ -2140,7 +2210,7 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
 
     {
         // Keys that another section replaces (levels next to datums, walls next to domain_data) are kept as they are too.
-        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "ports", "routes_3d", "datums", "domain_data", "owner_scopes", "interface_requests", "artifacts"};
+        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "ports", "routes_3d", "datums", "domain_data", "owner_scopes", "interface_requests", "work_packages", "artifacts"};
         if (!obj.contains(QStringLiteral("datums"))) used << QStringLiteral("grid") << QStringLiteral("levels");
         if (!obj.contains(QStringLiteral("domain_data")))
             used << QStringLiteral("wall_types") << QStringLiteral("walls") << QStringLiteral("openings") << QStringLiteral("shafts")
@@ -2201,6 +2271,22 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
                 AiInterfaceRequest req;
                 if (!AiInterfaceRequest::fromJson(reqArr.at(i).toObject(), req, errOut)) return false;
                 ir.interfaceRequests.append(req);
+            }
+        }
+        if (obj.contains(QStringLiteral("work_packages"))) {
+            if (!obj.value(QStringLiteral("work_packages")).isArray()) {
+                if (errOut) *errOut = QStringLiteral("Поле 'work_packages' должно быть массивом.");
+                return false;
+            }
+            const QJsonArray wpArr = obj.value(QStringLiteral("work_packages")).toArray();
+            for (int i = 0; i < wpArr.size(); ++i) {
+                if (!wpArr.at(i).isObject()) {
+                    if (errOut) *errOut = QStringLiteral("Элемент work_packages[%1] должен быть объектом.").arg(i);
+                    return false;
+                }
+                AiWorkPackageSpec wp;
+                if (!AiWorkPackageSpec::fromJson(wpArr.at(i).toObject(), wp, errOut)) return false;
+                ir.workPackages.append(wp);
             }
         }
         ir.datumsExtra = unknownFields(obj.value(QStringLiteral("datums")).toObject(), {"x", "y", "z"});
@@ -3348,6 +3434,58 @@ AiIrValidationReport AiBuildingIr::validate() const
     if (!routes3d.isEmpty()) report.summary.insert(QStringLiteral("routes_3d"), routes3d.size());
     if (!interfaceRequests.isEmpty()) {
         report.summary.insert(QStringLiteral("interface_requests"), interfaceRequests.size());
+    }
+    if (!workPackages.isEmpty()) {
+        QSet<QString> wpIds;
+        QHash<QString, QStringList> depsById;
+        const QStringList validWpStatuses = AiWorkPackageSpec::allowedStatuses();
+        for (const AiWorkPackageSpec &wp : workPackages) {
+            const QString k = normKey(wp.id);
+            if (wpIds.contains(k)) {
+                addError(1, QStringLiteral("work_package_duplicate_id"), wp.id,
+                         QStringLiteral("Дублирующийся id рабочего пакета '%1'.").arg(wp.id));
+            } else {
+                wpIds.insert(k);
+                QStringList normDeps;
+                for (const QString &d : wp.dependsOn) normDeps.append(normKey(d));
+                depsById.insert(k, normDeps);
+            }
+            if (!validWpStatuses.contains(wp.status.trimmed().toLower())) {
+                addError(1, QStringLiteral("work_package_invalid_status"), wp.id,
+                         QStringLiteral("Недопустимый статус рабочего пакета '%1': '%2'.").arg(wp.id, wp.status));
+            }
+        }
+        for (const AiWorkPackageSpec &wp : workPackages) {
+            for (const QString &d : wp.dependsOn) {
+                if (!wpIds.contains(normKey(d))) {
+                    addError(3, QStringLiteral("work_package_unknown_dependency"), wp.id,
+                             QStringLiteral("Рабочий пакет '%1' ссылается на неизвестную зависимость '%2'.").arg(wp.id, d));
+                }
+            }
+        }
+        // 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done)
+        QHash<QString, int> color;
+        bool hasCycle = false;
+        std::function<void(const QString &)> dfs = [&](const QString &u) {
+            if (hasCycle) return;
+            color[u] = 1;
+            for (const QString &v : depsById.value(u)) {
+                if (!depsById.contains(v)) continue;
+                const int cv = color.value(v, 0);
+                if (cv == 1) {
+                    hasCycle = true;
+                    addError(3, QStringLiteral("work_package_cycle"), u,
+                             QStringLiteral("Обнаружен цикл зависимостей в work_packages с участием '%1' -> '%2'.").arg(u, v));
+                    return;
+                }
+                if (cv == 0) dfs(v);
+            }
+            color[u] = 2;
+        };
+        for (auto it = depsById.constBegin(); it != depsById.constEnd() && !hasCycle; ++it) {
+            if (color.value(it.key(), 0) == 0) dfs(it.key());
+        }
+        report.summary.insert(QStringLiteral("work_packages"), workPackages.size());
     }
     report.ok = report.errors.isEmpty();
     return report;

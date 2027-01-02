@@ -6,7 +6,9 @@
 #include "AiToolCancellation.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
+#include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiRunContext.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "AiHostBridge.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiComponentLibraryRegistry.h"
@@ -83,6 +85,7 @@ private slots:
     void testW9R201Spatial3dRouterAndToolOnB1AndB2();
     void testW9R202Universal3dTo2dProjectionClosingT4AndDeconflictor();
     void testW9R203ComponentLibraryRegistryAndHostBridgeAdapter();
+    void testW9R301StagedWorkPackagesSequentialDefaultCheckpointsAndRestart();
 };
 
 namespace {
@@ -6151,6 +6154,189 @@ void tst_AiTwin::testW9R203ComponentLibraryRegistryAndHostBridgeAdapter()
     // After guard release, standalone default has no host component library
     QVERIFY(!reg.hasComponent(QStringLiteral("host.skid.sensor_pt100"), true));
     QVERIFY(reg.hasComponent(QStringLiteral("mech.pump.centrifugal_dn50"), true));
+}
+
+void tst_AiTwin::testW9R301StagedWorkPackagesSequentialDefaultCheckpointsAndRestart()
+{
+    QString err;
+
+    // 1. Layer 1 optional work_packages[] preserves SHA when absent, preserves extra, detects cycles
+    const QJsonObject baseNoWp{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("WP-0")}, {QStringLiteral("name"), QStringLiteral("Base")}}},
+        {QStringLiteral("nodes"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}}}}
+    };
+    AiBuildingIr baseIr;
+    QVERIFY2(AiBuildingIr::fromJson(baseNoWp, baseIr, &err), qPrintable(err));
+    QVERIFY(baseIr.workPackages.isEmpty());
+    QVERIFY(!baseIr.toJson().contains(QStringLiteral("work_packages")));
+
+    QJsonObject cycleJson = baseNoWp;
+    cycleJson.insert(QStringLiteral("work_packages"), QJsonArray{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("A")}, {QStringLiteral("owner_scope"), QStringLiteral("frame")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("B")}}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("B")}, {QStringLiteral("owner_scope"), QStringLiteral("routing")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("A")}}}
+    });
+    AiBuildingIr cycleIr;
+    QVERIFY(AiBuildingIr::fromJson(cycleJson, cycleIr, &err));
+    QVERIFY(!cycleIr.validate().ok);
+
+    // 2. B1 (aec_building_v1) sequential default (maxConcurrency=1), clean context reset, coordination loop, checkpoints & single-stage restart
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString b1Path = tmp.filePath(QStringLiteral("b1_twin.json"));
+    const QString ckptDir = tmp.filePath(QStringLiteral("ckpts_b1"));
+    const QString b1ExPath = findPilotTwinExamplePath();
+    QVERIFY(!b1ExPath.isEmpty());
+    QFile b1ExFile(b1ExPath);
+    QVERIFY(b1ExFile.open(QIODevice::ReadOnly));
+    QJsonObject b1Json = QJsonDocument::fromJson(b1ExFile.readAll()).object();
+    b1Json.insert(QStringLiteral("owner_scopes"), QJsonObject{{QStringLiteral("owners"), QJsonObject{{QStringLiteral("domain_data.walls:W1_SOUTH"), QStringLiteral("stage/structure")}}}});
+    b1Json.insert(QStringLiteral("work_packages"), QJsonArray{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_struct")}, {QStringLiteral("title"), QStringLiteral("Structure")}, {QStringLiteral("owner_scope"), QStringLiteral("stage/structure")}, {QStringLiteral("custom_tag"), QStringLiteral("keep-wp-extra")}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_route")}, {QStringLiteral("title"), QStringLiteral("Routing")}, {QStringLiteral("owner_scope"), QStringLiteral("stage/routing")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_struct")}}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_docs")}, {QStringLiteral("title"), QStringLiteral("Docs")}, {QStringLiteral("owner_scope"), QStringLiteral("stage/docs")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_route")}}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("pkg_calc")}, {QStringLiteral("title"), QStringLiteral("Independent Calc")}, {QStringLiteral("owner_scope"), QStringLiteral("stage/calc")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("pkg_struct")}}}
+    });
+    AiBuildingIr b1Ir;
+    QVERIFY2(AiBuildingIr::fromJson(b1Json, b1Ir, &err), qPrintable(err));
+    const AiIrValidationReport b1Val = b1Ir.validate();
+    QVERIFY2(b1Val.ok, qPrintable(QJsonDocument(b1Val.toJson()).toJson(QJsonDocument::Compact)));
+    QVERIFY(b1Ir.saveToFile(b1Path, &err));
+
+    QHash<QString, int> runCounts;
+    QStringList execOrder;
+    bool openedRequestOnce = false;
+    AiWorkPackagePipelineRequest req;
+    req.twinFilePath = b1Path;
+    req.checkpointStoreDir = ckptDir;
+    QCOMPARE(req.maxConcurrency, 1); // sequential by default!
+    req.maxCoordinationRounds = 3;
+    req.stageExecutor = [&](const AiWorkPackageStageContext &ctx) -> AiWorkPackageStageOutcome {
+        Q_ASSERT(ctx.freshMessageCount == 0); // clean context reset guaranteed
+        runCounts[ctx.package.id] += 1;
+        execOrder.append(ctx.package.id);
+        AiWorkPackageStageOutcome out;
+        out.ok = true;
+        out.estimatedTokens = 250;
+        if (ctx.package.id == QLatin1String("pkg_route") && ctx.coordinationRound == 0 && !openedRequestOnce) {
+            openedRequestOnce = true;
+            AiTwinPatchOp op;
+            op.op = QStringLiteral("upsert_by_id");
+            op.section = QStringLiteral("interface_requests");
+            op.id = QStringLiteral("IR-OPEN-1");
+            op.value = QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("IR-OPEN-1")},
+                {QStringLiteral("from_scope"), QStringLiteral("stage/routing")},
+                {QStringLiteral("to_scope"), QStringLiteral("stage/structure")},
+                {QStringLiteral("kind"), QStringLiteral("opening")},
+                {QStringLiteral("target_element_id"), QStringLiteral("W1_SOUTH")},
+                {QStringLiteral("status"), QStringLiteral("open")},
+                {QStringLiteral("reason"), QStringLiteral("Sleeve DN110 through W1_SOUTH")}
+            };
+            out.patchOps.append(op);
+        } else if (ctx.package.id == QLatin1String("pkg_route") && openedRequestOnce) {
+            AiTwinPatchOp op;
+            op.op = QStringLiteral("set_field");
+            op.section = QStringLiteral("parameters");
+            op.key = QStringLiteral("restarted_route");
+            op.value = true;
+            out.patchOps.append(op);
+        } else if (ctx.package.id == QLatin1String("pkg_struct") && !ctx.openRequestsForScope.isEmpty()) {
+            AiTwinPatchOp op;
+            op.op = QStringLiteral("upsert_by_id");
+            op.section = QStringLiteral("interface_requests");
+            op.id = QStringLiteral("IR-OPEN-1");
+            op.value = QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("IR-OPEN-1")},
+                {QStringLiteral("from_scope"), QStringLiteral("stage/routing")},
+                {QStringLiteral("to_scope"), QStringLiteral("stage/structure")},
+                {QStringLiteral("kind"), QStringLiteral("opening")},
+                {QStringLiteral("target_element_id"), QStringLiteral("W1_SOUTH")},
+                {QStringLiteral("status"), QStringLiteral("resolved")},
+                {QStringLiteral("resolution_ref"), QStringLiteral("OPN-W1-110")}
+            };
+            out.patchOps.append(op);
+        }
+        return out;
+    };
+    req.coordinationCheck = [](const AiBuildingIr &ir, int /*round*/, QStringList &issuesOut) -> bool {
+        for (const AiInterfaceRequest &r : ir.interfaceRequests) {
+            if (r.status == QLatin1String("open")) {
+                issuesOut.append(QStringLiteral("Open request %1 -> %2").arg(r.id, r.toScope));
+            }
+        }
+        return issuesOut.isEmpty();
+    };
+
+    const AiWorkPackagePipelineReport rep1 = AiSpecialistDelegator::runWorkPackagePipeline(req);
+    QVERIFY2(rep1.ok, qPrintable(rep1.error));
+    QCOMPARE(rep1.maxConcurrencyUsed, 1);
+    QCOMPARE(rep1.openRequestsRemaining, 0);
+    QVERIFY(rep1.coordinationRoundsRun >= 1);
+    QVERIFY(execOrder.indexOf(QStringLiteral("pkg_struct")) < execOrder.indexOf(QStringLiteral("pkg_route")));
+    QVERIFY(execOrder.indexOf(QStringLiteral("pkg_route")) < execOrder.indexOf(QStringLiteral("pkg_docs")));
+    AiRunCheckpointStore store(ckptDir);
+    QVERIFY(!store.listAllCheckpoints().isEmpty());
+
+    // Single-stage incremental restart: only pkg_route + descendant pkg_docs re-run; pkg_struct & pkg_calc stay verified!
+    AiBuildingIr after1;
+    QVERIFY(AiBuildingIr::loadFromFile(b1Path, after1, &err));
+    const QStringList invalidated = AiSpecialistDelegator::invalidateWorkPackageAndDependents(after1, QStringLiteral("pkg_route"));
+    QVERIFY(invalidated.contains(QStringLiteral("pkg_route")));
+    QVERIFY(invalidated.contains(QStringLiteral("pkg_docs")));
+    QVERIFY(!invalidated.contains(QStringLiteral("pkg_struct")));
+    QVERIFY(!invalidated.contains(QStringLiteral("pkg_calc")));
+    QCOMPARE(after1.workPackages.first().extra.value(QStringLiteral("custom_tag")).toString(), QStringLiteral("keep-wp-extra"));
+    QVERIFY(after1.saveToFile(b1Path, &err));
+
+    runCounts.clear();
+    const AiWorkPackagePipelineReport rep2 = AiSpecialistDelegator::runWorkPackagePipeline(req);
+    QVERIFY2(rep2.ok, qPrintable(rep2.error));
+    QCOMPARE(runCounts.value(QStringLiteral("pkg_struct")), 0);
+    QCOMPARE(runCounts.value(QStringLiteral("pkg_calc")), 0);
+    QCOMPARE(runCounts.value(QStringLiteral("pkg_route")), 1);
+    QCOMPARE(runCounts.value(QStringLiteral("pkg_docs")), 1);
+
+    // 3. B2 (mech_assembly_v1) opt-in selective parallelism (maxConcurrency=2) on disjoint leaf packages
+    const QString b2Path = tmp.filePath(QStringLiteral("b2_twin.json"));
+    AiBuildingIr b2Ir;
+    QVERIFY(AiBuildingIr::fromJson(QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("WP-B2")}, {QStringLiteral("name"), QStringLiteral("B2 Parallel Leaves")}}},
+        {QStringLiteral("nodes"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}}}},
+        {QStringLiteral("work_packages"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("frame")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/frame")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("leaf_thermal")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/thermal")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("frame")}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("leaf_hydraulics")}, {QStringLiteral("owner_scope"), QStringLiteral("mech/hydraulics")}, {QStringLiteral("depends_on"), QJsonArray{QStringLiteral("frame")}}}
+        }}
+    }, b2Ir, &err));
+    QVERIFY(b2Ir.saveToFile(b2Path, &err));
+
+    AiWorkPackagePipelineRequest parReq;
+    parReq.twinFilePath = b2Path;
+    parReq.maxConcurrency = 2;
+    parReq.stageExecutor = [](const AiWorkPackageStageContext &ctx) -> AiWorkPackageStageOutcome {
+        AiWorkPackageStageOutcome out;
+        out.ok = true;
+        out.estimatedTokens = 180;
+        AiTwinPatchOp op;
+        op.op = QStringLiteral("set_field");
+        op.section = QStringLiteral("parameters");
+        op.key = QStringLiteral("done_%1").arg(ctx.package.id);
+        op.value = true;
+        out.patchOps.append(op);
+        return out;
+    };
+    const AiWorkPackagePipelineReport parRep = AiSpecialistDelegator::runWorkPackagePipeline(parReq);
+    QVERIFY2(parRep.ok, qPrintable(parRep.error));
+    QCOMPARE(parRep.maxConcurrencyUsed, 2);
+    AiBuildingIr b2After;
+    QVERIFY(AiBuildingIr::loadFromFile(b2Path, b2After, &err));
+    QVERIFY(b2After.parameters.value(QStringLiteral("done_frame")).toBool());
+    QVERIFY(b2After.parameters.value(QStringLiteral("done_leaf_thermal")).toBool());
+    QVERIFY(b2After.parameters.value(QStringLiteral("done_leaf_hydraulics")).toBool());
 }
 
 QTEST_MAIN(tst_AiTwin)
