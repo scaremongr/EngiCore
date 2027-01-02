@@ -152,6 +152,7 @@ private slots:
     void testStandaloneUiZeroThirdPartyBrandingAndVisionStrip();
     void testW503OfficeStudioPdfRedlineVectorDxfAndTableExcelUi();
     void testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi();
+    void testVerificationCorrectiveTurnPreservesIntermediateTableAnswer();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -4588,6 +4589,114 @@ void tst_AiDrawingUi::testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi()
     QVERIFY2(stlDlg.diffTableSummaryText().contains(QStringLiteral("ΔX")) &&
              stlDlg.diffTableSummaryText().contains(QStringLiteral("ΔZ")),
              qPrintable(stlDlg.diffTableSummaryText()));
+}
+
+void tst_AiDrawingUi::testVerificationCorrectiveTurnPreservesIntermediateTableAnswer()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString docxPath = tmp.filePath(QStringLiteral("corrective_report.docx"));
+    const QString tableAnswer = QStringLiteral(
+        "Сводка по объекту 2026-ИЖС-01:\n\n"
+        "| Раздел | Статус | Примечание |\n"
+        "| --- | --- | --- |\n"
+        "| АР | Готово | План и фасады |\n"
+        "| ЭОМ | Готово | Щиток ЩР-1 |\n");
+    const QString finalAnswer = QStringLiteral("Пересборка выполнена, все артефакты актуальны.");
+
+    class StaleOnceTransport final : public IAiModelTransport
+    {
+    public:
+        StaleOnceTransport(QString targetDocx, QString midTable, QString finalTxt)
+            : mDocx(std::move(targetDocx)), mMidTable(std::move(midTable)), mFinalTxt(std::move(finalTxt))
+        {}
+        bool isOffline() const override { return true; }
+        void cancel() override {}
+        void sendRequest(const AiModelRequest &, StreamTextFn onStreamDelta, FinishedFn onFinished) override
+        {
+            ++mCallCount;
+            AiLlmResponse resp;
+            resp.ok = true;
+            if (mCallCount == 1) {
+                resp.toolCalls = {
+                    AiToolCall{QStringLiteral("c_doc_1"), QStringLiteral("build_gost_docx"),
+                               QJsonObject{
+                                   {QStringLiteral("output_path"), mDocx},
+                                   {QStringLiteral("title"), QStringLiteral("ПЗ")},
+                                   {QStringLiteral("code"), QStringLiteral("PZ-01")},
+                                   {QStringLiteral("blocks"), QJsonArray{
+                                       QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                                   {QStringLiteral("text"), QStringLiteral("Версия 1")}}
+                                   }}
+                               }, false, QString()}
+                };
+            } else if (mCallCount == 2) {
+                // Corrupt on-disk bytes after verification so AiAgentRunner triggers verification_corrective_turn (stale_targets).
+                QFile f(mDocx);
+                if (f.open(QIODevice::Append)) {
+                    f.write("TAMPER");
+                    f.close();
+                }
+                if (onStreamDelta) {
+                    onStreamDelta(mMidTable);
+                }
+                resp.content = mMidTable;
+            } else if (mCallCount == 3) {
+                resp.toolCalls = {
+                    AiToolCall{QStringLiteral("c_doc_2"), QStringLiteral("build_gost_docx"),
+                               QJsonObject{
+                                   {QStringLiteral("output_path"), mDocx},
+                                   {QStringLiteral("title"), QStringLiteral("ПЗ")},
+                                   {QStringLiteral("code"), QStringLiteral("PZ-01")},
+                                   {QStringLiteral("blocks"), QJsonArray{
+                                       QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                                   {QStringLiteral("text"), QStringLiteral("Версия 2")}}
+                                   }}
+                               }, false, QString()}
+                };
+            } else {
+                resp.content = mFinalTxt;
+            }
+            resp.rawAssistantMessage = QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("assistant")},
+                {QStringLiteral("content"), resp.content}
+            };
+            if (onFinished) {
+                onFinished(QStringLiteral("resp_%1").arg(mCallCount), resp);
+            }
+        }
+        int mCallCount = 0;
+    private:
+        QString mDocx;
+        QString mMidTable;
+        QString mFinalTxt;
+    };
+
+    AiAgentService svc;
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+    auto transport = std::make_shared<StaleOnceTransport>(docxPath, tableAnswer, finalAnswer);
+    pane.setCoreRunnerTransport(transport);
+
+    pane.submitPromptText(QStringLiteral("Сформируй ПЗ и сводку"), true);
+
+    std::shared_ptr<AiAgentRunner> runner = pane.coreAgentRunner();
+    QVERIFY(runner != nullptr);
+    QCOMPARE(runner->state(), AiAgentRunState::Completed);
+    QVERIFY2(transport->mCallCount >= 4,
+             qPrintable(QStringLiteral("Expected corrective turn loop, calls=%1, trace=%2, ledger=%3, err=%4")
+                            .arg(transport->mCallCount)
+                            .arg(runner->toolTrace().size())
+                            .arg(QString::fromUtf8(QJsonDocument(runner->verificationLedger().toJson()).toJson(QJsonDocument::Compact)))
+                            .arg(runner->lastError())));
+
+    QTextBrowser *chatBrowser = pane.findChild<QTextBrowser *>();
+    QVERIFY(chatBrowser != nullptr);
+    const QString plain = chatBrowser->toPlainText();
+    QVERIFY2(plain.contains(QStringLiteral("Сводка по объекту 2026-ИЖС-01")), qPrintable(plain));
+    QVERIFY2(plain.contains(QStringLiteral("ЩР-1")), qPrintable(plain));
+    QVERIFY2(plain.contains(QStringLiteral("Проверка свежести артефактов")), qPrintable(plain));
+    QVERIFY2(plain.contains(finalAnswer), qPrintable(plain));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

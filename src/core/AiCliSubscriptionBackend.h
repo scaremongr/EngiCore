@@ -111,14 +111,15 @@ public:
                                            QJsonArray *addedToolsOut = nullptr,
                                            QHash<QString, QString> *updatedHashesOut = nullptr);
     /// Normalize CLI turn token usage into per-turn values. Codex CLI `exec resume --json`
-    /// reports cumulative thread totals in `turn.completed.usage`, which must be differenced
-    /// so `mLastPromptTokens` reflects the real context window occupancy instead of summing turns.
+    /// and Antigravity CLI (`agy --conversation`) report cumulative session totals, which must
+    /// be differenced so `mLastPromptTokens` reflects real context window occupancy instead of summing turns.
     static AiTokenUsage normalizeTurnUsage(AiProviderType provider,
                                            bool isResumedTurn,
                                            const AiTokenUsage &rawUsage,
                                            int &cumulativePromptTokensInOut,
                                            int &cumulativeCachedTokensInOut,
-                                           int prevTurnPromptTokens);
+                                           int prevTurnPromptTokens,
+                                           int *cumulativeCompletionTokensInOut = nullptr);
     /// Finds <tool_call>{...}</tool_call> (also without the closing tag at the end of the text), ```tool_call
     /// fences and, when there is nothing else, ```json fences holding {"name", "arguments"}.
     /// Text that lists the tools and explains how to call them with a <tool_call> block.

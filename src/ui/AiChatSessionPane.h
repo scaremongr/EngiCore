@@ -660,6 +660,7 @@ private:
     // Live SSE streaming state (O(1) incremental QTextDocument cursor updates)
     QString mStreamingBuffer;
     QString mStreamingReasoningBuffer;
+    QString mPendingUncommittedAssistantText;
     QTimer *mStreamRenderTimer = nullptr;
     int mStreamBlockAnchorPos = -1;
     int mStreamBodyTailAnchorPos = -1;
@@ -697,6 +698,7 @@ private:
     QString mCliSessionPrefixHash;
     int mCliSessionCumulativePromptTokens = 0;
     int mCliSessionCumulativeCachedTokens = 0;
+    int mCliSessionCumulativeCompletionTokens = 0;
     // Metadata of the in-flight request used to update the CLI session after success.
     bool mCliPendingStateful = false;
     bool mCliPendingResume = false;

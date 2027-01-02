@@ -370,6 +370,22 @@ void AiTargetVerificationLedger::clearDependenciesFor(const QString &derivedTarg
     }
 }
 
+namespace {
+QString computeUpstreamDependencyHash(const QString &filePath)
+{
+    if (QFileInfo(filePath).fileName().compare(QLatin1String("project_twin.json"), Qt::CaseInsensitive) == 0) {
+        AiBuildingIr ir;
+        if (AiBuildingIr::loadFromFile(filePath, ir)) {
+            const QString modelSha = ir.computeModelSha256();
+            if (!modelSha.isEmpty()) {
+                return QStringLiteral("twin_model:") + modelSha;
+            }
+        }
+    }
+    return AiEditSelfVerificationGate::computeFileSha256Hex(filePath);
+}
+} // namespace
+
 void AiTargetVerificationLedger::registerDependency(const QString &derivedTargetKey,
                                                     const QString &upstreamTargetKey)
 {
@@ -386,7 +402,7 @@ void AiTargetVerificationLedger::registerDependency(const QString &derivedTarget
         mDerivedBindSeq.insert(derived, ++mMutationSeq);
     }
     if (looksLikeFilePath(upstream) && QFileInfo::exists(upstream)) {
-        const QString upSha = AiEditSelfVerificationGate::computeFileSha256Hex(upstream);
+        const QString upSha = computeUpstreamDependencyHash(upstream);
         if (!upSha.isEmpty()) {
             mUpstreamShaAtBind.insert(depPairKey(derived, upstream), upSha);
         }
@@ -518,7 +534,7 @@ void AiTargetVerificationLedger::refreshStaleness()
                 } else {
                     const QString bindSha = mUpstreamShaAtBind.value(depPairKey(derivedKey, upKey));
                     if (!bindSha.isEmpty()) {
-                        const QString curSha = AiEditSelfVerificationGate::computeFileSha256Hex(upKey);
+                        const QString curSha = computeUpstreamDependencyHash(upKey);
                         if (curSha != bindSha) {
                             upChanged = true;
                         }

@@ -1586,6 +1586,87 @@ void tst_AiCore::testW1DeliveryCoreAndEvalTruthfulness()
                  AiRunDeliveryStatus::PartialResult);
     }
 
+    // 5b. Semantic hashing for project_twin.json: stamping artifacts[] metadata must NOT mark derived Album.pdf stale,
+    //     while changing a real model field (project.name) MUST mark Album.pdf stale.
+    {
+        const QString twinPath = tmp.filePath(QStringLiteral("project_twin.json"));
+        const QString albumPath = tmp.filePath(QStringLiteral("2026-IzhS-01_Album.pdf"));
+        auto writeJsonFile = [](const QString &p, const QJsonObject &o) {
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            return f.write(QJsonDocument(o).toJson(QJsonDocument::Indented)) > 0;
+        };
+        auto writeBytes = [](const QString &p, const QByteArray &b) {
+            QFile f(p);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            return f.write(b) == b.size();
+        };
+        QJsonObject twinObj{
+            {QStringLiteral("schema_version"), 1},
+            {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+            {QStringLiteral("project"), QJsonObject{
+                {QStringLiteral("code"), QStringLiteral("2026-TEST")},
+                {QStringLiteral("name"), QStringLiteral("Test House v1")},
+                {QStringLiteral("stage"), QStringLiteral("П")},
+                {QStringLiteral("units"), QStringLiteral("mm")},
+                {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")}
+            }},
+            {QStringLiteral("parameters"), QJsonObject{}},
+            {QStringLiteral("datums"), QJsonObject{
+                {QStringLiteral("x"), QJsonArray{}},
+                {QStringLiteral("y"), QJsonArray{}},
+                {QStringLiteral("z"), QJsonArray{}}
+            }},
+            {QStringLiteral("nodes"), QJsonArray{}},
+            {QStringLiteral("constraints"), QJsonArray{}},
+            {QStringLiteral("domain_data"), QJsonObject{
+                {QStringLiteral("wall_types"), QJsonArray{}},
+                {QStringLiteral("walls"), QJsonArray{}},
+                {QStringLiteral("openings"), QJsonArray{}},
+                {QStringLiteral("rooms"), QJsonArray{}}
+            }},
+            {QStringLiteral("artifacts"), QJsonArray{}}
+        };
+        QVERIFY(writeJsonFile(twinPath, twinObj));
+        QVERIFY(writeBytes(albumPath, QByteArray("%PDF-1.4\n%fake\n")));
+
+        AiTargetVerificationLedger twinLedger;
+        AiEditVerificationOutcome okOut;
+        okOut.passed = true;
+        okOut.status = QStringLiteral("verified");
+        twinLedger.recordVerification(twinPath, AiEditSelfVerificationGate::computeFileSha256Hex(twinPath),
+                                      QStringLiteral("save_project_twin"), okOut, 1);
+        twinLedger.recordVerification(albumPath, AiEditSelfVerificationGate::computeFileSha256Hex(albumPath),
+                                      QStringLiteral("build_project_package_from_twin"), okOut, 2);
+        twinLedger.registerDependency(albumPath, twinPath);
+
+        // Stamp artifacts[] metadata only (raw file bytes change, semantic model hash stays identical)
+        twinObj.insert(QStringLiteral("artifacts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("album_pdf")},
+                {QStringLiteral("kind"), QStringLiteral("pdf")},
+                {QStringLiteral("path"), albumPath},
+                {QStringLiteral("status"), QStringLiteral("in_sync")},
+                {QStringLiteral("ir_sha256"), QStringLiteral("deadbeef")}
+            }
+        });
+        QVERIFY(writeJsonFile(twinPath, twinObj));
+        twinLedger.recordVerification(twinPath, AiEditSelfVerificationGate::computeFileSha256Hex(twinPath),
+                                      QStringLiteral("save_project_twin"), okOut, 3);
+        twinLedger.refreshStaleness();
+        QVERIFY2(!twinLedger.hasAnyStale(), "artifacts[] metadata stamp must NOT mark derived Album.pdf stale");
+
+        // Now change a real semantic model field -> derived Album.pdf MUST become stale
+        QJsonObject proj = twinObj.value(QStringLiteral("project")).toObject();
+        proj.insert(QStringLiteral("name"), QStringLiteral("Test House v2"));
+        twinObj.insert(QStringLiteral("project"), proj);
+        QVERIFY(writeJsonFile(twinPath, twinObj));
+        twinLedger.recordVerification(twinPath, AiEditSelfVerificationGate::computeFileSha256Hex(twinPath),
+                                      QStringLiteral("save_project_twin"), okOut, 4);
+        twinLedger.refreshStaleness();
+        QVERIFY2(twinLedger.hasAnyStale(), "Real model change in project_twin.json MUST mark derived Album.pdf stale");
+    }
+
     // 6. Informational read-only answer requires zero file overwrite -> Answer
     {
         const QString readShaBefore = AiEditSelfVerificationGate::computeFileSha256Hex(okDocB);
@@ -2584,6 +2665,49 @@ void tst_AiCore::testCodexCliUsageNormalizationAndCompactPrompt()
             AiProviderType::ClaudeCli, true, raw, cp, cc, 10000);
         QCOMPARE(norm.promptTokens, 12000);
         QCOMPARE(norm.cachedTokens, 9000);
+    }
+
+    // 3b. Antigravity CLI (agy --conversation) cumulative uncached/cached/completion sequence (live 2026-ИЖС-01 capture)
+    {
+        struct AgySample { int uncached; int comp; int cached; int expPrompt; int expCached; int expComp; };
+        const QList<AgySample> seq = {
+            {65830, 1287, 0,      65830, 0,     1287},
+            {70864, 2921, 65831,  70865, 65831, 1634},
+            {89723, 6646, 136697, 89725, 70866, 3725},
+            {93793, 7204, 226423, 93796, 89726, 558},
+        };
+        int cumUncached = 0;
+        int cumCached = 0;
+        int cumComp = 0;
+        int prevPromptAgy = 0;
+        for (int i = 0; i < seq.size(); ++i) {
+            AiTokenUsage raw;
+            raw.promptTokens = seq[i].uncached;
+            raw.completionTokens = seq[i].comp;
+            raw.cachedTokens = seq[i].cached;
+            raw.totalTokens = raw.promptTokens + raw.completionTokens;
+            const AiTokenUsage norm = AiCliSubscriptionBackend::normalizeTurnUsage(
+                AiProviderType::AntigravityCli, i > 0, raw, cumUncached, cumCached, prevPromptAgy, &cumComp);
+            QCOMPARE(norm.promptTokens, seq[i].expPrompt);
+            QCOMPARE(norm.cachedTokens, seq[i].expCached);
+            QCOMPARE(norm.completionTokens, seq[i].expComp);
+            QCOMPARE(norm.totalTokens, seq[i].expPrompt + seq[i].expComp);
+            QVERIFY(norm.cachedTokens <= norm.promptTokens);
+            prevPromptAgy = norm.promptTokens;
+        }
+        // Non-monotonic reset adopts new baseline directly
+        AiTokenUsage resetRaw;
+        resetRaw.promptTokens = 4000;
+        resetRaw.cachedTokens = 1000;
+        resetRaw.completionTokens = 200;
+        const AiTokenUsage resetNorm = AiCliSubscriptionBackend::normalizeTurnUsage(
+            AiProviderType::AntigravityCli, true, resetRaw, cumUncached, cumCached, prevPromptAgy, &cumComp);
+        QCOMPARE(resetNorm.promptTokens, 5000);
+        QCOMPARE(resetNorm.cachedTokens, 1000);
+        QCOMPARE(resetNorm.completionTokens, 200);
+        QCOMPARE(cumUncached, 4000);
+        QCOMPARE(cumCached, 1000);
+        QCOMPARE(cumComp, 200);
     }
 
     // 4. Compact CLI tool prompt is dramatically smaller than 165 KB full dump

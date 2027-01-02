@@ -1586,8 +1586,53 @@ AiTokenUsage AiCliSubscriptionBackend::normalizeTurnUsage(AiProviderType provide
                                                           const AiTokenUsage &rawUsage,
                                                           int &cumulativePromptTokensInOut,
                                                           int &cumulativeCachedTokensInOut,
-                                                          int prevTurnPromptTokens)
+                                                          int prevTurnPromptTokens,
+                                                          int *cumulativeCompletionTokensInOut)
 {
+    if (provider == AiProviderType::AntigravityCli) {
+        AiTokenUsage out = rawUsage;
+        const int rawUncached = qMax(0, rawUsage.promptTokens);
+        const int rawCached = qMax(0, rawUsage.cachedTokens);
+        const int rawComp = qMax(0, rawUsage.completionTokens);
+        const int prevUncached = cumulativePromptTokensInOut;
+        const int prevCached = cumulativeCachedTokensInOut;
+        const int prevComp = cumulativeCompletionTokensInOut ? *cumulativeCompletionTokensInOut : 0;
+        const bool hasBaseline = (prevUncached > 0 || prevCached > 0 || prevComp > 0);
+        const bool monotonic = (rawUncached >= prevUncached) &&
+                               (rawCached >= prevCached) &&
+                               (!cumulativeCompletionTokensInOut || rawComp >= prevComp);
+        const bool increased = (rawUncached > prevUncached) ||
+                               (rawCached > prevCached) ||
+                               (cumulativeCompletionTokensInOut && rawComp > prevComp);
+
+        if (isResumedTurn && hasBaseline && monotonic && increased) {
+            const int deltaUncached = rawUncached - prevUncached;
+            const int deltaCached = rawCached - prevCached;
+            out.cachedTokens = deltaCached;
+            out.promptTokens = deltaCached + deltaUncached;
+            if (cumulativeCompletionTokensInOut) {
+                out.completionTokens = rawComp - prevComp;
+                *cumulativeCompletionTokensInOut = rawComp;
+            }
+            out.totalTokens = out.promptTokens + out.completionTokens;
+            cumulativePromptTokensInOut = rawUncached;
+            cumulativeCachedTokensInOut = rawCached;
+            return out;
+        }
+
+        // First turn, non-cumulative replay, or counter reset: adopt raw counters as baseline.
+        cumulativePromptTokensInOut = rawUncached;
+        cumulativeCachedTokensInOut = rawCached;
+        if (cumulativeCompletionTokensInOut) {
+            *cumulativeCompletionTokensInOut = rawComp;
+        }
+        out.cachedTokens = rawCached;
+        out.promptTokens = rawUncached + rawCached;
+        out.completionTokens = rawComp;
+        out.totalTokens = out.promptTokens + out.completionTokens;
+        return out;
+    }
+
     if (provider != AiProviderType::CodexCli) {
         return rawUsage;
     }

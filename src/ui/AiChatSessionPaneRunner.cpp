@@ -500,6 +500,7 @@ void AiChatSessionPane::onStopClicked()
 
     mStreamingBuffer.clear();
     mStreamingReasoningBuffer.clear();
+    mPendingUncommittedAssistantText.clear();
     mStreamThinkingCommitted = false;
     mStreamThinkingEntryIdx = -1;
     mLastLoopCheckChars = 0;
@@ -622,6 +623,7 @@ void AiChatSessionPane::handleReasoningLoopAbort(const QString &loopReason, bool
 
     mStreamingBuffer.clear();
     mStreamingReasoningBuffer.clear();
+    mPendingUncommittedAssistantText.clear();
     mStreamThinkingCommitted = false;
     mStreamThinkingEntryIdx = -1;
     mLastLoopCheckChars = 0;
@@ -1297,6 +1299,7 @@ void AiChatSessionPane::resetCliSessionState()
     mCliSessionPrefixHash.clear();
     mCliSessionCumulativePromptTokens = 0;
     mCliSessionCumulativeCachedTokens = 0;
+    mCliSessionCumulativeCompletionTokens = 0;
     mCliPendingStateful = false;
     mCliPendingResume = false;
     mCliPendingMessageCount = 0;
@@ -1311,6 +1314,7 @@ void AiChatSessionPane::clearActiveStreamingUiState()
     removeStreamingPreviewTail();
     mStreamingBuffer.clear();
     mStreamingReasoningBuffer.clear();
+    mPendingUncommittedAssistantText.clear();
     mStreamThinkingCommitted = false;
     mStreamThinkingEntryIdx = -1;
 }
@@ -1430,7 +1434,8 @@ AiTokenUsage AiChatSessionPane::recordTurnUsageAndSecurityAudit(const AiProvider
         resp.usage,
         mCliSessionCumulativePromptTokens,
         mCliSessionCumulativeCachedTokens,
-        mLastPromptTokens);
+        mLastPromptTokens,
+        &mCliSessionCumulativeCompletionTokens);
     if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
         if (effectiveUsage.promptTokens > 0) {
             mLastPromptTokens = effectiveUsage.promptTokens;
@@ -1844,6 +1849,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
     }
     mStreamingBuffer.clear();
     mStreamingReasoningBuffer.clear();
+    mPendingUncommittedAssistantText.clear();
     mStreamThinkingCommitted = false;
     mStreamThinkingEntryIdx = -1;
     mLastLoopCheckChars = 0;
@@ -2346,7 +2352,47 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 const bool hasTools = ev.payload.value(QStringLiteral("has_tool_calls")).toBool(false);
                 const QString contentText = ev.payload.value(QStringLiteral("content")).toString();
                 if (hasTools && !contentText.trimmed().isEmpty()) {
+                    selfGuard->mPendingUncommittedAssistantText.clear();
                     selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, contentText);
+                } else if (!hasTools && !contentText.trimmed().isEmpty()) {
+                    selfGuard->mPendingUncommittedAssistantText = contentText;
+                } else {
+                    selfGuard->mPendingUncommittedAssistantText.clear();
+                }
+            } else if (ev.kind == QLatin1String("verification_corrective_turn")) {
+                if (!selfGuard->mPendingUncommittedAssistantText.trimmed().isEmpty()) {
+                    const QString savedIntermediate = selfGuard->mPendingUncommittedAssistantText;
+                    selfGuard->mPendingUncommittedAssistantText.clear();
+                    selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер (промежуточный ответ)"), false, savedIntermediate);
+                }
+                const QJsonArray staleTargets = ev.payload.value(QStringLiteral("stale_targets")).toArray();
+                const QJsonArray failedChecks = ev.payload.value(QStringLiteral("failed_checks")).toArray();
+                const bool isStale = !staleTargets.isEmpty();
+                const QJsonArray sourceArr = isStale ? staleTargets : failedChecks;
+                QStringList names;
+                for (const QJsonValue &v : sourceArr) {
+                    const QString targetKey = v.toObject().value(QStringLiteral("target_key")).toString().trimmed();
+                    if (targetKey.isEmpty()) continue;
+                    const QString base = QFileInfo(targetKey).fileName();
+                    const QString label = base.isEmpty() ? targetKey : base;
+                    if (!names.contains(label)) {
+                        names.append(label);
+                    }
+                    if (names.size() >= 3) break;
+                }
+                const QString details = names.isEmpty()
+                    ? QString()
+                    : QStringLiteral(" (%1)").arg(names.join(QStringLiteral(", ")).toHtmlEscaped());
+                if (isStale) {
+                    selfGuard->appendSystemNote(
+                        tr("↻ Проверка свежести артефактов: обнаружены устаревшие файлы%1 — выполняю повторную проверку…")
+                            .arg(details));
+                    selfGuard->setBusyPhase(tr("Проверка свежести артефактов…"));
+                } else {
+                    selfGuard->appendSystemNote(
+                        tr("↻ Проверка результата: требуются исправления%1 — выполняю корректирующий шаг…")
+                            .arg(details));
+                    selfGuard->setBusyPhase(tr("Корректирующий шаг проверки…"));
                 }
             } else if (ev.kind == QLatin1String("tool_progress")) {
                 const QString msg = ev.payload.value(QStringLiteral("message")).toString().trimmed();

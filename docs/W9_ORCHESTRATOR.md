@@ -6,6 +6,17 @@
 
 > Продолжай W9 с `W9-R0-01` по `docs/GOAL_W9_COMPLEX_ENGINEERING_PLATFORM.md`. Сначала прочти `AGENTS.md` корня `vproject`, `docs/GOAL_W9_COMPLEX_ENGINEERING_PLATFORM.md`, `docs/W9_ORCHESTRATOR.md` и `docs/parallel/W9.md`. Работай в отдельной ветке `w9/complex-engineering-core` (`ai_core`) и при необходимости `w9/vproject-component-lib` (`vproject`). Помни: ядро W9 должно быть **доменно-независимым** и работать **последовательно по стадиям по умолчанию (`max_concurrency = 1`)** с чистым контекстом из `project_twin.json`; выборочная параллельность — только опция для независимых листовых пакетов. `B1` (`aec_building_v1`) и `B2` (`mech_assembly_v1`) — два равноправных приёмочных бенчмарка универсальности. Не трогай рабочую БД, пользовательские настройки и запущенный `VProject.exe`. Каждую карточку веди по схеме RED → GREEN → независимая проверка → отдельный коммит → запись в `docs/parallel/W9.md`. Начни с базовых прогонов `W9-R0-01` (`B1` и `B2`), чтобы зафиксировать честную точку отсчёта ДО изменений движка.
 
+### Standalone-режим (только `ai_core`, без `vproject`)
+
+Если облачный агент работает **только с репозиторием `ai_core`** (например, через GitHub, без доступа к `vproject` и `agy`), добавь в стартовое поручение следующий абзац:
+
+> Работаешь standalone только в репозитории `ai_core` (без доступа к `vproject` и `agy`). Вместо `vproject/AGENTS.md` и `tools/run_user_qa.ps1` используй корневой `AGENTS.md` и `tools/verify_linux.sh` (Linux) или `tools/verify.ps1` (Windows), обязательно поддерживая паритет `CMakeLists.txt` и `*.pri`. Интеграцию с библиотекой компонентов VProject в `W9-R2-03` реализуй на уровне контракта `IAiHostBridge` и mock-теста. При отсутствии живых ключей/`agy` выполняй `W9-R0-01` и `W9-R4-01` на детерминированных прогонах `B1`/`B2` и тестах `AiCoreTests`/`AiCoreUiTests`.
+
+Что останется выполнить локально при интеграции в `vproject`:
+1. Подключить реальный адаптер библиотеки компонентов хоста в `qt/AiLib` к новому методу `IAiHostBridge` (из `W9-R2-03`).
+2. Прогнать интеграционные проверки уровня `vproject`: `tools/run_user_qa.ps1 -Config Debug` и `AiLibTests.exe` (анти-сиротство инструментов хоста), скопировать Debug DLL в `BUILDSd\bin64\exe\`.
+3. Выполнить целевые живые прогоны `run_live_eval.ps1 -Provider agy` для `R0` и `R4` (если в облаке не было авторизованного `agy` / API-ключей).
+
 ---
 
 ## Стратегия веток и изоляции
