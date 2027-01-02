@@ -878,10 +878,9 @@ int main(int argc, char *argv[])
             cfg.profile.provider = AiProviderType::CodexCli;
         } else if (provStr == QLatin1String("claude_cli") || provStr == QLatin1String("claude")) {
             cfg.profile.provider = AiProviderType::ClaudeCli;
-        } else if (provStr == QLatin1String("gemini_cli") || provStr == QLatin1String("gemini") ||
-                   provStr == QLatin1String("antigravity_cli") || provStr == QLatin1String("antigravity") ||
+        } else if (provStr == QLatin1String("antigravity_cli") || provStr == QLatin1String("antigravity") ||
                    provStr == QLatin1String("agy")) {
-            cfg.profile.provider = AiProviderType::GeminiCli;
+            cfg.profile.provider = AiProviderType::AntigravityCli;
         } else if (provStr == QLatin1String("openai")) {
             cfg.profile.provider = AiProviderType::OpenAI;
         } else if (provStr == QLatin1String("openrouter")) {
@@ -910,7 +909,7 @@ int main(int argc, char *argv[])
         const bool isCliProvider =
             (cfg.profile.provider == AiProviderType::CodexCli ||
              cfg.profile.provider == AiProviderType::ClaudeCli ||
-             cfg.profile.provider == AiProviderType::GeminiCli);
+             cfg.profile.provider == AiProviderType::AntigravityCli);
         cfg.profile.model = pObj.contains(QStringLiteral("model"))
             ? pObj.value(QStringLiteral("model")).toString().trimmed()
             : (isCliProvider ? QString() : QStringLiteral("cli-model"));

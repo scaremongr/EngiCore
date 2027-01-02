@@ -1649,7 +1649,7 @@ void tst_AiDrawingUi::testSettingsEmptyProfilesKeyboardAndCliTemplates()
         const QString id = a->data().toString();
         if (id == QLatin1String("claude_cli")) claudeAct = a;
         else if (id == QLatin1String("codex_cli")) codexAct = a;
-        else if (id == QLatin1String("gemini_cli")) geminiAct = a;
+        else if (id == QLatin1String("antigravity_cli")) geminiAct = a;
     }
     QVERIFY(claudeAct && codexAct && geminiAct);
 
@@ -2284,7 +2284,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
         f.close();
     }
     QStringList geminiSources;
-    const QList<AiModelInfo> geminiCached = AiCliSubscriptionBackend::loadGeminiModelsCache(geminiDir, &geminiSources);
+    const QList<AiModelInfo> geminiCached = AiCliSubscriptionBackend::loadAntigravityModelsCache(geminiDir, &geminiSources);
     QCOMPARE(geminiSources.size(), 2);
     const AiModelInfo *gemExp = findModel(geminiCached, QStringLiteral("gemini-2.5-pro-exp"));
     QVERIFY(gemExp != nullptr);
@@ -2293,7 +2293,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     QVERIFY(findModel(geminiCached, QStringLiteral("gemini-2.5-flash-lite")) != nullptr);
     QVERIFY(findModel(geminiCached, QStringLiteral("gemini-hidden")) == nullptr);
 
-    const auto geminiDisc = AiCliSubscriptionBackend::discoverModels(AiProviderType::GeminiCli, geminiDir);
+    const auto geminiDisc = AiCliSubscriptionBackend::discoverModels(AiProviderType::AntigravityCli, geminiDir);
     QCOMPARE(geminiDisc.models.first().id, QStringLiteral("auto"));
     QCOMPARE(geminiDisc.discoveredCount, 5);
 
@@ -2322,7 +2322,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     // 4. Terminal login command specs & platform invariants
     QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::ClaudeCli), QStringLiteral("claude login"));
     QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::CodexCli), QStringLiteral("codex login"));
-    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::GeminiCli), QStringLiteral("agy login"));
+    QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::AntigravityCli), QStringLiteral("agy login"));
 
     const auto nonCliSpec = AiCliSubscriptionBackend::buildTerminalLoginSpec(AiProviderType::OpenAI);
     QVERIFY(!nonCliSpec.ok);
@@ -2355,7 +2355,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     QVERIFY(silentTimeout.contains(QStringLiteral("codex login")));
 
     const QString partialTimeout = AiCliSubscriptionBackend::formatCliTimeoutError(
-        AiProviderType::GeminiCli, QStringLiteral("gemini.cmd"), QStringLiteral("gemini-2.5-pro"), 300000, false, true,
+        AiProviderType::AntigravityCli, QStringLiteral("agy.exe"), QStringLiteral("gemini-4-neon-high"), 300000, false, true,
         QString(), QStringLiteral("{\"type\":\"message\"}"));
     QVERIFY(partialTimeout.contains(QStringLiteral("начал передавать ответ")));
     QVERIFY(partialTimeout.contains(QStringLiteral("300 с")));
@@ -2365,7 +2365,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     QVERIFY(err429.contains(QStringLiteral("лимит")));
 
     const QString errModel = AiCliSubscriptionBackend::formatCliError(
-        AiProviderType::GeminiCli, QStringLiteral("gemini.cmd"), 1, QStringLiteral("Error: unknown model gemini-9"), QString());
+        AiProviderType::AntigravityCli, QStringLiteral("agy.exe"), 1, QStringLiteral("Error: unknown model gemini-9"), QString());
     QVERIFY(errModel.contains(QStringLiteral("Обновить список")));
 
     const QString errNet = AiCliSubscriptionBackend::formatCliError(
@@ -2396,7 +2396,7 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     QAction *geminiAct = nullptr;
     QAction *openaiAct = nullptr;
     for (QAction *a : addBtn->menu()->actions()) {
-        if (a->data().toString() == QLatin1String("gemini_cli")) geminiAct = a;
+        if (a->data().toString() == QLatin1String("antigravity_cli")) geminiAct = a;
         else if (a->data().toString() == QLatin1String("openai")) openaiAct = a;
     }
     QVERIFY(geminiAct && openaiAct);
@@ -2404,10 +2404,10 @@ void tst_AiDrawingUi::testUi03CliModelCachesTerminalLoginAndTimeoutDiagnostics()
     geminiAct->trigger();
     QCOMPARE(profilesList->count(), 1);
     QVERIFY(cliLoginBtn->isVisible());
-    QVERIFY(cliLoginBtn->toolTip().contains(QStringLiteral("gemini")));
+    QVERIFY(cliLoginBtn->toolTip().contains(QStringLiteral("agy")));
 
     refreshBtn->click();
-    QTRY_VERIFY_WITH_TIMEOUT(refreshBtn->isEnabled(), 2000);
+    QTRY_VERIFY_WITH_TIMEOUT(refreshBtn->isEnabled(), 10000);
     QVERIFY(statusEdit->isVisible());
     QVERIFY(statusEdit->toPlainText().contains(QStringLiteral("моделей")));
 

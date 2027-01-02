@@ -915,7 +915,7 @@ void tst_AiLlmTransport::testS402BrokenStreamsAreErrors()
 void tst_AiLlmTransport::testS403VisionFilesReachEveryCli()
 {
     const QStringList before = visionDirs();
-    for (const AiProviderType type : {AiProviderType::CodexCli, AiProviderType::ClaudeCli, AiProviderType::GeminiCli}) {
+    for (const AiProviderType type : {AiProviderType::CodexCli, AiProviderType::ClaudeCli, AiProviderType::AntigravityCli}) {
         MockCli cli("vision");
         AiLlmClient client;
         const AiLlmResponse r = runChat(client, MockCli::profile(type), visionHistory(), sampleTools(), {});
@@ -2302,7 +2302,7 @@ void tst_AiLlmTransport::testS406CliDialogueWithImagesAndNestedCode()
     const QJsonObject args{{"code", code}, {"options", QJsonObject{{"layers", QJsonArray{"0", "АР-01"}}, {"dry_run", true}}}};
     const QString answer = QStringLiteral("Вижу лист.\n<tool_call>\n%1\n</tool_call>")
                                .arg(QString::fromUtf8(compact(QJsonObject{{"name", "cad_script"}, {"arguments", args}})));
-    for (const AiProviderType type : {AiProviderType::CodexCli, AiProviderType::ClaudeCli, AiProviderType::GeminiCli}) {
+    for (const AiProviderType type : {AiProviderType::CodexCli, AiProviderType::ClaudeCli, AiProviderType::AntigravityCli}) {
         MockCli cli("tool_call", answer);
         AiLlmClient client;
         QString shown;

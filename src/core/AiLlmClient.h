@@ -32,7 +32,7 @@ enum class AiProviderType {
     CustomOpenAi,
     ClaudeCli,
     CodexCli,
-    GeminiCli
+    AntigravityCli
 };
 
 enum class AiReasoningEffort {

@@ -931,7 +931,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *emptyStateLabel = new QLabel(
         tr("<b>Список профилей пуст.</b> Нажмите «<b>Добавить</b>» слева (или клавишу <b>Insert</b>), "
-           "чтобы подключить <b>подписку через CLI</b> (Claude Code, OpenAI Codex, Gemini CLI), "
+           "чтобы подключить <b>подписку через CLI</b> (Claude Code, OpenAI Codex, Antigravity CLI), "
            "<b>локальный сервер</b> (Ollama, LM Studio / vLLM) или <b>облачный API</b>."),
         rightPane);
     emptyStateLabel->setObjectName(QStringLiteral("aiSettingsEmptyStateLabel"));
@@ -966,7 +966,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *providerTypeCombo = new QComboBox(connGroup);
     providerTypeCombo->setObjectName(QStringLiteral("aiSettingsProviderCombo"));
     configureShrinkableCombo(providerTypeCombo, 10);
-    for (int pt = static_cast<int>(AiProviderType::Ollama); pt <= static_cast<int>(AiProviderType::GeminiCli); ++pt) {
+    for (int pt = static_cast<int>(AiProviderType::Ollama); pt <= static_cast<int>(AiProviderType::AntigravityCli); ++pt) {
         const auto t = static_cast<AiProviderType>(pt);
         providerTypeCombo->addItem(AiLlmClient::providerTypeName(t), pt);
     }
@@ -2617,7 +2617,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         switch (p.provider) {
         case AiProviderType::ClaudeCli:
         case AiProviderType::CodexCli:
-        case AiProviderType::GeminiCli: {
+        case AiProviderType::AntigravityCli: {
             cliSuggestedInfos = AiLlmClient::defaultCliModels(p.provider);
             const QString exeName = AiCliSubscriptionBackend::executableBaseName(p.provider);
             urlEdit->setPlaceholderText(tr("Пусто = автопоиск в PATH (%1)").arg(exeName));

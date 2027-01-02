@@ -71,8 +71,8 @@ public:
                                                    QStringList *sourcePathsOut = nullptr);
     static QList<AiModelInfo> loadClaudeModelsCache(const QString &overrideConfigPath = QString(),
                                                     QStringList *sourcePathsOut = nullptr);
-    static QList<AiModelInfo> loadGeminiModelsCache(const QString &overrideConfigPath = QString(),
-                                                    QStringList *sourcePathsOut = nullptr);
+    static QList<AiModelInfo> loadAntigravityModelsCache(const QString &overrideConfigPath = QString(),
+                                                         QStringList *sourcePathsOut = nullptr);
     static CliModelDiscoveryResult discoverModels(AiProviderType type,
                                                   const QString &overrideConfigPath = QString());
     static QList<AiModelInfo> defaultModels(AiProviderType type);

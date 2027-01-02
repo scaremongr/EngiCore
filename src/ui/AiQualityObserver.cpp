@@ -138,7 +138,7 @@ QString classifyProviderTag(const AiProviderProfile &prof)
     case AiProviderType::GoogleGemini: return QStringLiteral("gemini");
     case AiProviderType::ClaudeCli:
     case AiProviderType::CodexCli:
-    case AiProviderType::GeminiCli: return QStringLiteral("cli_subscription");
+    case AiProviderType::AntigravityCli: return QStringLiteral("cli_subscription");
     default: return QStringLiteral("openai_compat");
     }
 }

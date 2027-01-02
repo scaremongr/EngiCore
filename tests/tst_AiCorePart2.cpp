@@ -3981,14 +3981,14 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
     // 1. Provider enum, metadata, presets, and PrivacyShield tier classification
     QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::ClaudeCli));
     QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::CodexCli));
-    QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::GeminiCli));
+    QVERIFY(AiLlmClient::isCliSubscriptionProvider(AiProviderType::AntigravityCli));
     QVERIFY(!AiLlmClient::isCliSubscriptionProvider(AiProviderType::OpenAI));
     QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::ClaudeCli)), AiProviderType::ClaudeCli);
     QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::CodexCli)), AiProviderType::CodexCli);
-    QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::GeminiCli)), AiProviderType::GeminiCli);
+    QCOMPARE(AiLlmClient::providerTypeFromInt(static_cast<int>(AiProviderType::AntigravityCli)), AiProviderType::AntigravityCli);
     QVERIFY(AiLlmClient::providerTypeName(AiProviderType::ClaudeCli).contains(QStringLiteral("Claude Code CLI")));
     QVERIFY(!AiLlmClient::cliInstallHint(AiProviderType::CodexCli).isEmpty());
-    QVERIFY(!AiLlmClient::defaultCliModels(AiProviderType::GeminiCli).isEmpty());
+    QVERIFY(!AiLlmClient::defaultCliModels(AiProviderType::AntigravityCli).isEmpty());
 
     QSet<QString> presetIds;
     for (const auto &pr : AiLlmClient::builtInPresets()) {
@@ -3996,7 +3996,7 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
     }
     QVERIFY(presetIds.contains(QStringLiteral("claude_cli")));
     QVERIFY(presetIds.contains(QStringLiteral("codex_cli")));
-    QVERIFY(presetIds.contains(QStringLiteral("gemini_cli")));
+    QVERIFY(presetIds.contains(QStringLiteral("antigravity_cli")));
 
     // 1b. Codex models_cache.json parsing + buildArguments + non-truncated error formatting
     {
@@ -4042,12 +4042,12 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
 
     // 1c. Google Antigravity CLI (agy) discovery, args, stdin framing, model list parser, and NDJSON stream parser
     {
-        QCOMPARE(AiCliSubscriptionBackend::executableBaseName(AiProviderType::GeminiCli), QStringLiteral("agy"));
-        QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::GeminiCli), QStringLiteral("agy login"));
-        QVERIFY(AiCliSubscriptionBackend::cliInstallHint(AiProviderType::GeminiCli).contains(QStringLiteral("agy")));
+        QCOMPARE(AiCliSubscriptionBackend::executableBaseName(AiProviderType::AntigravityCli), QStringLiteral("agy"));
+        QCOMPARE(AiCliSubscriptionBackend::loginCommandHint(AiProviderType::AntigravityCli), QStringLiteral("agy login"));
+        QVERIFY(AiCliSubscriptionBackend::cliInstallHint(AiProviderType::AntigravityCli).contains(QStringLiteral("agy")));
 
         AiProviderProfile agyProf;
-        agyProf.provider = AiProviderType::GeminiCli;
+        agyProf.provider = AiProviderType::AntigravityCli;
         agyProf.model = QStringLiteral("gemini-4-neon-high");
         const QStringList agyArgs = AiCliSubscriptionBackend::buildArguments(
             agyProf, false, AiReasoningEffort::High, QStringLiteral("conv-42"), true);
@@ -4062,7 +4062,7 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QVERIFY(agyArgs.contains(QStringLiteral("--conversation")));
         QVERIFY(agyArgs.contains(QStringLiteral("conv-42")));
 
-        const QByteArray stdinFrame = AiCliSubscriptionBackend::formatStdinPayload(AiProviderType::GeminiCli, QStringLiteral("Привет"));
+        const QByteArray stdinFrame = AiCliSubscriptionBackend::formatStdinPayload(AiProviderType::AntigravityCli, QStringLiteral("Привет"));
         QVERIFY(!stdinFrame.startsWith("\xEF\xBB\xBF"));
         QVERIFY(stdinFrame.endsWith('\n'));
         const QJsonObject frameObj = QJsonDocument::fromJson(stdinFrame.trimmed()).object();
@@ -4080,7 +4080,7 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QCOMPARE(parsedModels[1].id, QStringLiteral("gemini-helium-low"));
 
         AiCliSubscriptionBackend::StreamAccumulator acc;
-        acc.provider = AiProviderType::GeminiCli;
+        acc.provider = AiProviderType::AntigravityCli;
         acc.feedStdoutLine(R"({"event":"init","conversation_id":"agy-session-99","init":{"model":"gemini-helium-low"}})" "\n");
         const auto d1 = acc.feedStdoutLine(R"({"event":"step_update","step_update":{"conversation_id":"agy-session-99","step_index":1,"state":"ACTIVE","step_type":"agent_response","thinking_delta":"hmm","text_delta":"OK"}})" "\n");
         QCOMPARE(d1.reasoningDelta, QStringLiteral("hmm"));
@@ -4347,18 +4347,6 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         const QList<AiEvalRunIndexEntry> afterDel = AiEvalStore::listRuns(reportsRoot);
         QCOMPARE(afterDel.size(), 1);
         QCOMPARE(afterDel[0].runId, QStringLiteral("run_keep_1"));
-    }
-    {
-        AiCliSubscriptionBackend::StreamAccumulator gemAcc;
-        gemAcc.provider = AiProviderType::GeminiCli;
-        gemAcc.feedStdoutLine("{\"type\":\"thought\",\"content\":\"Thinking...\"}\n");
-        gemAcc.feedStdoutLine("{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Gemini OK\",\"delta\":true}\n");
-        gemAcc.feedStdoutLine("{\"type\":\"result\",\"status\":\"success\",\"stats\":{\"input_tokens\":30,\"output_tokens\":10,\"total_tokens\":40}}\n");
-        const AiLlmResponse resp = gemAcc.finalizeResponse(0, QString(), QStringLiteral("gemini.exe"));
-        QVERIFY(resp.ok);
-        QCOMPARE(resp.reasoning, QStringLiteral("Thinking..."));
-        QCOMPARE(resp.content, QStringLiteral("Gemini OK"));
-        QCOMPARE(resp.usage.totalTokens, 40);
     }
 
     // 3. Synthetic .cmd mock scripts roundtrip with AiLlmClient (testConnection, sendChat + streaming + tool_call, fetchModels, abort)

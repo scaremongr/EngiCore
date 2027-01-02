@@ -517,7 +517,7 @@ void AiFirstRunWizard::refreshCandidateList()
     if (mCandidates.isEmpty()) {
         static const QList<AiProviderType> kOrder = {
             AiProviderType::Ollama, AiProviderType::LmStudioOrVllm,
-            AiProviderType::ClaudeCli, AiProviderType::CodexCli, AiProviderType::GeminiCli,
+            AiProviderType::ClaudeCli, AiProviderType::CodexCli, AiProviderType::AntigravityCli,
             AiProviderType::OpenRouter, AiProviderType::OpenAI, AiProviderType::AnthropicClaude,
             AiProviderType::GoogleGemini, AiProviderType::DeepSeek, AiProviderType::GigaChat,
             AiProviderType::YandexGpt};

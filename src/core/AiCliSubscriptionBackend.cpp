@@ -318,7 +318,7 @@ QString extractMessageTextSanitized(const QJsonValue &contentVal, const QStringL
 }
 
 /// Tells the model where the images are. Codex receives them through --image, Claude opens them with its Read
-/// tool, Gemini expands @path references.
+/// tool, Antigravity CLI expands @path references.
 QString visionPromptSection(const AiCliSubscriptionBackend::VisionFiles &vision)
 {
     if (vision.isEmpty()) return QString();
@@ -329,7 +329,7 @@ QString visionPromptSection(const AiCliSubscriptionBackend::VisionFiles &vision)
         intro = QStringLiteral("К запросу приложены изображения в таком порядке. Рассмотри их перед ответом:");
         for (const QString &p : vision.paths) lines << QStringLiteral("- %1").arg(QFileInfo(p).fileName());
         break;
-    case AiProviderType::GeminiCli:
+    case AiProviderType::AntigravityCli:
         intro = QStringLiteral("Рассмотри приложенные изображения перед ответом:");
         for (const QString &p : vision.paths) {
             QString escaped = QDir::fromNativeSeparators(p);
@@ -421,7 +421,7 @@ int defaultContextForCliModel(AiProviderType type, const QString &modelId, int e
     if (explicitCtx >= 4096) {
         return explicitCtx;
     }
-    if (type == AiProviderType::GeminiCli) {
+    if (type == AiProviderType::AntigravityCli) {
         return 1000000;
     }
     if (type == AiProviderType::ClaudeCli) {
@@ -446,7 +446,7 @@ bool appendUniqueCliModel(QList<AiModelInfo> &list,
                           int explicitCtx = 0)
 {
     QString id = rawId.trimmed();
-    if (type == AiProviderType::GeminiCli &&
+    if (type == AiProviderType::AntigravityCli &&
         id.startsWith(QLatin1String("models/"), Qt::CaseInsensitive)) {
         id = id.mid(7).trimmed();
     }
@@ -529,7 +529,7 @@ void extractModelsFromJsonObject(const QJsonObject &obj,
         }
     }
 
-    // Gemini CLI settings.json may store "model" as an object { name, availableModels, aliases }
+    // Antigravity CLI / JSON settings.json may store "model" as an object { name, availableModels, aliases }
     const QJsonValue modelVal = obj.value(QStringLiteral("model"));
     if (modelVal.isObject()) {
         const QJsonObject mo = modelVal.toObject();
@@ -666,7 +666,7 @@ bool AiCliSubscriptionBackend::isCliProvider(AiProviderType type)
 {
     return type == AiProviderType::ClaudeCli ||
            type == AiProviderType::CodexCli ||
-           type == AiProviderType::GeminiCli;
+           type == AiProviderType::AntigravityCli;
 }
 
 QString AiCliSubscriptionBackend::executableBaseName(AiProviderType type)
@@ -674,7 +674,7 @@ QString AiCliSubscriptionBackend::executableBaseName(AiProviderType type)
     switch (type) {
     case AiProviderType::ClaudeCli: return QStringLiteral("claude");
     case AiProviderType::CodexCli:  return QStringLiteral("codex");
-    case AiProviderType::GeminiCli: return QStringLiteral("agy");
+    case AiProviderType::AntigravityCli: return QStringLiteral("agy");
     default:                        return QString();
     }
 }
@@ -707,9 +707,7 @@ QString AiCliSubscriptionBackend::resolveExecutable(AiProviderType type, const Q
         return QString();
     }
 
-    const QStringList baseCandidates = (type == AiProviderType::GeminiCli)
-        ? QStringList{QStringLiteral("agy"), QStringLiteral("gemini")}
-        : QStringList{base};
+    const QStringList baseCandidates = QStringList{base};
 
     for (const QString &candBase : baseCandidates) {
         const QStringList candidates = {
@@ -775,7 +773,7 @@ QString AiCliSubscriptionBackend::cliInstallHint(AiProviderType type)
         return QStringLiteral(
             "Установите OpenAI Codex CLI: npm install -g @openai/codex\n"
             "Затем выполните вход по подписке ChatGPT Plus/Pro в терминале: codex login");
-    case AiProviderType::GeminiCli:
+    case AiProviderType::AntigravityCli:
         return QStringLiteral(
             "Установите Google Antigravity CLI (agy): https://antigravity.google/docs/getting-started\n"
             "Затем выполните вход через Google-аккаунт в терминале: agy login");
@@ -789,14 +787,14 @@ QString AiCliSubscriptionBackend::loginCommandHint(AiProviderType type)
     switch (type) {
     case AiProviderType::ClaudeCli: return QStringLiteral("claude login");
     case AiProviderType::CodexCli:  return QStringLiteral("codex login");
-    case AiProviderType::GeminiCli: return QStringLiteral("agy login");
+    case AiProviderType::AntigravityCli: return QStringLiteral("agy login");
     default:                        return QString();
     }
 }
 
 QByteArray AiCliSubscriptionBackend::formatStdinPayload(AiProviderType type, const QString &prompt)
 {
-    if (type == AiProviderType::GeminiCli) {
+    if (type == AiProviderType::AntigravityCli) {
         const QJsonObject frame{
             {QStringLiteral("event"), QStringLiteral("user")},
             {QStringLiteral("message"), QJsonObject{
@@ -823,7 +821,7 @@ QList<AiModelInfo> AiCliSubscriptionBackend::parseAntigravityModelsOutput(const 
             continue;
         }
         const QString slug = line.left(tabPos).trimmed();
-        appendUniqueCliModel(out, seenLower, slug, AiProviderType::GeminiCli);
+        appendUniqueCliModel(out, seenLower, slug, AiProviderType::AntigravityCli);
     }
     return out;
 }
@@ -951,11 +949,11 @@ QList<AiModelInfo> AiCliSubscriptionBackend::loadClaudeModelsCache(const QString
     return out;
 }
 
-QList<AiModelInfo> AiCliSubscriptionBackend::loadGeminiModelsCache(const QString &overrideConfigPath,
-                                                                     QStringList *sourcePathsOut)
+QList<AiModelInfo> AiCliSubscriptionBackend::loadAntigravityModelsCache(const QString &overrideConfigPath,
+                                                                          QStringList *sourcePathsOut)
 {
     if (sourcePathsOut) sourcePathsOut->clear();
-    static const QStringList geminiNames{
+    static const QStringList configNames{
         QStringLiteral("models_cache.json"),
         QStringLiteral("models.json"),
         QStringLiteral("settings.json"),
@@ -970,7 +968,7 @@ QList<AiModelInfo> AiCliSubscriptionBackend::loadGeminiModelsCache(const QString
         const QFileInfo ofi(over);
         if (ofi.isDir()) {
             const QDir dir(ofi.absoluteFilePath());
-            for (const QString &fn : geminiNames) {
+            for (const QString &fn : configNames) {
                 candidateFiles << dir.filePath(fn);
             }
         } else {
@@ -978,18 +976,15 @@ QList<AiModelInfo> AiCliSubscriptionBackend::loadGeminiModelsCache(const QString
         }
     } else {
         QStringList dirs;
-        const QString envCfgDir = qEnvironmentVariable("GEMINI_CONFIG_DIR").trimmed();
+        const QString envCfgDir = qEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR").trimmed();
         if (!envCfgDir.isEmpty()) dirs << envCfgDir;
-        const QString envCliHome = qEnvironmentVariable("GEMINI_CLI_HOME").trimmed();
-        if (!envCliHome.isEmpty()) dirs << QDir(envCliHome).filePath(QStringLiteral(".gemini"));
         dirs << QDir(QDir::homePath()).filePath(QStringLiteral(".gemini/antigravity-cli"));
-        dirs << QDir(QDir::homePath()).filePath(QStringLiteral(".gemini"));
         QSet<QString> seenDirs;
         for (const QString &d : dirs) {
             const QString cleanDir = QDir::cleanPath(d);
             if (seenDirs.contains(cleanDir)) continue;
             seenDirs.insert(cleanDir);
-            for (const QString &fn : geminiNames) {
+            for (const QString &fn : configNames) {
                 candidateFiles << QDir(cleanDir).filePath(fn);
             }
         }
@@ -997,12 +992,12 @@ QList<AiModelInfo> AiCliSubscriptionBackend::loadGeminiModelsCache(const QString
 
     QList<AiModelInfo> out;
     QSet<QString> seenLower;
-    scanJsonConfigFilesForModels(candidateFiles, AiProviderType::GeminiCli, out, seenLower, sourcePathsOut);
+    scanJsonConfigFilesForModels(candidateFiles, AiProviderType::AntigravityCli, out, seenLower, sourcePathsOut);
 
     if (over.isEmpty()) {
-        const QString envGemini = qEnvironmentVariable("GEMINI_MODEL").trimmed();
-        if (appendUniqueCliModel(out, seenLower, envGemini, AiProviderType::GeminiCli) && sourcePathsOut) {
-            sourcePathsOut->append(QStringLiteral("env:GEMINI_MODEL"));
+        const QString envModel = qEnvironmentVariable("ANTIGRAVITY_MODEL").trimmed();
+        if (appendUniqueCliModel(out, seenLower, envModel, AiProviderType::AntigravityCli) && sourcePathsOut) {
+            sourcePathsOut->append(QStringLiteral("env:ANTIGRAVITY_MODEL"));
         }
     }
     return out;
@@ -1097,9 +1092,9 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
         }
         break;
     }
-    case AiProviderType::GeminiCli: {
+    case AiProviderType::AntigravityCli: {
         res.models.append(AiModelInfo{QStringLiteral("auto"), true, 1000000});
-        const QList<AiModelInfo> live = loadGeminiModelsCache(overrideConfigPath, &res.sourcePaths);
+        const QList<AiModelInfo> live = loadAntigravityModelsCache(overrideConfigPath, &res.sourcePaths);
         for (const auto &mi : live) {
             const QString key = mi.id.trimmed().toLower();
             if (mi.id.isEmpty() || seenLower.contains(key)) continue;
@@ -1107,7 +1102,7 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
             res.models.append(mi);
             res.discoveredCount++;
         }
-        static const QList<AiModelInfo> curatedGemini{
+        static const QList<AiModelInfo> curatedAntigravity{
             {QStringLiteral("gemini-4-neon-high"), true, 1000000},
             {QStringLiteral("gemini-4-neon-medium"), true, 1000000},
             {QStringLiteral("gemini-4-neon-low"), true, 1000000},
@@ -1123,7 +1118,7 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
             {QStringLiteral("claude-opus-5-5-high"), true, 200000},
             {QStringLiteral("claude-sonnet-5-5-high"), true, 200000}
         };
-        for (const auto &mi : curatedGemini) {
+        for (const auto &mi : curatedAntigravity) {
             const QString key = mi.id.toLower();
             if (!seenLower.contains(key)) {
                 seenLower.insert(key);
@@ -1165,7 +1160,7 @@ AiCliSubscriptionBackend::TerminalLoginSpec AiCliSubscriptionBackend::buildTermi
     if (spec.cliFound) {
         const QString nativeExe = QDir::toNativeSeparators(exe);
         QString invokeLine = QStringLiteral("& ") + psSingleQuote(nativeExe);
-        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli || type == AiProviderType::GeminiCli) {
+        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli || type == AiProviderType::AntigravityCli) {
             invokeLine += QStringLiteral(" login");
         }
         psScript = QStringLiteral("Write-Host ") +
@@ -1189,7 +1184,7 @@ AiCliSubscriptionBackend::TerminalLoginSpec AiCliSubscriptionBackend::buildTermi
     QString shellBody;
     if (spec.cliFound) {
         QString runCmd = shSingleQuote(exe);
-        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli || type == AiProviderType::GeminiCli) {
+        if (type == AiProviderType::ClaudeCli || type == AiProviderType::CodexCli || type == AiProviderType::AntigravityCli) {
             runCmd += QStringLiteral(" login");
         }
         shellBody = QStringLiteral("printf '%s\\n' ") +
@@ -1421,7 +1416,7 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
         }
         args << QStringLiteral("-");
         break;
-    case AiProviderType::GeminiCli:
+    case AiProviderType::AntigravityCli:
         args << QStringLiteral("--input-format") << QStringLiteral("stream-json")
              << QStringLiteral("--output-format") << QStringLiteral("stream-json")
              << QStringLiteral("--disable-slash-commands");
@@ -2457,35 +2452,7 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
         return delta;
     }
 
-    // 3. Gemini CLI stream-json events
-    if (type == QLatin1String("message")) {
-        const QString role = obj.value(QStringLiteral("role")).toString();
-        if (role == QLatin1String("assistant") || role == QLatin1String("model")) {
-            const QString txt = obj.value(QStringLiteral("content")).toString();
-            const bool isDelta = obj.value(QStringLiteral("delta")).toBool(true);
-            if (!txt.isEmpty()) {
-                if (isDelta) {
-                    accumulatedText.append(txt);
-                    delta.textDelta = filterStreamingToolTags(txt);
-                } else if (accumulatedText.isEmpty()) {
-                    accumulatedText = txt;
-                    delta.textDelta = filterStreamingToolTags(txt);
-                }
-            }
-        }
-        return delta;
-    }
-
-    if (type == QLatin1String("thought") || type == QLatin1String("reasoning")) {
-        const QString th = obj.value(QStringLiteral("content")).toString(obj.value(QStringLiteral("text")).toString());
-        if (!th.isEmpty()) {
-            accumulatedReasoning.append(th);
-            delta.reasoningDelta = th;
-        }
-        return delta;
-    }
-
-    // 4. Unified result / error events across CLIs
+    // 3. Unified result / error events across CLIs
     if (type == QLatin1String("result")) {
         if (obj.contains(QStringLiteral("usage")) && obj.value(QStringLiteral("usage")).isObject()) {
             mergeUsageObject(obj.value(QStringLiteral("usage")).toObject());

@@ -1695,14 +1695,14 @@ QString AiLlmClient::providerTypeName(AiProviderType type)
     case AiProviderType::CustomOpenAi:    return QStringLiteral("Свой OpenAI-совместимый сервер");
     case AiProviderType::ClaudeCli:       return QStringLiteral("Claude Code CLI (подписка Pro/Max)");
     case AiProviderType::CodexCli:        return QStringLiteral("OpenAI Codex CLI (подписка ChatGPT Plus/Pro)");
-    case AiProviderType::GeminiCli:       return QStringLiteral("Antigravity CLI (agy · подписка Google)");
+    case AiProviderType::AntigravityCli:       return QStringLiteral("Antigravity CLI (agy · подписка Google)");
     }
     return QStringLiteral("Custom");
 }
 
 AiProviderType AiLlmClient::providerTypeFromInt(int value)
 {
-    if (value < 0 || value > static_cast<int>(AiProviderType::GeminiCli)) {
+    if (value < 0 || value > static_cast<int>(AiProviderType::AntigravityCli)) {
         return AiProviderType::Ollama;
     }
     return static_cast<AiProviderType>(value);
@@ -2379,7 +2379,7 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
 
     switch (provider) {
     case AiProviderType::GoogleGemini:
-    case AiProviderType::GeminiCli:
+    case AiProviderType::AntigravityCli:
         return 1000000;
     case AiProviderType::AnthropicClaude:
     case AiProviderType::ClaudeCli:
@@ -2494,7 +2494,7 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
             "", "", "auto", "", false, -1.0, true
         },
         AiProviderProfile{
-            "gemini_cli", "Antigravity CLI (agy · подписка Google)", AiProviderType::GeminiCli,
+            "antigravity_cli", "Antigravity CLI (agy · подписка Google)", AiProviderType::AntigravityCli,
             "", "", "auto", "", false, -1.0, true
         }
     };
@@ -3049,10 +3049,9 @@ void AiLlmClient::fetchModels(const AiProviderProfile &profile)
 
     if (isCliSubscriptionProvider(profile.provider)) {
         const quint64 gen = mRequestGen;
-        if (profile.provider == AiProviderType::GeminiCli) {
+        if (profile.provider == AiProviderType::AntigravityCli) {
             const QString agyExe = AiCliSubscriptionBackend::resolveExecutable(profile.provider, profile.baseUrl);
-            const QString baseLower = QFileInfo(agyExe).baseName().toLower();
-            if (!agyExe.isEmpty() && baseLower == QLatin1String("agy")) {
+            if (!agyExe.isEmpty()) {
                 auto *proc = new QProcess(this);
                 auto done = std::make_shared<bool>(false);
                 auto *timer = new QTimer(proc);
