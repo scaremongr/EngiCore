@@ -77,6 +77,7 @@ private slots:
     void testW9R101ApplyTwinPatchScopeAndOptimisticLock();
     void testW9R102InterfaceRequestsLifecycleAndBcf();
     void testW9R103Layer1PortsConstraintsAndDual3dProjections();
+    void testW9R201Spatial3dRouterAndToolOnB1AndB2();
 };
 
 namespace {
@@ -5573,6 +5574,176 @@ void tst_AiTwin::testW9R103Layer1PortsConstraintsAndDual3dProjections()
     QVERIFY2(AiStepExchange::importStep(b2StepPath, stepModel, &stepSum, &err), qPrintable(err));
     QVERIFY(stepSum.partsCount >= 5);
     QVERIFY(stepModel.totalMassKg > 0.0);
+}
+
+void tst_AiTwin::testW9R201Spatial3dRouterAndToolOnB1AndB2()
+{
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Tool must be registered in access policy
+    QVERIFY2(AiToolAccessPolicy::hasCoreDescriptor(QStringLiteral("route_3d_connections")),
+             "route_3d_connections tool must be registered in AiToolAccessPolicy");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // 2. B1 (aec_building_v1): route across interior wall owned by struct/walls -> auto opening request + gravity slope
+    const QString exPath = findPilotTwinExamplePath();
+    QVERIFY(!exPath.isEmpty());
+    QFile exFile(exPath);
+    QVERIFY(exFile.open(QIODevice::ReadOnly));
+    QJsonObject b1Obj = QJsonDocument::fromJson(exFile.readAll()).object();
+    b1Obj.insert(QStringLiteral("owner_scopes"), QJsonObject{
+        {QStringLiteral("owners"), QJsonObject{
+            {QStringLiteral("walls:W1_AXIS_2"), QStringLiteral("struct/walls")}
+        }}
+    });
+    b1Obj.insert(QStringLiteral("ports"), QJsonArray{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_K1_SRC")}, {QStringLiteral("position_mm"), QJsonArray{2500, 3000, 1200}}, {QStringLiteral("direction"), QJsonArray{0, 1, 0}}, {QStringLiteral("medium"), QStringLiteral("wastewater")}, {QStringLiteral("diameter_mm"), 110}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_K1_DST")}, {QStringLiteral("position_mm"), QJsonArray{2500, 6200, 900}}, {QStringLiteral("direction"), QJsonArray{0, -1, 0}}, {QStringLiteral("medium"), QStringLiteral("wastewater")}, {QStringLiteral("diameter_mm"), 110}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_V1_SRC")}, {QStringLiteral("position_mm"), QJsonArray{2800, 3000, 2200}}, {QStringLiteral("direction"), QJsonArray{0, 1, 0}}, {QStringLiteral("medium"), QStringLiteral("water")}, {QStringLiteral("diameter_mm"), 32}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("P_B1_V1_DST")}, {QStringLiteral("position_mm"), QJsonArray{2800, 6200, 2200}}, {QStringLiteral("direction"), QJsonArray{0, -1, 0}}, {QStringLiteral("medium"), QStringLiteral("water")}, {QStringLiteral("diameter_mm"), 32}}
+    });
+    const QString b1Path = tmp.filePath(QStringLiteral("b1_routed.json"));
+    QVERIFY(writeTextFile(b1Path, QJsonDocument(b1Obj).toJson(QJsonDocument::Indented)));
+
+    const QJsonObject b1RouteRes = svc.executeTool(QStringLiteral("route_3d_connections"), QJsonObject{
+        {QStringLiteral("file_path"), b1Path},
+        {QStringLiteral("owner_scope"), QStringLiteral("mep/vk")},
+        {QStringLiteral("allow_barrier_penetration"), true},
+        {QStringLiteral("write_to_twin"), true},
+        {QStringLiteral("connections"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("RT_B1_K1")},
+                {QStringLiteral("from_port_id"), QStringLiteral("P_B1_K1_SRC")},
+                {QStringLiteral("to_port_id"), QStringLiteral("P_B1_K1_DST")},
+                {QStringLiteral("system"), QStringLiteral("K1")},
+                {QStringLiteral("kind"), QStringLiteral("pipe")},
+                {QStringLiteral("diameter_mm"), 110},
+                {QStringLiteral("clearance_mm"), 30},
+                {QStringLiteral("min_bend_radius_mm"), 120},
+                {QStringLiteral("slope_pct"), 2.0}
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("RT_B1_V1")},
+                {QStringLiteral("from_port_id"), QStringLiteral("P_B1_V1_SRC")},
+                {QStringLiteral("to_port_id"), QStringLiteral("P_B1_V1_DST")},
+                {QStringLiteral("system"), QStringLiteral("V1")},
+                {QStringLiteral("kind"), QStringLiteral("pipe")},
+                {QStringLiteral("diameter_mm"), 32},
+                {QStringLiteral("clearance_mm"), 25},
+                {QStringLiteral("min_bend_radius_mm"), 60}
+            }
+        }}
+    }, trusted);
+    QVERIFY2(b1RouteRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(b1RouteRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject b1Result = b1RouteRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(b1Result.value(QStringLiteral("routed_count")).toInt(), 2);
+    QCOMPARE(b1Result.value(QStringLiteral("hard_clashes_count")).toInt(-1), 0);
+
+    AiBuildingIr b1After;
+    QVERIFY2(AiBuildingIr::loadFromFile(b1Path, b1After, &err), qPrintable(err));
+    QCOMPARE(b1After.routes3d.size(), 2);
+    QVERIFY2(!b1After.interfaceRequests.isEmpty(), "Crossing interior barrier wall must auto-create interface_requests[]");
+    bool hasOpeningReq = false;
+    for (const AiInterfaceRequest &req : b1After.interfaceRequests) {
+        if (req.kind == QLatin1String("opening") && req.status == QLatin1String("open")) {
+            hasOpeningReq = true;
+            break;
+        }
+    }
+    QVERIFY(hasOpeningReq);
+    const AiIrValidationReport b1Val = b1After.validate();
+    QVERIFY2(b1Val.ok, qPrintable(QJsonDocument(b1Val.toJson()).toJson(QJsonDocument::Compact)));
+
+    // 3. B2 (mech_assembly_v1): route around obstacle with clearance, min_bend_radius, and priority corridor
+    QJsonObject b2Obj{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("domain"), QStringLiteral("mech_assembly_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("MPM-R201")}, {QStringLiteral("name"), QStringLiteral("Skid Router Test")}}},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("FRM-1")}, {QStringLiteral("kind"), QStringLiteral("frame")}, {QStringLiteral("origin_mm"), QJsonArray{0, 0, 0}}, {QStringLiteral("dx_mm"), 2400}, {QStringLiteral("dy_mm"), 1400}, {QStringLiteral("dz_mm"), 120}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("PMP-1")}, {QStringLiteral("kind"), QStringLiteral("pump")}, {QStringLiteral("origin_mm"), QJsonArray{200, 400, 120}}, {QStringLiteral("dx_mm"), 350}, {QStringLiteral("dy_mm"), 300}, {QStringLiteral("dz_mm"), 350}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("BLK-1")}, {QStringLiteral("kind"), QStringLiteral("obstacle")}, {QStringLiteral("origin_mm"), QJsonArray{800, 350, 120}}, {QStringLiteral("dx_mm"), 250}, {QStringLiteral("dy_mm"), 400}, {QStringLiteral("dz_mm"), 600}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("HX-1")}, {QStringLiteral("kind"), QStringLiteral("heat_exchanger")}, {QStringLiteral("origin_mm"), QJsonArray{1300, 400, 120}}, {QStringLiteral("dx_mm"), 450}, {QStringLiteral("dy_mm"), 300}, {QStringLiteral("dz_mm"), 350}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("JB-1")}, {QStringLiteral("kind"), QStringLiteral("junction_box")}, {QStringLiteral("origin_mm"), QJsonArray{1850, 900, 120}}, {QStringLiteral("dx_mm"), 250}, {QStringLiteral("dy_mm"), 200}, {QStringLiteral("dz_mm"), 400}}
+        }},
+        {QStringLiteral("ports"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P_PMP_OUT")}, {QStringLiteral("node_id"), QStringLiteral("PMP-1")}, {QStringLiteral("position_mm"), QJsonArray{550, 550, 320}}, {QStringLiteral("direction"), QJsonArray{1, 0, 0}}, {QStringLiteral("diameter_mm"), 50}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P_HX_IN")}, {QStringLiteral("node_id"), QStringLiteral("HX-1")}, {QStringLiteral("position_mm"), QJsonArray{1300, 550, 320}}, {QStringLiteral("direction"), QJsonArray{-1, 0, 0}}, {QStringLiteral("diameter_mm"), 50}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P_JB_OUT")}, {QStringLiteral("node_id"), QStringLiteral("JB-1")}, {QStringLiteral("position_mm"), QJsonArray{1850, 1000, 350}}, {QStringLiteral("direction"), QJsonArray{-1, 0, 0}}, {QStringLiteral("width_mm"), 60}, {QStringLiteral("height_mm"), 40}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P_PMP_PWR")}, {QStringLiteral("node_id"), QStringLiteral("PMP-1")}, {QStringLiteral("position_mm"), QJsonArray{375, 700, 350}}, {QStringLiteral("direction"), QJsonArray{0, 1, 0}}, {QStringLiteral("width_mm"), 60}, {QStringLiteral("height_mm"), 40}}
+        }}
+    };
+    const QString b2Path = tmp.filePath(QStringLiteral("b2_routed.json"));
+    QVERIFY(writeTextFile(b2Path, QJsonDocument(b2Obj).toJson(QJsonDocument::Indented)));
+
+    const QJsonObject b2RouteRes = svc.executeTool(QStringLiteral("route_3d_connections"), QJsonObject{
+        {QStringLiteral("file_path"), b2Path},
+        {QStringLiteral("owner_scope"), QStringLiteral("routing/skid")},
+        {QStringLiteral("allow_barrier_penetration"), false},
+        {QStringLiteral("write_to_twin"), true},
+        {QStringLiteral("corridors"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("CORR_NORTH")},
+                {QStringLiteral("min_mm"), QJsonArray{450, 900, 220}},
+                {QStringLiteral("max_mm"), QJsonArray{1450, 1250, 500}},
+                {QStringLiteral("cost_multiplier"), 0.4}
+            }
+        }},
+        {QStringLiteral("connections"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("RT_B2_PROC")},
+                {QStringLiteral("from_port_id"), QStringLiteral("P_PMP_OUT")},
+                {QStringLiteral("to_port_id"), QStringLiteral("P_HX_IN")},
+                {QStringLiteral("system"), QStringLiteral("PROC_A")},
+                {QStringLiteral("kind"), QStringLiteral("pipe")},
+                {QStringLiteral("diameter_mm"), 50},
+                {QStringLiteral("clearance_mm"), 40},
+                {QStringLiteral("min_bend_radius_mm"), 80}
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("RT_B2_PWR")},
+                {QStringLiteral("from_port_id"), QStringLiteral("P_JB_OUT")},
+                {QStringLiteral("to_port_id"), QStringLiteral("P_PMP_PWR")},
+                {QStringLiteral("system"), QStringLiteral("PWR")},
+                {QStringLiteral("kind"), QStringLiteral("cable_tray")},
+                {QStringLiteral("width_mm"), 60},
+                {QStringLiteral("height_mm"), 40},
+                {QStringLiteral("clearance_mm"), 30},
+                {QStringLiteral("min_bend_radius_mm"), 60}
+            }
+        }}
+    }, trusted);
+    QVERIFY2(b2RouteRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(b2RouteRes).toJson(QJsonDocument::Compact)));
+    QCOMPARE(b2RouteRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("routed_count")).toInt(), 2);
+    QCOMPARE(b2RouteRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("hard_clashes_count")).toInt(-1), 0);
+
+    AiBuildingIr b2After;
+    QVERIFY2(AiBuildingIr::loadFromFile(b2Path, b2After, &err), qPrintable(err));
+    QCOMPARE(b2After.routes3d.size(), 2);
+    // Route must detour around BLK-1 (cannot be a straight line at Y=550)
+    QVERIFY(b2After.routes3d.first().waypointsMm.size() >= 3);
+    const AiIrValidationReport b2Val = b2After.validate();
+    QVERIFY2(b2Val.ok, qPrintable(QJsonDocument(b2Val.toJson()).toJson(QJsonDocument::Compact)));
+
+    // 4. Error inputs: unknown port ID and outside-workspace boundary
+    const QJsonObject badPort = svc.executeTool(QStringLiteral("route_3d_connections"), QJsonObject{
+        {QStringLiteral("file_path"), b2Path},
+        {QStringLiteral("connections"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("BAD")}, {QStringLiteral("from_port_id"), QStringLiteral("NO_PORT")}, {QStringLiteral("to_port_id"), QStringLiteral("P_HX_IN")}}
+        }}
+    }, trusted);
+    QVERIFY(!badPort.value(QStringLiteral("ok")).toBool());
+
+    AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(2, {tmp.path()}, false);
+    const QJsonObject outside = svc.executeTool(QStringLiteral("route_3d_connections"), QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("/etc/outside_twin.json")},
+        {QStringLiteral("connections"), QJsonArray{}}
+    }, chatCtx);
+    QVERIFY(!outside.value(QStringLiteral("ok")).toBool());
 }
 
 QTEST_MAIN(tst_AiTwin)

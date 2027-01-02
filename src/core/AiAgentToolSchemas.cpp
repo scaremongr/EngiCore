@@ -1806,6 +1806,47 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {"file_path", "owner_scope", "patch_ops"}));
 
     tools.append(makeToolDef(
+        "route_3d_connections",
+        "Deterministic domain-neutral 3D orthogonal router between ports[] avoiding obstacles with clearances, priority corridors, min bend radius, optional downward slope, and auto-generated interface_requests[] on barrier crossings.",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Path to project_twin.json.")},
+            {"folder_path", propString("Optional folder containing project_twin.json.")},
+            {"owner_scope", propString("Caller hierarchical scope (e.g. 'mep/vk', 'routing/skid').")},
+            {"allow_barrier_penetration", propBool("Allow crossing penetrable barriers and emit opening interface_requests[] (default true).")},
+            {"write_to_twin", propBool("Persist routed routes_3d[] and interface_requests[] atomically to project_twin.json (default true).")},
+            {"corridors", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"id", itemStr()},
+                    {"min_mm", propArray("Min corner [x,y,z] mm.")},
+                    {"max_mm", propArray("Max corner [x,y,z] mm.")},
+                    {"cost_multiplier", propNumber("Cost factor < 1.0 (default 0.45).")}
+                })},
+                {"description", "Optional priority routing corridors."}
+            }},
+            {"connections", QJsonObject{
+                {"type", "array"},
+                {"items", propObjectItems(QJsonObject{
+                    {"id", itemStr()},
+                    {"from_port_id", itemStr()},
+                    {"to_port_id", itemStr()},
+                    {"system", itemStr()},
+                    {"medium", itemStr()},
+                    {"kind", itemStr()},
+                    {"diameter_mm", propNumber("Round diameter mm.")},
+                    {"width_mm", propNumber("Rect width mm.")},
+                    {"height_mm", propNumber("Rect height mm.")},
+                    {"clearance_mm", propNumber("Minimum clearance mm (default 25).")},
+                    {"min_bend_radius_mm", propNumber("Minimum bend radius mm.")},
+                    {"slope_pct", propNumber("Optional downward gravity slope %.")}
+                })},
+                {"description", "Connections to route between ports[]."}
+            }}
+        },
+        {"file_path", "connections"}));
+
+    tools.append(makeToolDef(
         "diff_project_twin",
         "Compute engineering semantic diff between two Building IR v1 versions (axes_changed, levels_changed, elements_added/removed/modified, derived_deltas for room areas/wall lengths/loads, and topologically ordered stale_artifacts[]).",
         true, "bim",
@@ -2342,6 +2383,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
          QStringLiteral(" Example: {\"output_path\":\"00_Brief/project_twin.json\",\"twin_json\":{\"schema_version\":1,\"domain\":\"aec_building_v1\"}}")},
         {QStringLiteral("apply_twin_patch"),
          QStringLiteral(" Example: {\"file_path\":\"project_twin.json\",\"base_ir_sha256\":\"...\",\"owner_scope\":\"routing/piping_a\",\"patch_ops\":[{\"op\":\"set_field\",\"section\":\"parameters\",\"key\":\"p\",\"value\":1}]}")},
+        {QStringLiteral("route_3d_connections"),
+         QStringLiteral(" Example: {\"file_path\":\"project_twin.json\",\"owner_scope\":\"routing/skid\",\"connections\":[{\"id\":\"R1\",\"from_port_id\":\"P1\",\"to_port_id\":\"P2\",\"diameter_mm\":50,\"clearance_mm\":30}]}")},
         {QStringLiteral("delegate_engineering_task"),
          QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")},
         {QStringLiteral("query_project_graph"),

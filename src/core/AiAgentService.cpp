@@ -15,6 +15,7 @@
 #include "AiEngineeringTools.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiSpatial3dRouter.h"
 #include "engineering/AiStepExchange.h"
 #include "engineering/AiSystemSolvers.h"
 #include "AiExcelProEngine.h"
@@ -335,6 +336,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("build_cad_3d"),
             QStringLiteral("inspect_project_twin"), QStringLiteral("validate_project_twin"),
             QStringLiteral("save_project_twin"), QStringLiteral("apply_twin_patch"),
+            QStringLiteral("route_3d_connections"),
             QStringLiteral("diff_project_twin"), QStringLiteral("check_project_sync"),
             QStringLiteral("build_dwg_from_twin"), QStringLiteral("project_2d_elevations_and_sections"),
             QStringLiteral("build_project_package_from_twin"),
@@ -345,6 +347,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         {QStringLiteral("dwg_edit"), {
             QStringLiteral("build_dwg_drawing"), QStringLiteral("build_dwg_from_twin"),
             QStringLiteral("save_project_twin"), QStringLiteral("apply_twin_patch"),
+            QStringLiteral("route_3d_connections"),
             QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("propagate_project_changes"),
             QStringLiteral("modify_dwg_geometry"),
@@ -1780,6 +1783,130 @@ QJsonObject execApplyTwinPatchTool(const QJsonObject &arguments)
     QJsonObject errOut = repJson;
     errOut.insert(QStringLiteral("ok"), false);
     return errOut;
+}
+
+QJsonObject execRoute3dConnectionsTool(const QJsonObject &arguments)
+{
+    const QString folderPath = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    QString filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    if (filePath.isEmpty() && !folderPath.isEmpty()) {
+        filePath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, false);
+    } else if (!filePath.isEmpty() && QFileInfo(filePath).isRelative() && !folderPath.isEmpty()) {
+        filePath = QDir(folderPath).filePath(filePath);
+    }
+    if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("load_failed")},
+            {QStringLiteral("error"), QStringLiteral("Twin file not found: %1").arg(filePath)}
+        };
+    }
+
+    AiBuildingIr ir;
+    QString loadErr;
+    if (!AiBuildingIr::loadFromFile(filePath, ir, &loadErr)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("load_failed")},
+            {QStringLiteral("error"), loadErr}
+        };
+    }
+
+    const QString ownerScope = arguments.value(QStringLiteral("owner_scope")).toString().trimmed();
+    const bool allowBarriers = arguments.value(QStringLiteral("allow_barrier_penetration")).toBool(true);
+    const bool writeToTwin = arguments.value(QStringLiteral("write_to_twin")).toBool(true);
+
+    QList<AiSpatial3dCorridor> corridors;
+    for (const QJsonValue &cv : arguments.value(QStringLiteral("corridors")).toArray()) {
+        const QJsonObject co = cv.toObject();
+        const QJsonArray lo = co.value(QStringLiteral("min_mm")).toArray();
+        const QJsonArray hi = co.value(QStringLiteral("max_mm")).toArray();
+        if (lo.size() < 3 || hi.size() < 3) continue;
+        AiSpatial3dCorridor cor;
+        cor.id = co.value(QStringLiteral("id")).toString().trimmed();
+        cor.minMm = {lo.at(0).toDouble(), lo.at(1).toDouble(), lo.at(2).toDouble()};
+        cor.maxMm = {hi.at(0).toDouble(), hi.at(1).toDouble(), hi.at(2).toDouble()};
+        cor.costMultiplier = co.value(QStringLiteral("cost_multiplier")).toDouble(0.45);
+        corridors.append(cor);
+    }
+
+    QList<AiSpatial3dConnectionSpec> conns;
+    const QJsonArray connArr = arguments.value(QStringLiteral("connections")).toArray();
+    for (int i = 0; i < connArr.size(); ++i) {
+        const QJsonObject co = connArr.at(i).toObject();
+        AiSpatial3dConnectionSpec spec;
+        spec.id = co.value(QStringLiteral("id")).toString().trimmed();
+        if (spec.id.isEmpty()) spec.id = QStringLiteral("RT_%1").arg(i + 1);
+        spec.fromPortId = co.value(QStringLiteral("from_port_id")).toString().trimmed();
+        spec.toPortId = co.value(QStringLiteral("to_port_id")).toString().trimmed();
+        spec.system = co.value(QStringLiteral("system")).toString().trimmed();
+        spec.medium = co.value(QStringLiteral("medium")).toString().trimmed();
+        spec.kind = co.value(QStringLiteral("kind")).toString(QStringLiteral("pipe")).trimmed().toLower();
+        spec.diameterMm = co.value(QStringLiteral("diameter_mm")).toDouble(0.0);
+        spec.widthMm = co.value(QStringLiteral("width_mm")).toDouble(0.0);
+        spec.heightMm = co.value(QStringLiteral("height_mm")).toDouble(0.0);
+        spec.clearanceMm = co.value(QStringLiteral("clearance_mm")).toDouble(25.0);
+        spec.minBendRadiusMm = co.value(QStringLiteral("min_bend_radius_mm")).toDouble(0.0);
+        spec.slopePct = co.value(QStringLiteral("slope_pct")).toDouble(0.0);
+        spec.allowBarrierPenetration = allowBarriers;
+        spec.callerScope = ownerScope;
+        conns.append(spec);
+    }
+    if (conns.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error_code"), QStringLiteral("invalid_input")},
+            {QStringLiteral("error"), QStringLiteral("connections array must not be empty.")}
+        };
+    }
+
+    const AiSpatial3dRouterReport rep = AiSpatial3dRouter::routeTwinConnections(
+        ir, conns, corridors, allowBarriers, ownerScope);
+    if (!rep.ok) {
+        QJsonObject out = rep.toJson();
+        out.insert(QStringLiteral("ok"), false);
+        return out;
+    }
+
+    QJsonObject resJson = rep.toJson();
+    if (writeToTwin) {
+        AiTwinPatchRequest patch;
+        patch.filePath = filePath;
+        patch.baseIrSha256 = ir.computeModelSha256();
+        patch.ownerScope = ownerScope.isEmpty() ? QStringLiteral("coord") : ownerScope;
+        patch.validateAfter = true;
+        patch.failOnValidationErrors = true;
+        for (const AiTwinRoute3d &rt : rep.routes) {
+            AiTwinPatchOp op;
+            op.op = QStringLiteral("upsert_by_id");
+            op.section = QStringLiteral("routes_3d");
+            op.id = rt.id;
+            op.value = rt.toJson();
+            patch.ops.append(op);
+        }
+        for (const AiInterfaceRequest &irReq : rep.generatedRequests) {
+            AiTwinPatchOp op;
+            op.op = QStringLiteral("upsert_by_id");
+            op.section = QStringLiteral("interface_requests");
+            op.id = irReq.id;
+            op.value = irReq.toJson();
+            patch.ops.append(op);
+        }
+        const AiTwinPatchReport patchRep = AiProjectTwinSync::applyTwinPatch(patch);
+        if (!patchRep.ok) {
+            QJsonObject errObj = patchRep.toJson();
+            errObj.insert(QStringLiteral("ok"), false);
+            return errObj;
+        }
+        resJson.insert(QStringLiteral("new_ir_sha256"), patchRep.newIrSha256);
+        resJson.insert(QStringLiteral("revision"), patchRep.revision);
+        resJson.insert(QStringLiteral("file_path"), patchRep.filePath);
+    }
+
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), resJson}
+    };
 }
 
 QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
@@ -5596,6 +5723,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("validate_project_twin")) return execValidateProjectTwinTool(arguments);
         if (toolName == QLatin1String("save_project_twin")) return execSaveProjectTwinTool(arguments);
         if (toolName == QLatin1String("apply_twin_patch")) return execApplyTwinPatchTool(arguments);
+        if (toolName == QLatin1String("route_3d_connections")) return execRoute3dConnectionsTool(arguments);
         if (toolName == QLatin1String("diff_project_twin")) return execDiffProjectTwinTool(arguments);
         if (toolName == QLatin1String("check_project_sync")) return execCheckProjectSyncTool(arguments);
         if (toolName == QLatin1String("plan_project_team")) return buildProjectTeamPlanJson(arguments);

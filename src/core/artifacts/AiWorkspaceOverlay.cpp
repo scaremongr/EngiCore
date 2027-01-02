@@ -45,6 +45,7 @@ bool isInPlaceCapableEditTool(const QString &toolName)
         QStringLiteral("write_workspace_file"),
         QStringLiteral("save_project_twin"),
         QStringLiteral("apply_twin_patch"),
+        QStringLiteral("route_3d_connections"),
         QStringLiteral("manage_dwg_layer_state"),
         QStringLiteral("manage_dwg_tables")
     };
@@ -766,6 +767,7 @@ bool AiWorkspaceOverlay::isWriteToolByPolicy(const QString &toolName, const QJso
     if (toolName == QLatin1String("write_workspace_file") ||
         toolName == QLatin1String("save_project_twin") ||
         toolName == QLatin1String("apply_twin_patch") ||
+        toolName == QLatin1String("route_3d_connections") ||
         toolName == QLatin1String("build_dwg_drawing") ||
         toolName == QLatin1String("build_dwg_from_twin") ||
         toolName == QLatin1String("project_2d_elevations_and_sections") ||

@@ -232,6 +232,7 @@ QString AiTranscriptRenderer::friendlyToolName(const QString &name)
         {"extract_twin_from_dwg", "Извлечение цифрового двойника из DWG"},
         {"propagate_project_changes", "Каскадное обновление проекта (Project Twin)"},
         {"apply_twin_patch", "Точечный патч модели проекта (owner_scope)"},
+        {"route_3d_connections", "3D-трассировка связей с обходом препятствий"},
         {"modify_dwg_geometry", "Геометрическая правка чертежа DWG"},
         {"extract_dwg_spec_data", "Извлечение спецификации из DWG"},
         {"inspect_dwg", "Анализ структуры чертежа DWG"},

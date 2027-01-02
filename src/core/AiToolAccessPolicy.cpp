@@ -399,6 +399,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("validate_project_twin", "bim", E::ReadInput, false, true, "Validate Building IR v1 project_twin.json against all 6 rules");
         list << makeDesc("save_project_twin", "bim", E::ReadInput, false, false, "Author, validate, update, or stamp Building IR v1 project_twin.json (or inspect schema via get_schema=true)");
         list << makeDesc("apply_twin_patch", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Atomically patch project_twin.json with owner_scope and base_ir_sha256 check");
+        list << makeDesc("route_3d_connections", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Route orthogonal 3D connections between ports[] avoiding obstacles with clearances, corridors, slope, and auto interface_requests[]");
         list << makeDesc("diff_project_twin", "bim", E::ReadInput, false, true, "Compute semantic diff and stale artifacts between two project_twin.json versions");
         list << makeDesc("check_project_sync", "bim", E::ReadInput, false, true, "Check deliverable SHA-256 sync state against project_twin.json");
         list << makeDesc("build_dwg_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Project validated project_twin.json deterministically to 2D DWG via Layer 1/2 engine");
