@@ -1667,6 +1667,142 @@ void tst_AiCore::testW1DeliveryCoreAndEvalTruthfulness()
         QVERIFY2(twinLedger.hasAnyStale(), "Real model change in project_twin.json MUST mark derived Album.pdf stale");
     }
 
+    // 5c. AiToolLoopGuard must reset repeat signature when underlying project_twin.json or DWG changes on disk
+    {
+        AiToolLoopGuard lg;
+        const QString lgTwin = tmp.filePath(QStringLiteral("lg_project_twin.json"));
+        auto writeText = [](const QString &fp, const QByteArray &data) {
+            QFile f(fp);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            return f.write(data) == data.size();
+        };
+        QVERIFY(writeText(lgTwin, QByteArray("{\"version\":1}")));
+        const QJsonObject pkgArgs{{QStringLiteral("twin_path"), lgTwin}};
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("build_project_package_from_twin"), pkgArgs).action,
+                 AiLoopGuardAction::Allow);
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("build_project_package_from_twin"), pkgArgs).action,
+                 AiLoopGuardAction::WarnRepeat);
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("build_project_package_from_twin"), pkgArgs).action,
+                 AiLoopGuardAction::BlockLoop);
+        // Modifying project_twin.json allows rebuilding with the same args
+        QVERIFY(writeText(lgTwin, QByteArray("{\"version\":2}")));
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("build_project_package_from_twin"), pkgArgs).action,
+                 AiLoopGuardAction::Allow);
+        QVERIFY(writeText(lgTwin, QByteArray("{\"version\":3}")));
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("build_project_package_from_twin"), pkgArgs).action,
+                 AiLoopGuardAction::Allow);
+
+        const QString lgDwg = tmp.filePath(QStringLiteral("lg_audit.dwg"));
+        QVERIFY(writeText(lgDwg, QByteArray("DWG_REV_1")));
+        const QJsonObject auditArgs{{QStringLiteral("file_path"), lgDwg}};
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("audit_dwg"), auditArgs).action, AiLoopGuardAction::Allow);
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("audit_dwg"), auditArgs).action, AiLoopGuardAction::WarnRepeat);
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("audit_dwg"), auditArgs).action, AiLoopGuardAction::BlockLoop);
+        QVERIFY(writeText(lgDwg, QByteArray("DWG_REV_2")));
+        QCOMPARE(lg.checkBeforeExecute(QStringLiteral("audit_dwg"), auditArgs).action, AiLoopGuardAction::Allow);
+    }
+
+    // 5d. AiEditSelfVerificationGate resolves inspect_pdf_booklet export target to output_diff_pdf / export_dxf_path
+    {
+        const QString rev1 = tmp.filePath(QStringLiteral("rev1.pdf"));
+        const QString diffPdf = tmp.filePath(QStringLiteral("diff_out.pdf"));
+        const QString outDxf = tmp.filePath(QStringLiteral("vec_out.dxf"));
+        auto writeRealPdf = [](const QString &fp, const QString &label) {
+            QPdfWriter pw(fp);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            QPainter painter(&pw);
+            painter.drawRect(50, 50, 400, 300);
+            painter.drawLine(50, 50, 450, 350);
+            painter.drawText(100, 200, label);
+            painter.end();
+        };
+        writeRealPdf(rev1, QStringLiteral("REV1"));
+        writeRealPdf(diffPdf, QStringLiteral("DIFF"));
+        const QString rev1Sha = AiEditSelfVerificationGate::computeFileSha256Hex(rev1);
+        const AiTargetVerificationRecord diffRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("inspect_pdf_booklet"), QStringLiteral("ipb_1"),
+            QJsonObject{{QStringLiteral("file_path"), rev1}, {QStringLiteral("output_diff_pdf"), diffPdf}},
+            QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("file_path"), rev1},
+                {QStringLiteral("diff_summary"), QJsonObject{{QStringLiteral("output_diff_pdf"), diffPdf}}}
+            }}},
+            rev1Sha, false);
+        QCOMPARE(QDir::cleanPath(diffRec.targetKey).toLower(), QDir::cleanPath(diffPdf).toLower());
+        QVERIFY2(diffRec.outcome.passed,
+                 qPrintable(diffRec.outcome.status + QStringLiteral(": ") + diffRec.outcome.failedChecks.join(QLatin1Char(','))));
+
+        const QJsonObject dxfToolArgs{
+            {QStringLiteral("file_path"), rev1},
+            {QStringLiteral("export_dxf_path"), outDxf},
+            {QStringLiteral("export_page"), 1}
+        };
+        const QJsonObject dxfToolRes = AiCadOfficeEngine::inspectPdfBooklet(dxfToolArgs);
+        QVERIFY2(dxfToolRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(dxfToolRes.value(QStringLiteral("error")).toString()));
+        QVERIFY2(!dxfToolRes.value(QStringLiteral("result")).toObject()
+                      .value(QStringLiteral("export_dxf_path")).toString().trimmed().isEmpty(),
+                 "inspectPdfBooklet must emit result.export_dxf_path when DXF is created");
+        const AiTargetVerificationRecord dxfRec = AiEditSelfVerificationGate::assessMutatingToolResult(
+            QStringLiteral("inspect_pdf_booklet"), QStringLiteral("ipb_2"),
+            dxfToolArgs, dxfToolRes, rev1Sha, false);
+        QCOMPARE(QDir::cleanPath(dxfRec.targetKey).toLower(), QDir::cleanPath(outDxf).toLower());
+        QVERIFY2(dxfRec.outcome.passed,
+                 qPrintable(dxfRec.outcome.status + QStringLiteral(": ") + dxfRec.outcome.failedChecks.join(QLatin1Char(','))));
+    }
+
+    // 5e. normalizeToolArguments accepts high-frequency LLM parameter aliases & coercions
+    {
+        const QJsonObject rep1 = AiAgentService::normalizeToolArguments(
+            QStringLiteral("replace_dwg_text"),
+            QJsonObject{{QStringLiteral("file_path"), QStringLiteral("a.dwg")},
+                        {QStringLiteral("find"), QStringLiteral("OLD")},
+                        {QStringLiteral("replace"), QStringLiteral("NEW")}});
+        QCOMPARE(rep1.value(QStringLiteral("replacements")).toObject().value(QStringLiteral("OLD")).toString(),
+                 QStringLiteral("NEW"));
+
+        const QJsonObject rep2 = AiAgentService::normalizeToolArguments(
+            QStringLiteral("replace_dwg_text"),
+            QJsonObject{{QStringLiteral("file_path"), QStringLiteral("a.dwg")},
+                        {QStringLiteral("replacements"), QJsonArray{
+                            QJsonObject{{QStringLiteral("find"), QStringLiteral("X")},
+                                        {QStringLiteral("replace"), QStringLiteral("Y")}}
+                        }}});
+        QCOMPARE(rep2.value(QStringLiteral("replacements")).toObject().value(QStringLiteral("X")).toString(),
+                 QStringLiteral("Y"));
+
+        const QJsonObject diffNorm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("diff_dwg_drawings"),
+            QJsonObject{{QStringLiteral("file_path_a"), QStringLiteral("old.dwg")},
+                        {QStringLiteral("file_path_b"), QStringLiteral("new.dwg")}});
+        QCOMPARE(diffNorm.value(QStringLiteral("file_old")).toString(), QStringLiteral("old.dwg"));
+        QCOMPARE(diffNorm.value(QStringLiteral("file_new")).toString(), QStringLiteral("new.dwg"));
+
+        const QJsonObject syncNorm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("check_project_sync"),
+            QJsonObject{{QStringLiteral("project_root"), QStringLiteral("C:/proj")}});
+        QCOMPARE(syncNorm.value(QStringLiteral("folder_path")).toString(), QStringLiteral("C:/proj"));
+
+        const QJsonObject inspTwinNorm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("inspect_project_twin"),
+            QJsonObject{{QStringLiteral("project_root"), QStringLiteral("C:/proj")}});
+        QCOMPARE(inspTwinNorm.value(QStringLiteral("folder_path")).toString(), QStringLiteral("C:/proj"));
+
+        const QJsonObject mergeNorm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("merge_word_documents"),
+            QJsonObject{{QStringLiteral("files"), QJsonArray{QStringLiteral("a.docx"), QStringLiteral("b.docx")}}});
+        const QJsonArray srcArr = mergeNorm.value(QStringLiteral("sources")).toArray();
+        QCOMPARE(srcArr.size(), 2);
+        QCOMPARE(srcArr.at(0).toObject().value(QStringLiteral("file_path")).toString(), QStringLiteral("a.docx"));
+        QCOMPARE(srcArr.at(1).toObject().value(QStringLiteral("file_path")).toString(), QStringLiteral("b.docx"));
+
+        const QJsonObject mepNorm = AiAgentService::normalizeToolArguments(
+            QStringLiteral("analyze_mep_network"),
+            QJsonObject{{QStringLiteral("file_path"), QStringLiteral("mep.dwg")},
+                        {QStringLiteral("layer"), QStringLiteral("EOM")}});
+        QCOMPARE(mepNorm.value(QStringLiteral("layers")).toArray().size(), 1);
+        QCOMPARE(mepNorm.value(QStringLiteral("layers")).toArray().at(0).toString(), QStringLiteral("EOM"));
+    }
+
     // 6. Informational read-only answer requires zero file overwrite -> Answer
     {
         const QString readShaBefore = AiEditSelfVerificationGate::computeFileSha256Hex(okDocB);
@@ -5537,6 +5673,55 @@ void tst_AiCore::testUserPerspectiveIteration6DarkParityAndInteractiveFlows()
                 AiHostRegistry::setHost(prevHost);
             });
             auditAttachments(QStringLiteral("chat_attachments_dark_480x720"));
+        }
+
+        // Single empty folder audit in wide dark dock (matching real user screenshot scenario)
+        {
+            DarkThemeParityHost darkHost;
+            IAiHostBridge *prevHost = AiHostRegistry::host();
+            AiHostRegistry::setHost(&darkHost);
+            auto hostGuard = qScopeGuard([prevHost]() {
+                AiHostRegistry::setHost(prevHost);
+            });
+
+            QTemporaryDir singleDir;
+            QVERIFY(singleDir.isValid());
+            const QString emptyFolder = singleDir.filePath(QStringLiteral("test2"));
+            QVERIFY(QDir().mkpath(emptyFolder));
+
+            AiAgentService svc;
+            AiChatDockWidget dock(&svc, nullptr);
+            dock.resize(900, 480);
+            dock.show();
+            QTest::qWait(40);
+
+            AiChatSessionPane *pane = dock.activeSessionPane();
+            QVERIFY(pane != nullptr);
+            pane->attachLocalFolders({ emptyFolder });
+            QTest::qWait(60);
+
+            auto *attachBar = pane->findChild<QFrame *>(QStringLiteral("aiAttachBar"));
+            QVERIFY(attachBar != nullptr && attachBar->isVisible());
+            QVERIFY2(attachBar->height() <= 90,
+                     qPrintable(QStringLiteral("Expected compact attachBar <= 90px, got %1px").arg(attachBar->height())));
+
+            auto *twinRow = pane->findChild<QWidget *>(QStringLiteral("aiAttachTwinRowWidget"));
+            QVERIFY(twinRow != nullptr && !twinRow->isVisible());
+
+            auto *clearBtn = pane->findChild<QPushButton *>(QStringLiteral("aiAttachClearBtn"));
+            QVERIFY(clearBtn != nullptr && !clearBtn->isVisible());
+
+            const auto chips = pane->findChildren<QFrame *>(QStringLiteral("aiAttachChip"));
+            QCOMPARE(chips.size(), 1);
+            QVERIFY2(chips.first()->width() < 260,
+                     qPrintable(QStringLiteral("Expected compact chip < 260px, got %1px").arg(chips.first()->width())));
+
+            const QString tag = QStringLiteral("chat_attachments_single_folder_dark_900x480");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+
+            dock.close();
         }
     }
 

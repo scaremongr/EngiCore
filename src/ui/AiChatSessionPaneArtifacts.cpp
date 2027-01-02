@@ -186,7 +186,7 @@ void AiChatSessionPane::attachDocuments(const QList<QPair<int, QString>> &docs, 
 
     if (added > 0 && !startReview) {
         appendSystemNote(tr("К контексту чата прикреплено документов: <b>%1</b> (всего: %2). "
-                            "Можно задать вопрос по ним или нажать «Ревью».")
+                            "Можно задать вопрос по ним или выбрать действие в меню «⚡ Действия ▾».")
                              .arg(added)
                              .arg(mAttachedDocs.size()));
     }
@@ -228,7 +228,7 @@ void AiChatSessionPane::attachLocalFiles(const QStringList &filePaths)
         }
         appendSystemNote(tr("Прикреплено локальных файлов: <b>%1</b> (%2). "
                             "Напишите задачу (например, «создай запись в корреспонденции по этому скану» или «проверь чертёж») "
-                            "или нажмите кнопку «В корресп.» / «Ревью».")
+                            "или нажмите кнопку «В корресп.» или меню «⚡ Действия ▾».")
                              .arg(added)
                              .arg(addedNames.join(", ")));
     }
@@ -299,11 +299,17 @@ void AiChatSessionPane::attachLocalFolders(const QStringList &folderPaths)
                         .arg(QDir::toNativeSeparators(norm)));
             }
         }
+        const bool hasHostDms = AiHostRegistry::hasCustomHost() && AiHostRegistry::host()->hasHostDomainGuide();
+        const QString planHint = hasHostDms
+            ? tr("чтение, выгрузка из базы и сохранение результатов сразу в папку с откатом за ход; в Режиме плана на утверждение ставятся изменения в базе")
+            : (stagesLocalFolderWrites()
+                   ? tr("чтение и сохранение результатов; в Режиме плана изменения сначала собираются на утверждение")
+                   : tr("чтение и сохранение результатов сразу в папку с откатом за ход"));
         appendSystemNote(tr("Прикреплено локальных папок: <b>%1</b> (%2). "
-                            "ИИ-инженер получил безопасный доступ строго внутри указанной папки (чтение и сохранение результатов; в Режиме плана изменения сначала собираются на утверждение). "
+                            "ИИ-инженер получил безопасный доступ строго внутри указанной папки (%3). "
                             "Напишите задачу (например, «переработай документы из папки и загрузи в проект …») или выберите действие в «⚡ Действия ▾».")
                              .arg(added)
-                             .arg(addedDescs.join(QStringLiteral(", "))));
+                             .arg(addedDescs.join(QStringLiteral(", ")), planHint));
     }
 }
 
@@ -322,11 +328,12 @@ void AiChatSessionPane::setAttachBarCollapsed(bool collapsed)
     if (mAttachActionsBtn) {
         mAttachActionsBtn->setVisible(!collapsed);
     }
-    if (mReviewDocsBtn) {
-        mReviewDocsBtn->setVisible(!collapsed);
-    }
     if (mRegisterCorrBtn) {
         mRegisterCorrBtn->setVisible(!collapsed && !mAttachedLocalFiles.isEmpty());
+    }
+    const int totalCount = mAttachedDocs.size() + mAttachedLocalFiles.size() + mAttachedLocalFolders.size();
+    if (mClearAttachBtn) {
+        mClearAttachBtn->setVisible(collapsed || totalCount >= 2);
     }
     updateTwinStatusUi();
     if (mAttachLabel) {
@@ -341,18 +348,14 @@ void AiChatSessionPane::setAttachBarCollapsed(bool collapsed)
                 singleName = QFileInfo(mAttachedLocalFolders.first()).fileName();
             } else if (mAttachedLocalFiles.size() == 1 && mAttachedDocs.isEmpty() && mAttachedLocalFolders.isEmpty()) {
                 singleName = QFileInfo(mAttachedLocalFiles.first()).fileName();
+            } else if (mAttachedDocs.size() == 1 && mAttachedLocalFiles.isEmpty() && mAttachedLocalFolders.isEmpty()) {
+                singleName = mAttachedDocs.first().label;
             }
             mAttachLabel->setText(singleName.isEmpty()
-                                      ? tr("Прикреплено (%1) — нажмите ▸ для просмотра").arg(summary)
-                                      : tr("Прикреплено (%1: «%2») — нажмите ▸ для просмотра").arg(summary, singleName));
-        } else if (labelParts.size() > 1) {
-            mAttachLabel->setText(tr("Прикреплено (%1):").arg(summary));
-        } else if (!mAttachedLocalFolders.isEmpty()) {
-            mAttachLabel->setText(tr("Прикреплённые папки (%1):").arg(mAttachedLocalFolders.size()));
-        } else if (!mAttachedLocalFiles.isEmpty()) {
-            mAttachLabel->setText(tr("Прикреплённые файлы (%1):").arg(mAttachedLocalFiles.size()));
+                                      ? tr("Контекст (%1) — нажмите ▸").arg(summary)
+                                      : tr("Контекст: %1 — нажмите ▸").arg(singleName));
         } else {
-            mAttachLabel->setText(tr("Прикреплённые документы (%1):").arg(mAttachedDocs.size()));
+            mAttachLabel->setText(tr("Контекст · %1").arg(totalCount));
         }
     }
 }
@@ -377,23 +380,8 @@ void AiChatSessionPane::updateAttachmentsBar()
         return;
     }
 
-    QStringList labelParts;
-    if (!mAttachedDocs.isEmpty()) labelParts << tr("БД: %1").arg(mAttachedDocs.size());
-    if (!mAttachedLocalFolders.isEmpty()) labelParts << tr("папок: %1").arg(mAttachedLocalFolders.size());
-    if (!mAttachedLocalFiles.isEmpty()) labelParts << tr("файлов: %1").arg(mAttachedLocalFiles.size());
-    if (labelParts.size() > 1) {
-        mAttachLabel->setText(tr("Прикреплено (%1):").arg(labelParts.join(QStringLiteral(", "))));
-    } else if (!mAttachedLocalFolders.isEmpty()) {
-        mAttachLabel->setText(tr("Прикреплённые папки (%1):").arg(mAttachedLocalFolders.size()));
-    } else if (!mAttachedLocalFiles.isEmpty()) {
-        mAttachLabel->setText(tr("Прикреплённые файлы (%1):").arg(mAttachedLocalFiles.size()));
-    } else {
-        mAttachLabel->setText(tr("Прикреплённые документы (%1):").arg(mAttachedDocs.size()));
-    }
-
     int shownChips = 0;
-    int chipSlot = 0;
-    constexpr int maxTotalChips = 5;
+    constexpr int maxTotalChips = 6;
 
     auto makeChipCapsule = [this](const QString &text,
                                   const QIcon &icon,
@@ -403,17 +391,17 @@ void AiChatSessionPane::updateAttachmentsBar()
         auto *chip = new QFrame(mAttachBar);
         chip->setObjectName(QStringLiteral("aiAttachChip"));
         chip->setFrameShape(QFrame::NoFrame);
-        chip->setFixedHeight(23);
-        chip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        chip->setFixedHeight(24);
+        chip->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
         auto *cl = new QHBoxLayout(chip);
-        cl->setContentsMargins(3, 1, 2, 1);
-        cl->setSpacing(1);
+        cl->setContentsMargins(6, 0, 3, 0);
+        cl->setSpacing(4);
 
         auto *mainBtn = new QToolButton(chip);
         mainBtn->setObjectName(QStringLiteral("aiAttachChipMain"));
         mainBtn->setCursor(Qt::PointingHandCursor);
-        mainBtn->setFixedHeight(20);
-        mainBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        mainBtn->setFixedHeight(22);
+        mainBtn->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         mainBtn->setText(text);
         if (!icon.isNull()) {
             mainBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -427,13 +415,22 @@ void AiChatSessionPane::updateAttachmentsBar()
 
         auto *closeBtn = new QToolButton(chip);
         closeBtn->setObjectName(QStringLiteral("aiAttachChipClose"));
-        AiDialogTheme::applyIconToolButton(closeBtn, AiIcon::Close, isDarkTheme(), true, 17, 9);
+        const bool dark = isDarkTheme();
+        AiDialogTheme::applyIconToolButton(
+            closeBtn,
+            AiIcon::Close,
+            dark,
+            true,
+            16,
+            8,
+            dark ? QColor(QStringLiteral("#94a3b8")) : QColor(QStringLiteral("#64748b")),
+            QColor(QStringLiteral("#ffffff")));
         closeBtn->setToolTip(tr("Открепить"));
         connect(closeBtn, &QToolButton::clicked, this, [onDetach]() {
             if (onDetach) onDetach();
         });
 
-        cl->addWidget(mainBtn, 1);
+        cl->addWidget(mainBtn, 0);
         cl->addWidget(closeBtn, 0);
         return chip;
     };
@@ -441,7 +438,7 @@ void AiChatSessionPane::updateAttachmentsBar()
     for (int i = 0; i < mAttachedDocs.size() && shownChips < maxTotalChips; ++i, ++shownChips) {
         const auto &doc = mAttachedDocs[i];
         QString shortLbl = doc.label;
-        if (shortLbl.size() > 20) shortLbl = shortLbl.left(18) + QStringLiteral("…");
+        if (shortLbl.size() > 24) shortLbl = shortLbl.left(22) + QStringLiteral("…");
         const int pid = doc.plotId;
         const QString fullLbl = doc.label;
         const QString tip = tr("<b>Документ БД #%1:</b> %2<br><span style='color:#60a5fa;'>Нажмите — открыть предпросмотр</span>")
@@ -462,8 +459,7 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mAnnouncedAttachedPlots.remove(pid);
                 updateAttachmentsBar();
             });
-        mAttachChipsLayout->addWidget(chip, chipSlot / 2, chipSlot % 2);
-        ++chipSlot;
+        mAttachChipsLayout->addWidget(chip);
     }
 
     auto fileIconForExt = [](const QString &ext) -> QString {
@@ -476,12 +472,17 @@ void AiChatSessionPane::updateAttachmentsBar()
         return QStringLiteral("📎");
     };
 
+    const bool hasHostDms = AiHostRegistry::hasCustomHost() && AiHostRegistry::host()->hasHostDomainGuide();
+    const QString folderAccessTip = (hasHostDms || !stagesLocalFolderWrites())
+        ? tr("🛡 Рабочая папка: чтение и сохранение файлов с откатом за ход")
+        : tr("🛡 Режим плана: изменения внутри папки собираются на утверждение");
+
     for (int i = 0; i < mAttachedLocalFolders.size() && shownChips < maxTotalChips; ++i, ++shownChips) {
         const QString dirPath = mAttachedLocalFolders[i];
         const QFileInfo dfi(dirPath);
         QString shortName = dfi.fileName();
         if (shortName.isEmpty()) shortName = dirPath;
-        if (shortName.size() > 18) shortName = shortName.left(16) + QStringLiteral("…");
+        if (shortName.size() > 24) shortName = shortName.left(22) + QStringLiteral("…");
 
         const QJsonObject sum = AiAgentService::inspectAttachedFolderSummary(dirPath, 8);
         const int fileCnt = sum.value(QStringLiteral("total_files")).toInt(0);
@@ -497,17 +498,18 @@ void AiChatSessionPane::updateAttachmentsBar()
             : QStringLiteral("<br>🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
         const QString tip = QStringLiteral(
             "<div><b>📁 %1</b> (%2%3 файлов)<br><code>%4</code>%5%6<br>"
-            "<span style='color:#15803d;'>🛡 Доступ ИИ: только чтение и staging внутри папки</span><br>"
+            "<span style='color:#15803d;'>%7</span><br>"
             "<span style='color:#2563eb;'>📂 Нажмите — открыть папку в Проводнике</span></div>")
             .arg(dfi.fileName().toHtmlEscaped())
             .arg(fileCnt)
             .arg(capped ? QStringLiteral("+") : QString())
             .arg(QDir::toNativeSeparators(dirPath).toHtmlEscaped())
             .arg(extParts.isEmpty() ? QString() : QStringLiteral("<br>Состав: %1").arg(extParts.mid(0, 8).join(QStringLiteral(" · ")).toHtmlEscaped()),
-                 twinTipLine);
+                 twinTipLine,
+                 folderAccessTip.toHtmlEscaped());
 
         QFrame *chip = makeChipCapsule(
-            QStringLiteral("📁 %1 (%2%3)").arg(shortName).arg(fileCnt).arg(capped ? QStringLiteral("+") : QString()),
+            QStringLiteral("📁 %1 · %2%3").arg(shortName).arg(fileCnt).arg(capped ? QStringLiteral("+") : QString()),
             QIcon(),
             tip,
             [dirPath]() { QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath)); },
@@ -521,15 +523,14 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mSessionDirty = true;
                 updateAttachmentsBar();
             });
-        mAttachChipsLayout->addWidget(chip, chipSlot / 2, chipSlot % 2);
-        ++chipSlot;
+        mAttachChipsLayout->addWidget(chip);
     }
 
     for (int i = 0; i < mAttachedLocalFiles.size() && shownChips < maxTotalChips; ++i, ++shownChips) {
         const QString fPath = mAttachedLocalFiles[i];
         const QFileInfo fi(fPath);
         QString shortName = fi.fileName();
-        if (shortName.size() > 20) shortName = shortName.left(18) + QStringLiteral("…");
+        if (shortName.size() > 24) shortName = shortName.left(22) + QStringLiteral("…");
         const QString ext = fi.suffix().toLower();
         const bool isImg = (ext == QLatin1String("png") || ext == QLatin1String("jpg") ||
                             ext == QLatin1String("jpeg") || ext == QLatin1String("bmp") ||
@@ -588,8 +589,7 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mAnnouncedAttachedFiles.remove(fPath);
                 updateAttachmentsBar();
             });
-        mAttachChipsLayout->addWidget(chip, chipSlot / 2, chipSlot % 2);
-        ++chipSlot;
+        mAttachChipsLayout->addWidget(chip);
     }
 
     if (totalCount > shownChips) {
@@ -598,6 +598,7 @@ void AiChatSessionPane::updateAttachmentsBar()
         moreBtn->setText(tr("+%1 ещё ▾").arg(totalCount - shownChips));
         moreBtn->setCursor(Qt::PointingHandCursor);
         moreBtn->setPopupMode(QToolButton::InstantPopup);
+        moreBtn->setFixedHeight(24);
         moreBtn->setToolTip(tr("Показать все прикреплённые файлы (%1) для предпросмотра").arg(totalCount));
         auto *moreMenu = new QMenu(moreBtn);
         for (const auto &doc : mAttachedDocs) {
@@ -625,9 +626,13 @@ void AiChatSessionPane::updateAttachmentsBar()
             });
         }
         moreBtn->setMenu(moreMenu);
-        moreBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        mAttachChipsLayout->addWidget(moreBtn, chipSlot / 2, chipSlot % 2);
-        ++chipSlot;
+        moreBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        mAttachChipsLayout->addWidget(moreBtn);
+    }
+
+    mAttachChipsLayout->activate();
+    if (QWidget *chipsHost = mAttachChipsLayout->parentWidget()) {
+        chipsHost->updateGeometry();
     }
 
     // Pre-send smart attachment diagnostics (OCR/Vision warning & large batch tip)
@@ -740,6 +745,12 @@ void AiChatSessionPane::rebuildAttachActionsMenu()
 
     const int totalCount = mAttachedDocs.size() + mAttachedLocalFiles.size() + mAttachedLocalFolders.size();
     if (totalCount == 0) return;
+
+    mAttachActionsMenu->addAction(
+        tr("🔍 Инженерное ревью вложений"),
+        this,
+        &AiChatSessionPane::onReviewAttachedDocsClicked);
+    mAttachActionsMenu->addSeparator();
 
     if (!mAttachedLocalFolders.isEmpty()) {
         mAttachActionsMenu->addAction(

@@ -2182,6 +2182,52 @@ namespace AiDwgCore
             }
         }
 
+        internal static RgbColor ResolveLayerColor(Layer effectiveLayer, RgbColor? colorOverride, ICanvas2D canvas)
+        {
+            if (colorOverride.HasValue)
+                return colorOverride.Value;
+            bool dark = canvas is SkiaCanvas raster && raster.HasDarkBackground;
+            if (_monochromePlotActive)
+                return dark ? RgbColor.White : new RgbColor(18, 20, 24);
+            ACadSharp.Color c = effectiveLayer?.Color ?? new ACadSharp.Color(7);
+            if (c.IsTrueColor)
+            {
+                if (dark && c.R < 30 && c.G < 30 && c.B < 30) return RgbColor.White;
+                if (!dark && c.R > 225 && c.G > 225 && c.B > 225) return new RgbColor(28, 30, 36);
+                return new RgbColor(c.R, c.G, c.B);
+            }
+            if (dark && c.Index == 7) return RgbColor.White;
+            RgbColor res;
+            if (c.Index >= 10 && c.Index <= 255)
+            {
+                var rgb = ACadSharp.Color.GetIndexRGB((byte)c.Index);
+                res = (canvas != null && !dark && rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+                    ? new RgbColor(28, 30, 36)
+                    : new RgbColor(rgb[0], rgb[1], rgb[2]);
+            }
+            else
+            {
+                switch (c.Index)
+                {
+                    case 1: res = new RgbColor(195, 28, 28); break;
+                    case 2: res = new RgbColor(165, 112, 0); break;
+                    case 3: res = new RgbColor(18, 130, 48); break;
+                    case 4: res = new RgbColor(0, 128, 152); break;
+                    case 5: res = new RgbColor(24, 68, 185); break;
+                    case 6: res = new RgbColor(152, 32, 142); break;
+                    case 8: res = new RgbColor(108, 114, 124); break;
+                    case 9: res = new RgbColor(148, 154, 164); break;
+                    default: res = new RgbColor(24, 27, 33); break;
+                }
+            }
+            if (_activePlotStyle != null && _activePlotStyle.Kind != "stb" && c.Index >= 1 && c.Index <= 255 &&
+                _activePlotStyle.TryResolvePen(c.Index, res, out var penColor, out _))
+            {
+                res = penColor;
+            }
+            return res;
+        }
+
         private static bool TryExtractViewportClipPolygon(Entity boundary, double tolerance, out List<XY> poly, out Box2D polyBounds)
         {
             poly = null;
@@ -2965,7 +3011,9 @@ namespace AiDwgCore
                 }
                 if (MTextRichRenderer.NeedsRichRenderer(effMt))
                 {
-                    MTextRichRenderer.DrawRichMText(effMt, null, canvas, xf, col, _monochromePlotActive, viewFilter, ref drawn);
+                    var mtLayerCol = ResolveLayerColor(effLayer, forcedColor, canvas);
+                    if (colorFade > 0.01) mtLayerCol = ApplyWhiteFade(mtLayerCol, colorFade);
+                    MTextRichRenderer.DrawRichMText(effMt, null, canvas, xf, col, _monochromePlotActive, viewFilter, ref drawn, null, 0.0, mtLayerCol);
                     return;
                 }
                 string plain = fieldChanged ? DwgHelpers.CleanMText(fieldVal) : DwgHelpers.GetMTextPlain(effMt);
@@ -3174,7 +3222,9 @@ namespace AiDwgCore
                             double? attWfHint = att.WidthFactor > 0.05 ? att.WidthFactor : (double?)null;
                             if (MTextRichRenderer.NeedsRichRenderer(amt))
                             {
-                                MTextRichRenderer.DrawRichMText(amt, att.Style, canvas, xf, attCol, _monochromePlotActive, viewFilter, ref drawn, attWfHint);
+                                var attLayerCol = attHighlighted ? attCol : ResolveLayerColor(attLayer, forcedColor, canvas);
+                                if (!attHighlighted && colorFade > 0.01) attLayerCol = ApplyWhiteFade(attLayerCol, colorFade);
+                                MTextRichRenderer.DrawRichMText(amt, att.Style, canvas, xf, attCol, _monochromePlotActive, viewFilter, ref drawn, attWfHint, 0.0, attLayerCol);
                                 continue;
                             }
                             TextMetrics.ExtractMTextFormatting(
@@ -4220,7 +4270,9 @@ namespace AiDwgCore
 
                 if (MTextRichRenderer.NeedsRichRenderer(fakeMt) || evaluated.IndexOf("\\P", StringComparison.Ordinal) >= 0)
                 {
-                    MTextRichRenderer.DrawRichMText(fakeMt, null, canvas, xf, txtCol, _monochromePlotActive, viewFilter, ref drawn);
+                    var mlLayerCol = ResolveLayerColor(effLayer, forcedColor, canvas);
+                    if (colorFade > 0.01) mlLayerCol = ApplyWhiteFade(mlLayerCol, colorFade);
+                    MTextRichRenderer.DrawRichMText(fakeMt, null, canvas, xf, txtCol, _monochromePlotActive, viewFilter, ref drawn, null, 0.0, mlLayerCol);
                 }
                 else
                 {
@@ -4923,7 +4975,8 @@ namespace AiDwgCore
                         fakeMt.Style = cellTs;
                     if (MTextRichRenderer.NeedsRichRenderer(fakeMt))
                     {
-                        MTextRichRenderer.DrawRichMText(fakeMt, cellTs, canvas, tblXf, txtCol, _monochromePlotActive, viewFilter, ref drawn, null, availH);
+                        var tblLayerCol = ResolveLayerColor(effLayer, forcedColor, canvas);
+                        MTextRichRenderer.DrawRichMText(fakeMt, cellTs, canvas, tblXf, txtCol, _monochromePlotActive, viewFilter, ref drawn, null, availH, tblLayerCol);
                         continue;
                     }
 

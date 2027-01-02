@@ -97,7 +97,9 @@ QStringList knownWriteFields()
         QStringLiteral("output_bcf_path"),
         QStringLiteral("output_xlsx_path"),
         QStringLiteral("export_dxf_path"),
-        QStringLiteral("output_diff_pdf")
+        QStringLiteral("output_diff_pdf"),
+        QStringLiteral("target_path"),
+        QStringLiteral("output_dir")
     };
 }
 
@@ -673,7 +675,19 @@ bool AiWorkspaceOverlay::rewriteArgsForExecution(const QString &toolName,
         if (!resolveLogicalPathInsideWorkspace(rawOut, &logicalCanon, errOut)) {
             return false;
         }
-        const QString cand = allocateSandboxCandidate(logicalCanon, wk);
+        const bool isDirExtraction =
+            (toolName == QLatin1String("extract_plot_add_file")) &&
+            (rawArgs.value(QStringLiteral("extract_all")).toBool(false) ||
+             QFileInfo(logicalCanon).isDir() ||
+             wk == QLatin1String("output_dir"));
+        QString cand;
+        if (isDirExtraction) {
+            cand = QDir(mSandboxRoot).filePath(
+                QStringLiteral("addfiles_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(12)));
+            QDir().mkpath(cand);
+        } else {
+            cand = allocateSandboxCandidate(logicalCanon, wk);
+        }
         planOut.rewrittenArgs.insert(wk, cand);
         planOut.outputFieldToLogicalAndSandbox.insert(wk, {logicalCanon, cand});
         if (planOut.primaryLogicalTarget.isEmpty()) {
@@ -814,6 +828,15 @@ bool AiWorkspaceOverlay::isWriteToolByPolicy(const QString &toolName, const QJso
         const QString mode = args.value(QStringLiteral("mode")).toString(QStringLiteral("inspect")).trimmed().toLower();
         return (!mode.isEmpty() && mode != QLatin1String("inspect") && mode != QLatin1String("capabilities")) ||
                !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    }
+    if (toolName == QLatin1String("export_plot_file")) {
+        return !args.value(QStringLiteral("target_path")).toString().trimmed().isEmpty() ||
+               !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    }
+    if (toolName == QLatin1String("extract_plot_add_file")) {
+        return !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty() ||
+               !args.value(QStringLiteral("output_dir")).toString().trimmed().isEmpty() ||
+               !args.value(QStringLiteral("target_path")).toString().trimmed().isEmpty();
     }
     return false;
 }

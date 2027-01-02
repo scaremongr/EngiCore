@@ -998,50 +998,62 @@ void AiChatSessionPane::applyThemeAndFont()
         const int barFontPt = qMax(7, qMin(8, mChatFontPointSize - 1));
         if (dark) {
             mAttachBar->setStyleSheet(QString(
-                "QFrame#aiAttachBar { background-color: #1c2a38; border: 1px solid #3b82f6; border-radius: 6px; }"
-                "QFrame#aiAttachBar QLabel { border: none; background: transparent; color: #bfdbfe; font-size: %1pt; padding: 0px; }"
-                "QFrame#aiAttachBar QPushButton { font-size: %1pt; padding: 1px 7px; min-width: 0px; min-height: 19px; max-height: 21px; "
-                "  background-color: #263b52; color: #e2e8f0; border: 1px solid #4b6b8f; border-radius: 4px; }"
-                "QFrame#aiAttachBar QPushButton:hover { background-color: #314d6b; border-color: #60a5fa; color: #ffffff; }"
-                "QFrame#aiAttachBar QFrame#aiAttachChip { background-color: #223347; border: 1px solid #3b5978; border-radius: 5px; }"
-                "QFrame#aiAttachBar QFrame#aiAttachChip:hover { background-color: #294059; border-color: #60a5fa; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachChipMain { font-size: %1pt; padding: 0px 4px; min-width: 0px; "
+                "QFrame#aiAttachBar { background-color: #161d27; border: 1px solid #2b3646; border-radius: 7px; }"
+                "QFrame#aiAttachBar QLabel { border: none; background: transparent; color: #94a3b8; font-size: %1pt; padding: 0px; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachCollapseBtn { background: transparent; color: #94a3b8; border: none; border-radius: 4px; padding: 0px; font-size: 9pt; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachCollapseBtn:hover { background-color: #232f3f; color: #e2e8f0; }"
+                "QFrame#aiAttachBar QPushButton { font-size: %1pt; padding: 1px 8px; min-width: 0px; min-height: 20px; max-height: 22px; "
+                "  background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155; border-radius: 5px; }"
+                "QFrame#aiAttachBar QPushButton:hover { background-color: #273549; border-color: #475569; color: #f8fafc; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachActionsBtn { padding: 1px 18px 1px 8px; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachActionsBtn::menu-indicator { subcontrol-origin: border; subcontrol-position: right center; right: 5px; width: 8px; height: 8px; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachClearBtn { background-color: transparent; color: #94a3b8; border: 1px solid transparent; padding: 1px 6px; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachClearBtn:hover { background-color: #2c1a20; border-color: #7f1d1d; color: #fca5a5; }"
+                "QFrame#aiAttachBar QFrame#aiAttachChip { background-color: #1e293b; border: 1px solid #334155; border-radius: 6px; }"
+                "QFrame#aiAttachBar QFrame#aiAttachChip:hover { background-color: #263549; border-color: #60a5fa; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachChipMain { font-size: %1pt; padding: 0px 2px; min-width: 0px; "
                 "  background: transparent; color: #e2e8f0; border: none; border-radius: 4px; }"
                 "QFrame#aiAttachBar QToolButton#aiAttachChipMain:hover { color: #ffffff; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachChipClose { font-size: 9.5pt; font-weight: bold; padding: 0px; "
-                "  background: transparent; color: #94a3b8; border: none; border-radius: 3px; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachChipClose { font-size: 9pt; font-weight: bold; padding: 0px; "
+                "  background: transparent; color: #94a3b8; border: none; border-radius: 4px; }"
                 "QFrame#aiAttachBar QToolButton#aiAttachChipClose:hover { background-color: #dc2626; color: #ffffff; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn { font-size: %1pt; padding: 1px 6px; min-width: 0px; min-height: 20px; max-height: 22px; "
-                "  background-color: #233447; color: #93c5fd; border: 1px solid #3b82f6; border-radius: 5px; font-weight: bold; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #2d4663; color: #ffffff; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn { font-size: %1pt; padding: 1px 8px; min-width: 0px; min-height: 22px; max-height: 24px; "
+                "  background-color: #1e293b; color: #93c5fd; border: 1px solid #334155; border-radius: 6px; font-weight: 600; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #263549; border-color: #60a5fa; color: #ffffff; }"
                 "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"ok\"] { background-color: #143322; color: #86efac; border-color: #16a34a; font-weight: 600; }"
                 "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"warn\"] { background-color: #3b2810; color: #fcd34d; border-color: #d97706; font-weight: 600; }"
                 "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"err\"] { background-color: #3b171b; color: #fca5a5; border-color: #dc2626; font-weight: 600; }")
                 .arg(barFontPt));
-            mAttachLabel->setStyleSheet(QString("border: none; background: transparent; color: #bfdbfe; font-weight: bold; font-size: %1pt;").arg(barFontPt));
+            mAttachLabel->setStyleSheet(QString("border: none; background: transparent; color: #94a3b8; font-weight: 600; font-size: %1pt;").arg(barFontPt));
         } else {
             mAttachBar->setStyleSheet(QString(
-                "QFrame#aiAttachBar { background-color: #eff6ff; border: 1px solid #93c5fd; border-radius: 6px; }"
-                "QFrame#aiAttachBar QLabel { border: none; background: transparent; color: #1e40af; font-size: %1pt; padding: 0px; }"
-                "QFrame#aiAttachBar QPushButton { font-size: %1pt; padding: 1px 7px; min-width: 0px; min-height: 19px; max-height: 21px; "
-                "  background-color: #ffffff; color: #1d4ed8; border: 1px solid #93c5fd; border-radius: 4px; }"
-                "QFrame#aiAttachBar QPushButton:hover { background-color: #dbeafe; border-color: #2563eb; }"
-                "QFrame#aiAttachBar QFrame#aiAttachChip { background-color: #ffffff; border: 1px solid #93c5fd; border-radius: 5px; }"
-                "QFrame#aiAttachBar QFrame#aiAttachChip:hover { background-color: #dbeafe; border-color: #2563eb; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachChipMain { font-size: %1pt; padding: 0px 4px; min-width: 0px; "
+                "QFrame#aiAttachBar { background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; }"
+                "QFrame#aiAttachBar QLabel { border: none; background: transparent; color: #475569; font-size: %1pt; padding: 0px; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachCollapseBtn { background: transparent; color: #64748b; border: none; border-radius: 4px; padding: 0px; font-size: 9pt; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachCollapseBtn:hover { background-color: #e2e8f0; color: #0f172a; }"
+                "QFrame#aiAttachBar QPushButton { font-size: %1pt; padding: 1px 8px; min-width: 0px; min-height: 20px; max-height: 22px; "
+                "  background-color: #ffffff; color: #334155; border: 1px solid #cbd5e1; border-radius: 5px; }"
+                "QFrame#aiAttachBar QPushButton:hover { background-color: #f1f5f9; border-color: #94a3b8; color: #0f172a; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachActionsBtn { padding: 1px 18px 1px 8px; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachActionsBtn::menu-indicator { subcontrol-origin: border; subcontrol-position: right center; right: 5px; width: 8px; height: 8px; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachClearBtn { background-color: transparent; color: #64748b; border: 1px solid transparent; padding: 1px 6px; }"
+                "QFrame#aiAttachBar QPushButton#aiAttachClearBtn:hover { background-color: #fef2f2; border-color: #fca5a5; color: #b91c1c; }"
+                "QFrame#aiAttachBar QFrame#aiAttachChip { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; }"
+                "QFrame#aiAttachBar QFrame#aiAttachChip:hover { background-color: #eff6ff; border-color: #60a5fa; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachChipMain { font-size: %1pt; padding: 0px 2px; min-width: 0px; "
                 "  background: transparent; color: #1e293b; border: none; border-radius: 4px; }"
                 "QFrame#aiAttachBar QToolButton#aiAttachChipMain:hover { color: #1d4ed8; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachChipClose { font-size: 9.5pt; font-weight: bold; padding: 0px; "
-                "  background: transparent; color: #64748b; border: none; border-radius: 3px; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachChipClose { font-size: 9pt; font-weight: bold; padding: 0px; "
+                "  background: transparent; color: #64748b; border: none; border-radius: 4px; }"
                 "QFrame#aiAttachBar QToolButton#aiAttachChipClose:hover { background-color: #dc2626; color: #ffffff; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn { font-size: %1pt; padding: 1px 6px; min-width: 0px; min-height: 20px; max-height: 22px; "
-                "  background-color: #ffffff; color: #1d4ed8; border: 1px solid #60a5fa; border-radius: 5px; font-weight: bold; }"
-                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #dbeafe; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn { font-size: %1pt; padding: 1px 8px; min-width: 0px; min-height: 22px; max-height: 24px; "
+                "  background-color: #ffffff; color: #1d4ed8; border: 1px solid #cbd5e1; border-radius: 6px; font-weight: 600; }"
+                "QFrame#aiAttachBar QToolButton#aiAttachMoreBtn:hover { background-color: #eff6ff; border-color: #60a5fa; }"
                 "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"ok\"] { background-color: #dcfce7; color: #15803d; border-color: #4ade80; font-weight: 600; }"
                 "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"warn\"] { background-color: #fef3c7; color: #92400e; border-color: #f59e0b; font-weight: 600; }"
                 "QFrame#aiAttachBar QPushButton#aiAttachTwinStatusBtn[twinState=\"err\"] { background-color: #fee2e2; color: #b91c1c; border-color: #ef4444; font-weight: 600; }")
                 .arg(barFontPt));
-            mAttachLabel->setStyleSheet(QString("border: none; background: transparent; color: #1e40af; font-weight: bold; font-size: %1pt;").arg(barFontPt));
+            mAttachLabel->setStyleSheet(QString("border: none; background: transparent; color: #475569; font-weight: 600; font-size: %1pt;").arg(barFontPt));
         }
     }
 
@@ -1178,23 +1190,25 @@ void AiChatSessionPane::setupUi()
     mAttachBar->setObjectName("aiAttachBar");
     mAttachBar->setFrameShape(QFrame::NoFrame);
     auto *attachOuter = new QVBoxLayout(mAttachBar);
-    attachOuter->setContentsMargins(5, 3, 5, 3);
-    attachOuter->setSpacing(2);
+    attachOuter->setContentsMargins(8, 5, 8, 6);
+    attachOuter->setSpacing(5);
 
     auto *attachHeaderRow = new QHBoxLayout();
-    attachHeaderRow->setSpacing(3);
+    attachHeaderRow->setContentsMargins(0, 0, 0, 0);
+    attachHeaderRow->setSpacing(5);
     mAttachCollapseBtn = new QToolButton(mAttachBar);
     mAttachCollapseBtn->setObjectName(QStringLiteral("aiAttachCollapseBtn"));
     mAttachCollapseBtn->setAutoRaise(true);
     mAttachCollapseBtn->setCursor(Qt::PointingHandCursor);
-    mAttachCollapseBtn->setFixedSize(20, 20);
+    mAttachCollapseBtn->setFixedSize(18, 18);
     mAttachCollapseBtn->setText(QStringLiteral("▾"));
-    mAttachCollapseBtn->setToolTip(tr("Свернуть или развернуть панель прикреплённых файлов и папок"));
+    mAttachCollapseBtn->setToolTip(tr("Свернуть или развернуть панель прикреплённого контекста"));
     connect(mAttachCollapseBtn, &QToolButton::clicked, this, [this]() {
         setAttachBarCollapsed(!mAttachBarCollapsed);
     });
-    mAttachLabel = new QLabel(tr("Прикреплённые документы:"), mAttachBar);
+    mAttachLabel = new QLabel(tr("Контекст:"), mAttachBar);
     mAttachLabel->setMinimumWidth(40); // in a narrow window the text gives way, not the buttons
+
     mTwinStatusBtn = new QPushButton(mAttachBar);
     mTwinStatusBtn->setObjectName(QStringLiteral("aiAttachTwinStatusBtn"));
     mTwinStatusBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -1210,7 +1224,7 @@ void AiChatSessionPane::setupUi()
     mTwinCheckSyncBtn->setVisible(false);
     connect(mTwinCheckSyncBtn, &QPushButton::clicked, this, [this]() { checkAttachedFolderTwinSync(true); });
 
-    mTwinProjectTeamBtn = new QPushButton(tr("👥 Проектная команда"), mAttachBar);
+    mTwinProjectTeamBtn = new QPushButton(tr("👥 Команда"), mAttachBar);
     mTwinProjectTeamBtn->setObjectName(QStringLiteral("aiAttachProjectTeamBtn"));
     mTwinProjectTeamBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     mTwinProjectTeamBtn->setCursor(Qt::PointingHandCursor);
@@ -1218,63 +1232,62 @@ void AiChatSessionPane::setupUi()
     mTwinProjectTeamBtn->setVisible(false);
     connect(mTwinProjectTeamBtn, &QPushButton::clicked, this, [this]() { runProjectTeamSession(); });
 
+    mRegisterCorrBtn = new QPushButton(tr("В корресп."), mAttachBar);
+    mRegisterCorrBtn->setObjectName(QStringLiteral("aiAttachRegisterCorrBtn"));
+    mRegisterCorrBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mRegisterCorrBtn->setCursor(Qt::PointingHandCursor);
+    mRegisterCorrBtn->setToolTip(tr("Распознать прикреплённый скан/файл и создать запись в корреспонденции"));
+    mRegisterCorrBtn->setVisible(false);
+
     mAttachActionsBtn = new QPushButton(tr("⚡ Действия"), mAttachBar);
+    mAttachActionsBtn->setObjectName(QStringLiteral("aiAttachActionsBtn"));
     mAttachActionsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    mAttachActionsBtn->setToolTip(tr("Пакетные инженерные операции над всеми прикреплёнными документами/файлами"));
+    mAttachActionsBtn->setCursor(Qt::PointingHandCursor);
+    mAttachActionsBtn->setToolTip(tr("Инженерное ревью и пакетные операции над прикреплённым контекстом"));
     mAttachActionsMenu = new QMenu(mAttachActionsBtn);
     connect(mAttachActionsMenu, &QMenu::aboutToShow, this, &AiChatSessionPane::rebuildAttachActionsMenu);
     mAttachActionsBtn->setMenu(mAttachActionsMenu);
-    mRegisterCorrBtn = new QPushButton(tr("В корресп."), mAttachBar);
-    mRegisterCorrBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    mRegisterCorrBtn->setToolTip(tr("Распознать прикреплённый скан/файл и создать запись в корреспонденции"));
-    mRegisterCorrBtn->setVisible(false);
-    mReviewDocsBtn = new QPushButton(tr("Ревью"), mAttachBar);
-    mReviewDocsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    mReviewDocsBtn->setToolTip(tr("Запустить инженерное ревью прикреплённых документов и файлов"));
-    auto *clearDocsBtn = new QPushButton(tr("Сброс"), mAttachBar);
-    clearDocsBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+
+    mClearAttachBtn = new QPushButton(tr("Очистить"), mAttachBar);
+    mClearAttachBtn->setObjectName(QStringLiteral("aiAttachClearBtn"));
+    mClearAttachBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mClearAttachBtn->setCursor(Qt::PointingHandCursor);
+    mClearAttachBtn->setToolTip(tr("Открепить все файлы, папки и документы"));
+
     connect(mRegisterCorrBtn, &QPushButton::clicked, this, &AiChatSessionPane::onRegisterScanInCorrespondenceClicked);
-    connect(mReviewDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onReviewAttachedDocsClicked);
-    connect(clearDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onClearAttachedDocsClicked);
+    connect(mClearAttachBtn, &QPushButton::clicked, this, &AiChatSessionPane::onClearAttachedDocsClicked);
+
     attachHeaderRow->addWidget(mAttachCollapseBtn, 0);
     attachHeaderRow->addWidget(mAttachLabel, 1);
-    attachHeaderRow->addWidget(clearDocsBtn, 0);
+    attachHeaderRow->addWidget(mRegisterCorrBtn, 0);
+    attachHeaderRow->addWidget(mAttachActionsBtn, 0);
+    attachHeaderRow->addWidget(mClearAttachBtn, 0);
     attachOuter->addLayout(attachHeaderRow);
 
     mAttachBodyWidget = new QWidget(mAttachBar);
     mAttachBodyWidget->setObjectName(QStringLiteral("aiAttachBodyWidget"));
     auto *attachBodyLayout = new QVBoxLayout(mAttachBodyWidget);
     attachBodyLayout->setContentsMargins(0, 0, 0, 0);
-    attachBodyLayout->setSpacing(3);
+    attachBodyLayout->setSpacing(5);
 
-    auto *attachActionsRow = new QHBoxLayout();
-    attachActionsRow->setContentsMargins(0, 0, 0, 0);
-    attachActionsRow->setSpacing(4);
-    attachActionsRow->addWidget(mAttachActionsBtn, 0);
-    attachActionsRow->addWidget(mRegisterCorrBtn, 0);
-    attachActionsRow->addWidget(mReviewDocsBtn, 0);
-    attachActionsRow->addStretch(1);
-    attachBodyLayout->addLayout(attachActionsRow);
+    auto *chipsHost = new QWidget(mAttachBodyWidget);
+    chipsHost->setObjectName(QStringLiteral("aiAttachChipsHost"));
+    chipsHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    mAttachChipsLayout = new AiAttachFlowLayout(chipsHost, 6, 4);
+    mAttachChipsLayout->setContentsMargins(0, 0, 0, 0);
+    attachBodyLayout->addWidget(chipsHost);
 
     mAttachTwinRowWidget = new QWidget(mAttachBodyWidget);
     mAttachTwinRowWidget->setObjectName(QStringLiteral("aiAttachTwinRowWidget"));
     auto *attachTwinRow = new QHBoxLayout(mAttachTwinRowWidget);
     attachTwinRow->setContentsMargins(0, 0, 0, 0);
-    attachTwinRow->setSpacing(4);
+    attachTwinRow->setSpacing(5);
     attachTwinRow->addWidget(mTwinStatusBtn, 0);
     attachTwinRow->addWidget(mTwinCheckSyncBtn, 0);
     attachTwinRow->addWidget(mTwinProjectTeamBtn, 0);
     attachTwinRow->addStretch(1);
     mAttachTwinRowWidget->setVisible(false);
     attachBodyLayout->addWidget(mAttachTwinRowWidget);
-
-    mAttachChipsLayout = new QGridLayout();
-    mAttachChipsLayout->setContentsMargins(0, 0, 0, 0);
-    mAttachChipsLayout->setHorizontalSpacing(4);
-    mAttachChipsLayout->setVerticalSpacing(3);
-    mAttachChipsLayout->setColumnStretch(0, 1);
-    mAttachChipsLayout->setColumnStretch(1, 1);
-    attachBodyLayout->addLayout(mAttachChipsLayout);
 
     mAttachHintLabel = new QLabel(mAttachBodyWidget);
     mAttachHintLabel->setWordWrap(true);
@@ -1512,12 +1525,22 @@ void AiChatSessionPane::setupUi()
     modeCb->updateGeometry();
     {
         const auto id = AiHostRegistry::identity();
-        mModeCombo->setToolTip(tr(
-            "Режим выполнения действий (%1):\n"
-            "• 📝 План (черновик): файлы DWG/Word/Excel создаются локально, а любые изменения и сохранения %2 копятся в очереди до вашего ручного ревью и утверждения.\n"
-            "• ✋ Подтв.: спрашивать подтверждение перед каждым изменением.\n"
-            "• ⚡ Автономно: сохранять изменения %2 сразу без вопросов.")
-            .arg(id.storageLabelNom, id.storageLabelAcc));
+        const bool hasHostDms = AiHostRegistry::hasCustomHost() && AiHostRegistry::host()->hasHostDomainGuide();
+        if (hasHostDms) {
+            mModeCombo->setToolTip(tr(
+                "Режим выполнения действий (%1):\n"
+                "• 📝 План (черновик): в прикреплённую локальную папку можно писать и выгружать файлы сразу (с откатом за ход), а любые изменения %2 копятся в очереди до вашего ручного ревью и утверждения.\n"
+                "• ✋ Подтв.: спрашивать подтверждение перед каждым изменением.\n"
+                "• ⚡ Автономно: сохранять изменения %2 сразу без вопросов.")
+                .arg(id.storageLabelNom, id.storageLabelAcc));
+        } else {
+            mModeCombo->setToolTip(tr(
+                "Режим выполнения действий (%1):\n"
+                "• 📝 План (черновик): файлы DWG/Word/Excel сначала собираются в черновик для ревью и утверждения перед записью на диск.\n"
+                "• ✋ Подтв.: спрашивать подтверждение перед каждым изменением.\n"
+                "• ⚡ Автономно: записывать изменения в рабочую папку сразу без вопросов (с откатом за ход).")
+                .arg(id.storageLabelNom));
+        }
     }
     connect(mModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &AiChatSessionPane::onExecutionModeChanged);
@@ -4359,13 +4382,15 @@ void AiChatSessionPane::onSendClicked()
                 "[Контекст — прикреплённые пользователем локальные папки с документами (операции чтения и записи разрешены строго внутри указанных папок):\n%1\n"
                 "Сначала вызови list_attached_folder(folder_path=...) для получения точного списка всех file_path и подпапок. "
                 "Затем обработай нужные файлы профильными инструментами (read_document_content, inspect_dwg, edit_word_document, edit_excel_document, build_dwg_drawing, merge_pdf_files и др.). "
-                "Чтобы сохранить результат в прикреплённую папку, укажи относительный путь от папки (например, `01_AR/AR_01_Plan_1F.dwg`) или полный путь внутри неё в output_path: "
-                "в Режиме плана изменения сначала собираются в черновик и ставятся на утверждение пользователю, а в Автономном режиме записываются сразу.%3]\n\n%2")
+                "Чтобы сохранить результат в прикреплённую папку, укажи относительный путь от папки (например, `01_AR/AR_01_Plan_1F.dwg`) или полный путь внутри неё в output_path (для выгрузки из базы — в target_path / output_path): %4%3]\n\n%2")
                 .arg(newFolderCtxLines.join(QStringLiteral("\n")), llmContent,
                      AiHostRegistry::host()->isHostReady()
                          ? QStringLiteral(" Чтобы загрузить результаты %1, сначала уточни дерево разделов через list_document_tree_types(project_id) и используй load_document_file / create_document_version.")
                                .arg(AiHostRegistry::identity().storageLabelAcc)
-                         : QString());
+                         : QString(),
+                     stagesLocalFolderWrites()
+                         ? QStringLiteral("в Режиме плана изменения сначала собираются в черновик и ставятся на утверждение пользователю, а в Автономном режиме записываются сразу.")
+                         : QStringLiteral("в прикреплённую рабочую папку файлы (включая выгрузку из базы через export_plot_file / extract_plot_add_file) можно записывать и сохранять сразу напрямую, а любые изменения в Базе проектов в Режиме плана ставятся на утверждение пользователю."));
         } else if (!existingFolderCtxLines.isEmpty()) {
             llmContent = QStringLiteral(
                 "[В панели прикреплений остаются ранее переданные рабочие папки: %1. "

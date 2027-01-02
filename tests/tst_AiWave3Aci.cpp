@@ -975,6 +975,29 @@ void tst_AiWave3Aci::testW304PlanStagingEndToEndVirtualOverlayAndApprove()
     QVERIFY(overlay.hasDraft(QStringLiteral("01_AR/Plan.dwg")));
     QCOMPARE(overlay.draftFor(QStringLiteral("01_AR/Plan.dwg")).revision, 1);
 
+    // 1b. In PlanStaging overlay, directory extraction via extract_plot_add_file redirects into sandbox subdir
+    {
+        AiWorkspaceRewritePlan extractPlan;
+        QString extractErr;
+        QVERIFY2(overlay.rewriteArgsForExecution(
+                     QStringLiteral("extract_plot_add_file"),
+                     QJsonObject{{QStringLiteral("plot_id"), 1},
+                                 {QStringLiteral("extract_all"), true},
+                                 {QStringLiteral("output_path"), ws}},
+                     overlay.isLocalFileWriteTool(QStringLiteral("extract_plot_add_file"),
+                                                  QJsonObject{{QStringLiteral("output_path"), ws}}),
+                     extractPlan, &extractErr),
+                 qPrintable(extractErr));
+        const QString rewrittenDir = extractPlan.rewrittenArgs.value(QStringLiteral("output_path")).toString();
+        QVERIFY(!rewrittenDir.isEmpty());
+        QVERIFY(QFileInfo(rewrittenDir).isDir());
+        QVERIFY(AiFileBoundaryPolicy::isCanonicalPathInsideRoots(
+            AiFileBoundaryPolicy::resolveCanonicalPath(rewrittenDir, false), {sb}));
+        QVERIFY(overlay.isLocalFileWriteTool(
+            QStringLiteral("export_plot_file"),
+            QJsonObject{{QStringLiteral("target_path"), QDir(ws).filePath(QStringLiteral("out.dwg"))}}));
+    }
+
     // 2. Inspect & Modify & Audit virtual 01_AR/Plan.dwg
     const QJsonObject inspRes = overlay.executeTool(
         svc, QStringLiteral("inspect_dwg"),

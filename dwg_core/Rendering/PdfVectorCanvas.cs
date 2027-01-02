@@ -939,6 +939,7 @@ namespace AiDwgCore.Rendering
                 f.IsItalic |= (macStyle & 2) != 0;
             }
             f.CapHeight = (short)Math.Round(f.UnitsPerEm * 0.72);
+            bool hasOs2CapHeight = false;
 
             if (tables.TryGetValue("OS/2", out var os2Tab) && os2Tab.length >= 64)
             {
@@ -950,7 +951,10 @@ namespace AiDwgCore.Rendering
                 {
                     short sCap = ReadS16(b, os2Tab.offset + 88);
                     if (sCap > f.UnitsPerEm * 0.35 && sCap < f.UnitsPerEm * 1.1)
+                    {
                         f.CapHeight = sCap;
+                        hasOs2CapHeight = true;
+                    }
                 }
             }
 
@@ -1036,6 +1040,55 @@ namespace AiDwgCore.Rendering
                     if (gid != 0 && gid < numGlyphs)
                         f._charToGid[c] = gid;
                 }
+            }
+
+            // When OS/2 version < 2 lacks sCapHeight (e.g. ISOCPEUR / isocpeui.ttf / legacy CAD TTFs),
+            // measure the actual capital letter 'H' (fallback 'X'/'M') yMax from loca+glyf to match AutoCAD's exact em-size.
+            if (!hasOs2CapHeight)
+            {
+                short measuredCap = 0;
+                if (headOff + 52 <= b.Length &&
+                    tables.TryGetValue("loca", out var locaTab) &&
+                    tables.TryGetValue("glyf", out var glyfTab))
+                {
+                    short indexToLocFormat = ReadS16(b, headOff + 50);
+                    foreach (char capCh in new[] { 'H', 'X', 'M', 'I' })
+                    {
+                        if (!f._charToGid.TryGetValue(capCh, out ushort gid)) continue;
+                        int gStart = -1, gEnd = -1;
+                        if (indexToLocFormat == 0)
+                        {
+                            int p0 = locaTab.offset + gid * 2;
+                            if (p0 + 4 <= b.Length && (gid + 1) * 2 <= locaTab.length)
+                            {
+                                gStart = ReadU16(b, p0) * 2;
+                                gEnd = ReadU16(b, p0 + 2) * 2;
+                            }
+                        }
+                        else if (indexToLocFormat == 1)
+                        {
+                            int p0 = locaTab.offset + gid * 4;
+                            if (p0 + 8 <= b.Length && (gid + 1) * 4 <= locaTab.length)
+                            {
+                                gStart = (int)ReadU32(b, p0);
+                                gEnd = (int)ReadU32(b, p0 + 4);
+                            }
+                        }
+                        if (gStart >= 0 && gEnd > gStart && glyfTab.offset + gStart + 10 <= b.Length)
+                        {
+                            short yMax = ReadS16(b, glyfTab.offset + gStart + 8);
+                            if (yMax > f.UnitsPerEm * 0.35 && yMax < f.UnitsPerEm * 1.1)
+                            {
+                                measuredCap = yMax;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (measuredCap > 0)
+                    f.CapHeight = measuredCap;
+                else if (f.Ascender > f.UnitsPerEm * 0.45 && f.Ascender < f.UnitsPerEm * 0.90)
+                    f.CapHeight = f.Ascender;
             }
 
             return f;

@@ -3912,6 +3912,37 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             }
         }
 
+        // 1a. Synthesize {old:new} replacements map BEFORE generic alias {"replace" -> "replacements"}
+        //     so {"find":"OLD","replace":"NEW"} is not flattened to {"replacements":"NEW"}.
+        if ((toolName == QLatin1String("replace_dwg_text") ||
+             toolName == QLatin1String("edit_word_document")) &&
+            !args.contains(QStringLiteral("replacements"))) {
+            QString findKey;
+            for (const char *fk : {"find", "old_text", "search"}) {
+                const QString k = QLatin1String(fk);
+                if (args.contains(k) && args.value(k).isString() && !args.value(k).toString().isEmpty()) {
+                    findKey = k;
+                    break;
+                }
+            }
+            QString repKey;
+            for (const char *rk : {"replace", "new_text", "replace_with"}) {
+                const QString k = QLatin1String(rk);
+                if (args.contains(k) && args.value(k).isString()) {
+                    repKey = k;
+                    break;
+                }
+            }
+            if (!findKey.isEmpty() && !repKey.isEmpty()) {
+                const QString findVal = args.value(findKey).toString();
+                const QString repVal = args.value(repKey).toString();
+                args.insert(QStringLiteral("replacements"), QJsonObject{{findVal, repVal}});
+                args.remove(findKey);
+                args.remove(repKey);
+                if (notesOut) notesOut->append(QStringLiteral("%1/%2→replacements").arg(findKey, repKey));
+            }
+        }
+
         struct AliasRule { const char *alias; const char *canonical; };
         static const AliasRule kAliases[] = {
             {"path", "file_path"}, {"filepath", "file_path"}, {"filename", "file_path"},
@@ -3942,6 +3973,11 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             {"file_path_new", "new_file_path"}, {"file_new", "new_file_path"}, {"new_file", "new_file_path"},
             {"new_path", "new_file_path"}, {"path_new", "new_file_path"}, {"dwg_new", "new_file_path"},
             {"revised_path", "new_file_path"}, {"target_file", "new_file_path"},
+            {"file_path_a", "file_old"}, {"file_path_b", "file_new"},
+            {"file_a", "file_old"}, {"file_b", "file_new"},
+            {"path_a", "file_old"}, {"path_b", "file_new"},
+            {"file_path_a", "file_path_old"}, {"file_path_b", "file_path_new"},
+            {"file_a", "file_path_old"}, {"file_b", "file_path_new"},
             {"standards_profile", "standard_profile"}, {"profile", "standard_profile"},
             {"standard_profile", "standards_profile"}, {"profile", "standards_profile"},
             {"scale_denominator", "scale"}, {"scale_denom", "scale"},
@@ -3952,6 +3988,9 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             {"choices", "options"},
             {"group", "groups"}, {"tool_groups", "groups"},
             {"path", "folder_path"}, {"dir", "folder_path"}, {"directory", "folder_path"}, {"folder", "folder_path"},
+            {"project_root", "folder_path"},
+            {"files", "sources"}, {"input_files", "sources"},
+            {"layer", "layers"},
             {"q", "query"}, {"search", "query"}
         };
         for (const auto &rule : kAliases) {
@@ -4010,6 +4049,65 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             ef == QLatin1String("jpeg") || ef == QLatin1String("image") || ef == QLatin1String("raster")) {
             args.remove("export_format");
             if (notesOut) notesOut->append(QStringLiteral("export_format:%1→png_default").arg(ef));
+        }
+    } else if (toolName == QLatin1String("replace_dwg_text") ||
+               toolName == QLatin1String("edit_word_document")) {
+        if (args.value(QStringLiteral("replacements")).isArray()) {
+            const QJsonArray arr = args.value(QStringLiteral("replacements")).toArray();
+            QJsonObject mapObj;
+            bool convertedAny = false;
+            for (const QJsonValue &v : arr) {
+                if (!v.isObject()) continue;
+                const QJsonObject o = v.toObject();
+                QString oldStr;
+                for (const char *fk : {"find", "old", "from", "old_text"}) {
+                    const QString k = QLatin1String(fk);
+                    if (o.contains(k) && o.value(k).isString() && !o.value(k).toString().isEmpty()) {
+                        oldStr = o.value(k).toString();
+                        break;
+                    }
+                }
+                if (oldStr.isEmpty()) continue;
+                bool hasNew = false;
+                QString newStr;
+                for (const char *rk : {"replace", "new", "to", "new_text"}) {
+                    const QString k = QLatin1String(rk);
+                    if (o.contains(k) && o.value(k).isString()) {
+                        newStr = o.value(k).toString();
+                        hasNew = true;
+                        break;
+                    }
+                }
+                if (hasNew) {
+                    mapObj.insert(oldStr, newStr);
+                    convertedAny = true;
+                }
+            }
+            if (convertedAny) {
+                args.insert(QStringLiteral("replacements"), mapObj);
+                if (notesOut) notesOut->append(QStringLiteral("replacements:arr→obj"));
+            }
+        }
+    } else if (toolName == QLatin1String("merge_word_documents")) {
+        if (args.value(QStringLiteral("sources")).isArray()) {
+            const QJsonArray arr = args.value(QStringLiteral("sources")).toArray();
+            QJsonArray normSources;
+            bool convertedAny = false;
+            for (const QJsonValue &v : arr) {
+                if (v.isString()) {
+                    const QString s = v.toString().trimmed();
+                    if (!s.isEmpty()) {
+                        normSources.append(QJsonObject{{QStringLiteral("file_path"), s}});
+                        convertedAny = true;
+                    }
+                } else {
+                    normSources.append(v);
+                }
+            }
+            if (convertedAny) {
+                args.insert(QStringLiteral("sources"), normSources);
+                if (notesOut) notesOut->append(QStringLiteral("sources:[str]→[{file_path}]"));
+            }
         }
     }
 
@@ -4729,6 +4827,81 @@ static bool isDwgMutatingGuardTool(const QString &toolName)
         || toolName == QLatin1String("run_autocad_script");
 }
 
+static QString computeLoopGuardInputStateSalt(const QString &toolName, const QJsonObject &args)
+{
+    static const QSet<QString> kTwinTools = {
+        QStringLiteral("build_project_package_from_twin"),
+        QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("build_ifc_from_twin"),
+        QStringLiteral("project_2d_elevations_and_sections"),
+        QStringLiteral("check_project_sync"),
+        QStringLiteral("propagate_project_changes"),
+        QStringLiteral("inspect_project_twin"),
+        QStringLiteral("validate_project_twin")
+    };
+    static const QSet<QString> kFileAuditTools = {
+        QStringLiteral("audit_dwg"),
+        QStringLiteral("audit_ifc_model"),
+        QStringLiteral("inspect_dwg"),
+        QStringLiteral("audit_excel_formulas"),
+        QStringLiteral("inspect_excel_structure"),
+        QStringLiteral("inspect_word_structure"),
+        QStringLiteral("inspect_pdf_booklet")
+    };
+
+    QString targetFile;
+    if (kTwinTools.contains(toolName)) {
+        for (const char *k : {"twin_path", "file_path"}) {
+            const QString cand = args.value(QLatin1String(k)).toString().trimmed();
+            if (!cand.isEmpty() && QFileInfo::exists(cand)) {
+                targetFile = cand;
+                break;
+            }
+        }
+        if (targetFile.isEmpty()) {
+            for (const char *dk : {"folder_path", "project_root"}) {
+                const QString dirPath = args.value(QLatin1String(dk)).toString().trimmed();
+                if (dirPath.isEmpty()) continue;
+                const QDir d(dirPath);
+                const QString c1 = d.filePath(QStringLiteral("project_twin.json"));
+                const QString c2 = d.filePath(QStringLiteral("00_Brief/project_twin.json"));
+                if (QFileInfo::exists(c1)) {
+                    targetFile = c1;
+                    break;
+                }
+                if (QFileInfo::exists(c2)) {
+                    targetFile = c2;
+                    break;
+                }
+            }
+        }
+    } else if (kFileAuditTools.contains(toolName)) {
+        for (const char *k : {"file_path", "dwg_path", "ifc_path", "path"}) {
+            const QString cand = args.value(QLatin1String(k)).toString().trimmed();
+            if (!cand.isEmpty() && QFileInfo::exists(cand)) {
+                targetFile = cand;
+                break;
+            }
+        }
+    } else {
+        return {};
+    }
+
+    if (targetFile.isEmpty()) return {};
+    const QFileInfo fi(targetFile);
+    if (!fi.exists() || !fi.isFile()) return {};
+    constexpr qint64 kMaxHashBytes = 50LL * 1024LL * 1024LL;
+    if (fi.size() > kMaxHashBytes) {
+        return QStringLiteral("|f:%1:%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+    }
+    QFile f(targetFile);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!hash.addData(&f)) return {};
+    const QString sha16 = QString::fromLatin1(hash.result().toHex().left(16));
+    return QStringLiteral("|f:%1:%2").arg(fi.size()).arg(sha16);
+}
+
 void AiToolLoopGuard::reset()
 {
     mExactCallCounts.clear();
@@ -4752,7 +4925,7 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
     }
 
     const QString canonicalArgs = canonicalJsonCompact(normalizedArgs);
-    const QString sig = toolName + QLatin1Char('|') + canonicalArgs;
+    const QString sig = toolName + QLatin1Char('|') + canonicalArgs + computeLoopGuardInputStateSalt(toolName, normalizedArgs);
     const QString argsPreview = canonicalArgs.size() <= 300
         ? canonicalArgs
         : (canonicalArgs.left(300) + QStringLiteral("… (+%1 симв.)").arg(canonicalArgs.size() - 300));
@@ -4966,6 +5139,11 @@ QString AiToolLoopGuard::recordResult(const QString &toolName, const QJsonObject
     }
 
     mConsecutiveNoOpsOnTool = 0;
+
+    if (toolName == QLatin1String("save_project_twin") ||
+        toolName == QLatin1String("build_project_package_from_twin")) {
+        mSpatialQueriesByFile.clear();
+    }
 
     if (toolName == QLatin1String("build_dwg_drawing")) {
         const QJsonObject qr = resObj.value("quality_report").toObject();

@@ -153,6 +153,7 @@ private slots:
     void testW503OfficeStudioPdfRedlineVectorDxfAndTableExcelUi();
     void testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi();
     void testVerificationCorrectiveTurnPreservesIntermediateTableAnswer();
+    void testHostPlanModeAllowsDirectLocalFolderExportWhileStagingDbWrites();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3384,13 +3385,27 @@ void tst_AiDrawingUi::testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison()
     QVERIFY(twinStatusBtn->text().contains(QStringLiteral("ошибка")));
     QVERIFY(mainTwinBtn->text().contains(QStringLiteral("ошибка")));
 
-    // Boundary case: folder without project_twin.json hides Twin status pill and reports NOT_FOUND cleanly
+    // Boundary case: folder without project_twin.json hides Twin row & sync button and reports NOT_FOUND cleanly
     QVERIFY(writeBytes(noTwinDir.filePath(QStringLiteral("readme.md")), QByteArray("# Empty\n")));
     activePane->onClearAttachedDocsClicked();
     win.chatDock()->attachLocalFolders(QStringList{noTwinDir.path()});
     QVERIFY(!twinStatusBtn->isVisible());
-    QVERIFY(twinCheckBtn->isVisible());
+    QVERIFY(!twinCheckBtn->isVisible());
     QVERIFY(!mainTwinBtn->isVisible());
+    auto *clearAttachBtn = activePane->findChild<QPushButton *>(QStringLiteral("aiAttachClearBtn"));
+    QVERIFY(clearAttachBtn != nullptr);
+    QVERIFY(!clearAttachBtn->isVisible());
+    auto *actionsBtn = activePane->findChild<QPushButton *>(QStringLiteral("aiAttachActionsBtn"));
+    QVERIFY(actionsBtn != nullptr && actionsBtn->menu() != nullptr);
+    emit actionsBtn->menu()->aboutToShow();
+    bool hasReviewAction = false;
+    for (QAction *act : actionsBtn->menu()->actions()) {
+        if (act->text().contains(QStringLiteral("Инженерное ревью"))) {
+            hasReviewAction = true;
+            break;
+        }
+    }
+    QVERIFY2(hasReviewAction, "Expected 'Инженерное ревью' inside Действия menu");
     QCOMPARE(win.chatDock()->checkActiveFolderTwinSync(true), QStringLiteral("NOT_FOUND"));
     QVERIFY(activePane->findChild<QTextBrowser *>()->toPlainText().contains(QStringLiteral("не найден")));
 
@@ -4697,6 +4712,202 @@ void tst_AiDrawingUi::testVerificationCorrectiveTurnPreservesIntermediateTableAn
     QVERIFY2(plain.contains(QStringLiteral("ЩР-1")), qPrintable(plain));
     QVERIFY2(plain.contains(QStringLiteral("Проверка свежести артефактов")), qPrintable(plain));
     QVERIFY2(plain.contains(finalAnswer), qPrintable(plain));
+}
+
+void tst_AiDrawingUi::testHostPlanModeAllowsDirectLocalFolderExportWhileStagingDbWrites()
+{
+    class FakeDmsHost final : public IAiHostBridge
+    {
+    public:
+        bool isHostReady() const override { return true; }
+        bool hasHostDomainGuide() const override { return true; }
+    };
+
+    class FakeDmsTools final : public IAiToolProvider
+    {
+    public:
+        QString providerId() const override { return QStringLiteral("fake_dms_plan_test"); }
+        QJsonArray toolDefinitions() const override
+        {
+            auto propStr = []() { return QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}; };
+            auto propInt = []() { return QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}; };
+            auto propBool = []() { return QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}; };
+            return QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("export_plot_file")},
+                    {QStringLiteral("description"), QStringLiteral("Export drawing")},
+                    {QStringLiteral("readOnly"), true},
+                    {QStringLiteral("category"), QStringLiteral("host")},
+                    {QStringLiteral("inputSchema"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("object")},
+                        {QStringLiteral("properties"), QJsonObject{
+                            {QStringLiteral("plot_id"), propInt()},
+                            {QStringLiteral("target_path"), propStr()}
+                        }}
+                    }}
+                },
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("extract_plot_add_file")},
+                    {QStringLiteral("description"), QStringLiteral("Extract add files")},
+                    {QStringLiteral("readOnly"), true},
+                    {QStringLiteral("category"), QStringLiteral("host")},
+                    {QStringLiteral("inputSchema"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("object")},
+                        {QStringLiteral("properties"), QJsonObject{
+                            {QStringLiteral("plot_id"), propInt()},
+                            {QStringLiteral("extract_all"), propBool()},
+                            {QStringLiteral("output_path"), propStr()}
+                        }}
+                    }}
+                },
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("load_document_file")},
+                    {QStringLiteral("description"), QStringLiteral("Upload to DB")},
+                    {QStringLiteral("readOnly"), false},
+                    {QStringLiteral("category"), QStringLiteral("host")},
+                    {QStringLiteral("inputSchema"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("object")},
+                        {QStringLiteral("properties"), QJsonObject{
+                            {QStringLiteral("project_id"), propInt()},
+                            {QStringLiteral("file_path"), propStr()},
+                            {QStringLiteral("code"), propStr()}
+                        }}
+                    }}
+                }
+            };
+        }
+        QSet<QString> coreToolNames() const override
+        {
+            return {QStringLiteral("export_plot_file"),
+                    QStringLiteral("extract_plot_add_file"),
+                    QStringLiteral("load_document_file")};
+        }
+        bool handlesTool(const QString &toolName) const override
+        {
+            return toolName == QLatin1String("export_plot_file") ||
+                   toolName == QLatin1String("extract_plot_add_file") ||
+                   toolName == QLatin1String("load_document_file");
+        }
+        QJsonObject executeTool(const QString &toolName, const QJsonObject &args) override
+        {
+            if (toolName == QLatin1String("export_plot_file")) {
+                const QString tp = args.value(QStringLiteral("target_path")).toString();
+                if (args.value(QStringLiteral("_sandbox_temp_only")).toBool(false)) {
+                    return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("sandbox_only")}};
+                }
+                QDir().mkpath(QFileInfo(tp).absolutePath());
+                QFile f(tp);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("write_failed")}};
+                }
+                f.write("AC1032_EXPORTED");
+                f.close();
+                return QJsonObject{{QStringLiteral("ok"), true},
+                                   {QStringLiteral("result"), QJsonObject{{QStringLiteral("file_path"), tp}}}};
+            }
+            if (toolName == QLatin1String("extract_plot_add_file")) {
+                const QString dir = args.value(QStringLiteral("output_path")).toString();
+                if (args.value(QStringLiteral("_sandbox_temp_only")).toBool(false)) {
+                    return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("sandbox_only")}};
+                }
+                QDir().mkpath(dir);
+                const QString p1 = QDir(dir).filePath(QStringLiteral("font.ttf"));
+                QFile f(p1);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("write_failed")}};
+                }
+                f.write("FONT_DATA");
+                f.close();
+                return QJsonObject{{QStringLiteral("ok"), true},
+                                   {QStringLiteral("result"), QJsonObject{
+                                       {QStringLiteral("output_dir"), dir},
+                                       {QStringLiteral("count"), 1},
+                                       {QStringLiteral("files"), QJsonArray{
+                                           QJsonObject{{QStringLiteral("local_path"), p1}, {QStringLiteral("extracted"), true}}
+                                       }}
+                                   }}};
+            }
+            ++dbDirectCalls;
+            return QJsonObject{{QStringLiteral("ok"), true},
+                               {QStringLiteral("result"), QJsonObject{{QStringLiteral("plot_id"), 999}}}};
+        }
+        int dbDirectCalls = 0;
+    };
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("test2"));
+    const QString outsideDir = tmp.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(outsideDir));
+
+    // 1. Standalone (no host DMS): Plan Mode MUST stage local folder writes
+    {
+        AiAgentService svc;
+        AiSettingsData settings;
+        AiChatSessionPane standalonePane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+        QCOMPARE(standalonePane.stagesLocalFolderWrites(), true);
+    }
+
+    // 2. Host DMS (VProject): Plan Mode keeps DB writes staged while attached folder is directly writable
+    FakeDmsHost host;
+    AiHostRegistry::setHost(&host);
+    auto hostGuard = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+    FakeDmsTools tools;
+    AiAgentService svc;
+    svc.addToolProvider(&tools);
+    AiSettingsData settings;
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+    QCOMPARE(pane.stagesLocalFolderWrites(), false);
+
+    pane.mAttachedLocalFolders = {ws};
+    pane.syncWorkspaceOverlayConfig();
+
+    const QString exportedDwg = QDir(ws).filePath(QStringLiteral("drawing_231984.dwg"));
+    const QString outsideDwg = QDir(outsideDir).filePath(QStringLiteral("escape.dwg"));
+
+    AiRecordedTurn t1;
+    t1.responseId = QStringLiteral("h_1");
+    t1.response.ok = true;
+    t1.response.toolCalls = {
+        AiToolCall{QStringLiteral("c1"), QStringLiteral("export_plot_file"),
+                   QJsonObject{{QStringLiteral("plot_id"), 231984},
+                               {QStringLiteral("target_path"), exportedDwg}}, false, QString()},
+        AiToolCall{QStringLiteral("c2"), QStringLiteral("extract_plot_add_file"),
+                   QJsonObject{{QStringLiteral("plot_id"), 231984},
+                               {QStringLiteral("extract_all"), true},
+                               {QStringLiteral("output_path"), ws}}, false, QString()},
+        AiToolCall{QStringLiteral("c3"), QStringLiteral("export_plot_file"),
+                   QJsonObject{{QStringLiteral("plot_id"), 231984},
+                               {QStringLiteral("target_path"), outsideDwg}}, false, QString()},
+        AiToolCall{QStringLiteral("c4"), QStringLiteral("load_document_file"),
+                   QJsonObject{{QStringLiteral("project_id"), 317},
+                               {QStringLiteral("file_path"), exportedDwg},
+                               {QStringLiteral("code"), QStringLiteral("2026-AR-01")}}, false, QString()}
+    };
+    t1.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                  {QStringLiteral("content"), QString()}};
+    AiRecordedTurn t2;
+    t2.responseId = QStringLiteral("h_2");
+    t2.response.ok = true;
+    t2.response.content = QStringLiteral("Файлы выгружены в test2, загрузка в базу поставлена в план.");
+    t2.response.rawAssistantMessage = QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                                  {QStringLiteral("content"), t2.response.content}};
+
+    pane.setCoreRunnerTransport(std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2}));
+    pane.submitPromptText(QStringLiteral("Скачай чертёж 231984 в папку и загрузи в базу"), true);
+
+    QVERIFY2(QFileInfo::exists(exportedDwg), "export_plot_file must write directly into attached folder in host Plan Mode");
+    QVERIFY2(QFileInfo::exists(QDir(ws).filePath(QStringLiteral("font.ttf"))),
+             "extract_plot_add_file must extract directly into attached folder in host Plan Mode");
+    QVERIFY2(!QFileInfo::exists(outsideDwg),
+             "export_plot_file outside attached folder MUST still be blocked");
+    QCOMPARE(tools.dbDirectCalls, 0);
+    QVERIFY2(!pane.mStagedActions.isEmpty(),
+             "load_document_file MUST still be staged in Plan Mode when host DMS is active");
+    QVERIFY2(pane.mLastTurnFileJournal.hasRollbackableChanges(),
+             "Direct writes into attached folder in host Plan Mode MUST be tracked for 1-click undo");
 }
 
 QTEST_MAIN(tst_AiDrawingUi)

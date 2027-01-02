@@ -9,11 +9,14 @@
 #include <QFontMetrics>
 #include <QHideEvent>
 #include <QJsonObject>
+#include <QLayout>
+#include <QList>
 #include <QPainter>
 #include <QPainterPath>
 #include <QShowEvent>
 #include <QString>
 #include <QStringList>
+#include <QStyle>
 #include <QTimer>
 #include <QWidget>
 
@@ -192,6 +195,135 @@ private:
     QTimer *mAnimTimer = nullptr;
     bool mDark = false;
     double mPhase = 0.0;
+};
+
+/// Lightweight wrapping flow layout for content-sized context chips.
+/// Clamps each chip width to the available container width so narrow docks never overflow.
+class AiAttachFlowLayout : public QLayout
+{
+public:
+    explicit AiAttachFlowLayout(QWidget *parent = nullptr, int hSpacing = 6, int vSpacing = 4)
+        : QLayout(parent)
+        , mHSpacing(hSpacing)
+        , mVSpacing(vSpacing)
+    {
+    }
+
+    ~AiAttachFlowLayout() override
+    {
+        while (!mItems.isEmpty()) {
+            delete mItems.takeFirst();
+        }
+    }
+
+    void addItem(QLayoutItem *item) override
+    {
+        mItems.append(item);
+    }
+
+    int count() const override
+    {
+        return mItems.size();
+    }
+
+    QLayoutItem *itemAt(int index) const override
+    {
+        return (index >= 0 && index < mItems.size()) ? mItems.at(index) : nullptr;
+    }
+
+    QLayoutItem *takeAt(int index) override
+    {
+        return (index >= 0 && index < mItems.size()) ? mItems.takeAt(index) : nullptr;
+    }
+
+    Qt::Orientations expandingDirections() const override
+    {
+        return Qt::Orientations();
+    }
+
+    bool hasHeightForWidth() const override
+    {
+        return true;
+    }
+
+    int heightForWidth(int width) const override
+    {
+        return doLayout(QRect(0, 0, width, 0), true);
+    }
+
+    void setGeometry(const QRect &rect) override
+    {
+        QLayout::setGeometry(rect);
+        doLayout(rect, false);
+    }
+
+    QSize sizeHint() const override
+    {
+        int left = 0, top = 0, right = 0, bottom = 0;
+        getContentsMargins(&left, &top, &right, &bottom);
+        int totalW = 0;
+        int maxH = 0;
+        for (const QLayoutItem *item : mItems) {
+            if (!item || !item->widget() || item->widget()->isHidden()) continue;
+            const QSize sh = item->sizeHint();
+            totalW += sh.width() + mHSpacing;
+            maxH = qMax(maxH, sh.height());
+        }
+        if (totalW > 0) totalW -= mHSpacing;
+        const int targetW = qBound(120, totalW + left + right, 320);
+        return QSize(targetW, qMax(maxH + top + bottom, heightForWidth(targetW)));
+    }
+
+    QSize minimumSize() const override
+    {
+        int left = 0, top = 0, right = 0, bottom = 0;
+        getContentsMargins(&left, &top, &right, &bottom);
+        int maxH = 0;
+        for (const QLayoutItem *item : mItems) {
+            if (!item || !item->widget() || item->widget()->isHidden()) continue;
+            maxH = qMax(maxH, item->sizeHint().height());
+        }
+        return QSize(left + right, maxH + top + bottom);
+    }
+
+private:
+    int doLayout(const QRect &rect, bool testOnly) const
+    {
+        int left = 0, top = 0, right = 0, bottom = 0;
+        getContentsMargins(&left, &top, &right, &bottom);
+        const QRect effectiveRect = rect.adjusted(left, top, -right, -bottom);
+        const int maxRowWidth = qMax(1, effectiveRect.width());
+
+        int x = effectiveRect.x();
+        int y = effectiveRect.y();
+        int lineHeight = 0;
+
+        for (QLayoutItem *item : mItems) {
+            if (!item || !item->widget() || item->widget()->isHidden()) continue;
+            const QSize rawSize = item->sizeHint();
+            const int itemW = qMin(rawSize.width(), maxRowWidth);
+            const int itemH = rawSize.height();
+
+            if (lineHeight > 0 && x + itemW > effectiveRect.right() + 1) {
+                x = effectiveRect.x();
+                y += lineHeight + mVSpacing;
+                lineHeight = 0;
+            }
+
+            if (!testOnly) {
+                item->setGeometry(QRect(QPoint(x, y), QSize(itemW, itemH)));
+            }
+
+            x += itemW + mHSpacing;
+            lineHeight = qMax(lineHeight, itemH);
+        }
+
+        return (y - rect.y()) + lineHeight + bottom;
+    }
+
+    QList<QLayoutItem *> mItems;
+    int mHSpacing = 6;
+    int mVSpacing = 4;
 };
 
 namespace AiChatPaneInternal {

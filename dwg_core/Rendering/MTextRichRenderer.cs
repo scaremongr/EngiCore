@@ -173,8 +173,10 @@ namespace AiDwgCore.Rendering
             double baseWidthFactor,
             RgbColor baseColor,
             bool monochrome,
-            bool darkBackground)
+            bool darkBackground,
+            RgbColor? layerColor = null)
         {
+            RgbColor effLayerColor = layerColor ?? baseColor;
             var baseStyle = TextMetrics.ResolveCadTextStyle(baseTextStyle, null, 0.0);
             var state = new RunState
             {
@@ -403,7 +405,7 @@ namespace AiDwgCore.Rendering
                             case 'C':
                                 FlushBuf();
                                 if (int.TryParse(payload.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int aci))
-                                    state.Color = ResolveInlineAciColor(aci, baseColor, monochrome, darkBackground);
+                                    state.Color = ResolveInlineAciColor(aci, baseColor, effLayerColor, monochrome, darkBackground);
                                 i = semi + 1;
                                 continue;
                             case 'c':
@@ -498,9 +500,12 @@ namespace AiDwgCore.Rendering
             }
         }
 
-        private static RgbColor ResolveInlineAciColor(int aci, RgbColor baseColor, bool monochrome, bool darkBackground)
+        private static RgbColor ResolveInlineAciColor(int aci, RgbColor baseColor, RgbColor layerColor, bool monochrome, bool darkBackground)
         {
-            if (monochrome || aci <= 0 || aci >= 256) return baseColor;
+            if (monochrome) return baseColor;
+            // In AutoCAD MText, \C256; means ByLayer and \C0; means ByBlock.
+            if (aci == 256) return layerColor;
+            if (aci <= 0 || aci > 256) return baseColor;
             if (aci == 7) return darkBackground ? new RgbColor(255, 255, 255, baseColor.A) : new RgbColor(24, 27, 33, baseColor.A);
             if (aci >= 10 && aci <= 255)
             {
@@ -831,7 +836,8 @@ namespace AiDwgCore.Rendering
             Box2D viewFilter,
             ref int drawn,
             double? explicitBaseWidthFactor = null,
-            double maxFitHeight = 0.0)
+            double maxFitHeight = 0.0,
+            RgbColor? layerColor = null)
         {
             if (mt == null || string.IsNullOrWhiteSpace(mt.Value)) return;
 
@@ -860,7 +866,7 @@ namespace AiDwgCore.Rendering
                 : (mt.ColumnData != null && mt.ColumnData.Width > 1e-4 ? mt.ColumnData.Width : 0.0);
 
             bool darkBg = canvas is SkiaCanvas sc && sc.HasDarkBackground;
-            var paragraphs = Parse(mt.Value, effStyleObj, baseH, baseWf, baseColor, monochrome, darkBg);
+            var paragraphs = Parse(mt.Value, effStyleObj, baseH, baseWf, baseColor, monochrome, darkBg, layerColor);
 
             // AutoCAD single-line fidelity: if the drawing had no explicit line breaks and AutoCAD recorded
             // a single-line VerticalHeight (<= 1.65 * baseH), compress WidthFactor modestly instead of

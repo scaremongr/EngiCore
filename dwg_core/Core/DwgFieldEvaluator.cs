@@ -58,7 +58,8 @@ namespace AiDwgCore.Core
 
                 if (rootField != null)
                 {
-                    bool needsEval = hasFieldTag || isPlaceholder ||
+                    bool isDynamicPlotField = ContainsPlotDateField(rootField, 0);
+                    bool needsEval = hasFieldTag || isPlaceholder || isDynamicPlotField ||
                                      (!rootField.FieldStateFlags.HasFlag(FieldStateFlags.Evaluated) &&
                                       !rootField.FieldStateFlags.HasFlag(FieldStateFlags.Cached));
                     if (needsEval)
@@ -80,14 +81,37 @@ namespace AiDwgCore.Core
             return input;
         }
 
+        private static bool ContainsPlotDateField(Field field, int depth)
+        {
+            if (field == null || depth > 8) return false;
+            if (!string.IsNullOrEmpty(field.FieldCode) &&
+                field.FieldCode.IndexOf("PlotDate", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            if (field.Children != null)
+            {
+                foreach (var child in field.Children)
+                    if (ContainsPlotDateField(child, depth + 1)) return true;
+            }
+            return false;
+        }
+
         private static string EvaluateFieldObject(Field field, CadDocument doc, string activeLayoutName, int depth)
         {
             if (field == null || depth > 8) return string.Empty;
             string code = field.FieldCode ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(code))
             {
+                string trimmedCode = code.Trim();
+                // AutoCAD ACAD_FIELD child entries often store bare "\AcVar ..." / "\AcObjProp ..." without "%< ... >%".
+                if (trimmedCode.StartsWith("\\Ac", StringComparison.OrdinalIgnoreCase) &&
+                    trimmedCode.IndexOf("%<\\", StringComparison.Ordinal) < 0)
+                {
+                    code = "%<" + trimmedCode + ">%";
+                }
                 string evaluated = EvaluateFieldString(code, field, doc, activeLayoutName, depth + 1);
-                if (!string.IsNullOrEmpty(evaluated) && evaluated.IndexOf("%<\\", StringComparison.Ordinal) < 0)
+                if (!string.IsNullOrEmpty(evaluated) &&
+                    evaluated.IndexOf("%<\\", StringComparison.Ordinal) < 0 &&
+                    evaluated.IndexOf("\\Ac", StringComparison.OrdinalIgnoreCase) < 0)
                     return evaluated;
             }
 
@@ -501,9 +525,12 @@ namespace AiDwgCore.Core
         {
             if (string.IsNullOrWhiteSpace(fmt))
                 return dt.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
-            // Convert common AutoCAD date tokens to .NET format
+            // Convert common AutoCAD date tokens to .NET format (honoring system locale for month/day names like AutoCAD)
             string netFmt = fmt.Replace("YYYY", "yyyy").Replace("YY", "yy").Replace("DD", "dd");
-            try { return dt.ToString(netFmt, CultureInfo.InvariantCulture); }
+            bool hasNames = netFmt.IndexOf("MMM", StringComparison.Ordinal) >= 0 ||
+                            netFmt.IndexOf("ddd", StringComparison.Ordinal) >= 0;
+            var culture = hasNames ? CultureInfo.CurrentCulture : CultureInfo.InvariantCulture;
+            try { return dt.ToString(netFmt, culture); }
             catch { return dt.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture); }
         }
 

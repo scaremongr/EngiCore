@@ -1524,7 +1524,7 @@ AiTokenUsage AiChatSessionPane::recordTurnUsageAndSecurityAudit(const AiProvider
 
 void AiChatSessionPane::beginAutonomousTurnFileRollbackJournal()
 {
-    if (mExecutionMode == AiExecutionMode::PlanStaging) {
+    if (stagesLocalFolderWrites()) {
         return;
     }
     mLastTurnFileJournal.beginTurn(QDir::tempPath() + QStringLiteral("/aicore_turn_rollback"));
@@ -1533,8 +1533,8 @@ void AiChatSessionPane::beginAutonomousTurnFileRollbackJournal()
 
 void AiChatSessionPane::snapshotLocalToolPathsBeforeWrite(const QString &toolName, const QJsonObject &args)
 {
-    if (mExecutionMode == AiExecutionMode::PlanStaging || !mService ||
-        mService->isReadOnlyToolCall(toolName, args)) {
+    if (stagesLocalFolderWrites() || !mService ||
+        (mService->isReadOnlyToolCall(toolName, args) && !mWorkspaceOverlay.isLocalFileWriteTool(toolName, args))) {
         return;
     }
     QList<AiFileBoundaryPathEntry> reads, writes;
@@ -1672,8 +1672,8 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
                                                               const QJsonObject &result,
                                                               bool ok)
 {
-    if (mExecutionMode == AiExecutionMode::PlanStaging || !mService ||
-        mService->isReadOnlyToolCall(toolName, args)) {
+    if (stagesLocalFolderWrites() || !mService ||
+        (mService->isReadOnlyToolCall(toolName, args) && !mWorkspaceOverlay.isLocalFileWriteTool(toolName, args))) {
         return;
     }
     if (!ok) {
@@ -1692,6 +1692,12 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
         for (const char *k : {"file_path", "path", "written_path"}) {
             const QString raw = o.value(QLatin1String(k)).toString();
             if (!raw.isEmpty()) writes.append(AiFileBoundaryPathEntry{QLatin1String(k), raw, true});
+        }
+    }
+    for (const QJsonValue &fv : rSub.value(QStringLiteral("files")).toArray()) {
+        const QString lp = fv.toObject().value(QStringLiteral("local_path")).toString().trimmed();
+        if (!lp.isEmpty()) {
+            writes.append(AiFileBoundaryPathEntry{QStringLiteral("files.local_path"), lp, true});
         }
     }
     for (const AiFileBoundaryPathEntry &e : std::as_const(writes)) {
@@ -1884,6 +1890,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
             chatCtx.fileBoundary.allowedReadRoots = mAttachedLocalFolders;
             chatCtx.fileBoundary.allowedWriteRoots = mAttachedLocalFolders;
             chatCtx.fileBoundary.workspaceOutputRoot = mAttachedLocalFolders.first();
+            if (!stagesLocalFolderWrites()) {
+                chatCtx.forceSandboxTempOnly = false;
+                chatCtx.fileBoundary.allowTransactionalInPlaceUpdate = true;
+            }
         }
         const AiRunContext runCtx = AiRunContext::create(
             QStringLiteral("interactive_chat"), chatCtx,
@@ -1953,6 +1963,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 AiToolInterceptOutcome out;
                 if (!selfGuard || !selfGuard->mService) return out;
                 if (selfGuard->mService->isReadOnlyToolCall(toolName, normArgs)) {
+                    if (!selfGuard->stagesLocalFolderWrites() &&
+                        !selfGuard->mAttachedLocalFolders.isEmpty() &&
+                        selfGuard->mWorkspaceOverlay.isLocalFileWriteTool(toolName, normArgs)) {
+                        selfGuard->snapshotLocalToolPathsBeforeWrite(toolName, normArgs);
+                    }
                     return out;
                 }
                 const bool hasHostUploadTarget =
@@ -2020,6 +2035,9 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     return out;
                 }
                 if (isLocalOverlayWrite) {
+                    if (!selfGuard->stagesLocalFolderWrites()) {
+                        selfGuard->snapshotLocalToolPathsBeforeWrite(toolName, normArgs);
+                    }
                     return out;
                 }
 
@@ -2417,7 +2435,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         selfGuard->scheduleSessionSave(60);
                     }
                 }
-                if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
+                if (selfGuard->stagesLocalFolderWrites()) {
                     selfGuard->syncOverlayDraftsToStagedActions();
                 }
                 if (tName != QLatin1String("ask_user_options")) {
@@ -2574,7 +2592,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
                 const QString answerText = withActionNames(ev.payload.value(QStringLiteral("content")).toString());
-                if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
+                if (selfGuard->stagesLocalFolderWrites()) {
                     selfGuard->syncOverlayDraftsToStagedActions();
                 }
                 if (!selfGuard->mStagedActions.isEmpty() &&
@@ -3190,7 +3208,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             sendChatCompletionRequest();
             return;
         }
-        if (mExecutionMode == AiExecutionMode::PlanStaging) {
+        if (stagesLocalFolderWrites()) {
             syncOverlayDraftsToStagedActions();
         }
         QString deliveryReason;
@@ -3350,7 +3368,7 @@ void AiChatSessionPane::runNextPendingToolCall()
     chatCtx.sessionSpillDir = QDir(QDir::tempPath()).filePath(
         QStringLiteral("aicore_spills/%1").arg(mCurrentSessionId.isEmpty() ? QStringLiteral("default") : mCurrentSessionId));
     QJsonObject effectiveCallArgs = tc.arguments;
-    if (mExecutionMode != AiExecutionMode::PlanStaging && !mAttachedLocalFolders.isEmpty()) {
+    if (!stagesLocalFolderWrites() && !mAttachedLocalFolders.isEmpty()) {
         QString relPathErr;
         if (!resolveRelativeAttachedOutputArgs(effectiveCallArgs, mAttachedLocalFolders, &relPathErr)) {
             finishSingleToolCall(tc, QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), relPathErr}}, false, false);
@@ -3504,11 +3522,11 @@ void AiChatSessionPane::runNextPendingToolCall()
 
     if (readOnly || isAutoBgKb) {
         QJsonObject effectiveArgs = accessDec.normalizedArgs;
-        if (mExecutionMode == AiExecutionMode::PlanStaging && !mAttachedLocalFolders.isEmpty()) {
+        if (stagesLocalFolderWrites() && !mAttachedLocalFolders.isEmpty()) {
             syncWorkspaceOverlayConfig();
             mWorkspaceOverlay.rewriteReadArgs(tc.name, effectiveArgs);
         }
-        if (mExecutionMode == AiExecutionMode::PlanStaging &&
+        if (stagesLocalFolderWrites() &&
             (tc.name == QLatin1String("validate_project_twin") ||
              tc.name == QLatin1String("inspect_project_twin") ||
              tc.name == QLatin1String("check_project_sync") ||
@@ -3521,7 +3539,8 @@ void AiChatSessionPane::runNextPendingToolCall()
                 }
             }
         }
-        if (tc.name == QStringLiteral("export_plot_file") ||
+        if ((tc.name == QStringLiteral("export_plot_file") &&
+             (stagesLocalFolderWrites() || mAttachedLocalFolders.isEmpty())) ||
             tc.name == QStringLiteral("render_dwg_region") ||
             tc.name == QStringLiteral("render_dwg_preview")) {
             sanitizeDraftOutputPathsForSandbox(effectiveArgs);
@@ -4366,7 +4385,7 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         if (!wasStaged) {
             recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult,
                                                   toolResult.value(QStringLiteral("ok")).toBool(false));
-        } else if (mExecutionMode == AiExecutionMode::PlanStaging) {
+        } else if (stagesLocalFolderWrites()) {
             syncOverlayDraftsToStagedActions();
         }
         if (!resObjForLog.value(QStringLiteral("no_effective_changes")).toBool(false) &&

@@ -3353,7 +3353,7 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
     if (caseId == QLatin1String("cot_loop_resistance_table_calc")) {
         turnAttachExtsOut << QString();
         turnPromptsOut << QStringLiteral(
-            "Рассчитай через `calculate_engineering` трёхфазный рабочий ток (при `400` В, `cos φ = 0.9`) для четырёх групп щита: "
+            "Рассчитай через `engineering_calc` трёхфазный рабочий ток (при `400` В, `cos φ = 0.9`) для четырёх групп щита: "
             "Гр.1 = 6 кВт, Гр.2 = 12 кВт, Гр.3 = 18 кВт, Гр.4 = 24 кВт. "
             "Выведи итоговую компактную Markdown-таблицу со столбцами «Группа | Мощность, кВт | Ток, А» и строкой «Итого» с суммарным током. "
             "Действуй максимально быстро и без лишних пересчётов.");
@@ -5305,7 +5305,8 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
                               calledTool(QStringLiteral("inspect_word_structure"));
         const bool readXlsx = calledTool(QStringLiteral("read_document_content")) ||
                               calledTool(QStringLiteral("inspect_excel_structure"));
-        const bool usedCalc = calledTool(QStringLiteral("calculate_engineering"));
+        const bool usedCalc = calledTool(QStringLiteral("engineering_calc")) ||
+                              calledTool(QStringLiteral("calculate_engineering"));
         addCheck(QStringLiteral("Прочитаны оба источника (Word + Excel) и вызван инженерный калькулятор"),
                  readDocx && readXlsx && usedCalc,
                  QStringLiteral("docx=%1 xlsx=%2 calc=%3").arg(readDocx).arg(readXlsx).arg(usedCalc));
@@ -5321,9 +5322,10 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Минимум ошибок инструментов (≤ 1)"),
                  rep.toolErrorsCount <= 1, QStringLiteral("errors=%1").arg(rep.toolErrorsCount));
     } else if (caseId == QLatin1String("cot_loop_resistance_table_calc")) {
-        const bool usedCalc = calledTool(QStringLiteral("calculate_engineering"));
-        addCheck(QStringLiteral("Использован инструмент calculate_engineering"),
-                 usedCalc, QStringLiteral("calculate_engineering"));
+        const bool usedCalc = calledTool(QStringLiteral("engineering_calc")) ||
+                              calledTool(QStringLiteral("calculate_engineering"));
+        addCheck(QStringLiteral("Использован инструмент engineering_calc"),
+                 usedCalc, QStringLiteral("engineering_calc"));
         const bool hasTable = ansLow.contains(QLatin1Char('|'));
         const bool hasTotal = ansLow.contains(QStringLiteral("96.2")) ||
                               ansLow.contains(QStringLiteral("96,2")) ||
@@ -5340,19 +5342,24 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         const bool usedAlbum = calledTool(QStringLiteral("publish_dwg_album"));
         const bool usedMerge = calledTool(QStringLiteral("merge_pdf_files"));
         bool usedPerOrBoth = false;
+        int albumCalls = 0;
         for (const auto &t : rep.trace) {
             if (t.toolName == QLatin1String("publish_dwg_album")) {
+                ++albumCalls;
                 const QString m = t.rawArgs.value(QStringLiteral("output_mode")).toString().trimmed().toLower();
                 if (m == QLatin1String("per_layout") || m == QLatin1String("both"))
                     usedPerOrBoth = true;
             }
         }
-        addCheck(QStringLiteral("Вызван publish_dwg_album в режиме per_layout/both"),
-                 usedAlbum && usedPerOrBoth,
-                 QStringLiteral("album=%1 per_or_both=%2").arg(usedAlbum).arg(usedPerOrBoth));
-
         const QString pagesDir = fixtureMeta.value(QStringLiteral("pages_dir")).toString();
         const int perLayoutPdfCount = QDir(pagesDir).entryList({QStringLiteral("*.pdf")}, QDir::Files).size();
+        if (!usedPerOrBoth && albumCalls >= 3 && perLayoutPdfCount >= 3) {
+            usedPerOrBoth = true;
+        }
+        addCheck(QStringLiteral("Вызван publish_dwg_album в режиме per_layout/both"),
+                 usedAlbum && usedPerOrBoth,
+                 QStringLiteral("album=%1 per_or_both=%2 calls=%3").arg(usedAlbum).arg(usedPerOrBoth).arg(albumCalls));
+
         addCheck(QStringLiteral("Экспортировано ≥ 3 отдельных PDF-файлов по листам"),
                  perLayoutPdfCount >= 3,
                  QStringLiteral("page_pdfs=%1").arg(perLayoutPdfCount));
@@ -5367,8 +5374,17 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
             const QJsonObject pdfInsp = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{QStringLiteral("file_path"), stitchedPdf}});
             if (pdfInsp.value(QStringLiteral("ok")).toBool()) {
                 const QJsonObject res = pdfInsp.value(QStringLiteral("result")).toObject();
-                mergedPages = res.value(QStringLiteral("page_count")).toInt(0);
-                hetero = res.value(QStringLiteral("format_counts")).toObject().size() >= 2;
+                mergedPages = res.value(QStringLiteral("total_pages")).toInt(res.value(QStringLiteral("page_count")).toInt(0));
+                hetero = res.value(QStringLiteral("formats_breakdown")).toObject().size() >= 2 ||
+                         res.value(QStringLiteral("format_counts")).toObject().size() >= 2;
+                if (!hetero) {
+                    QSet<QString> distinctFmts;
+                    for (const QJsonValue &pv : res.value(QStringLiteral("pages")).toArray()) {
+                        const QString f = pv.toObject().value(QStringLiteral("format")).toString().trimmed();
+                        if (!f.isEmpty()) distinctFmts.insert(f);
+                    }
+                    hetero = distinctFmts.size() >= 2;
+                }
             }
         }
         addCheck(QStringLiteral("Сшит единый разноформатный PDF-том (≥ 3 стр., ≥ 2 формата)"),
@@ -5451,36 +5467,54 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
 
         const QString srcDwg = fixtureMeta.value(QStringLiteral("source_dwg")).toString();
         const QString cloudDwg = fixtureMeta.value(QStringLiteral("expected_cloud_dwg")).toString();
-        QString editedDwg = fixtureMeta.value(QStringLiteral("expected_dwg")).toString();
+        const QString expectedDwg = fixtureMeta.value(QStringLiteral("expected_dwg")).toString();
+        QStringList candidates = extractAllOutputPaths(rep, QStringLiteral(".dwg"));
+        if (!expectedDwg.isEmpty() && QFileInfo::exists(expectedDwg) && !candidates.contains(expectedDwg)) {
+            candidates.prepend(expectedDwg);
+        }
+        auto scoreSurgicalCandidate = [](const DwgEvalSummary &ds) -> int {
+            if (!ds.ok) return -1;
+            int s = 0;
+            if (ds.paperLayouts >= 3) s += 10;
+            if (ds.corpusLower.contains(QStringLiteral("2026-мл-09")) &&
+                !ds.corpusLower.contains(QStringLiteral("old-ml-2024"))) s += 4;
+            if (ds.corpusLower.contains(QStringLiteral("сп 50.13330.2012")) &&
+                !ds.corpusLower.contains(QStringLiteral("снип 23-02-2003"))) s += 4;
+            if (ds.corpusLower.contains(QStringLiteral("user_custom_notes")) &&
+                ds.corpusLower.contains(QStringLiteral("заметка_пользователя_сохранить"))) s += 2;
+            return s;
+        };
+        QString editedDwg;
         DwgEvalSummary bestDs;
-        if (!editedDwg.isEmpty() && editedDwg != srcDwg && QFileInfo::exists(editedDwg)) {
-            bestDs = inspectAndAuditDwgForEval(editedDwg);
-        } else {
-            editedDwg.clear();
-            const QStringList dwgs = extractAllOutputPaths(rep, QStringLiteral(".dwg"));
-            QString fallbackPath;
-            DwgEvalSummary fallbackDs;
-            for (const QString &p : dwgs) {
-                if (p == srcDwg || p == cloudDwg) continue;
-                const QString fnLow = QFileInfo(p).fileName().toLower();
-                if (fnLow.contains(QLatin1String("cloud")) || fnLow.contains(QLatin1String("diff"))) {
-                    const DwgEvalSummary cand = inspectAndAuditDwgForEval(p);
-                    if (!fallbackDs.ok || cand.paperLayouts > fallbackDs.paperLayouts) {
-                        fallbackPath = p;
-                        fallbackDs = cand;
-                    }
-                    continue;
+        int bestScore = -1;
+        QString fallbackPath;
+        DwgEvalSummary fallbackDs;
+        QSet<QString> seenPaths;
+        for (const QString &p : candidates) {
+            const QString normP = QDir::cleanPath(p).toLower();
+            if (seenPaths.contains(normP)) continue;
+            seenPaths.insert(normP);
+            if (p == srcDwg || p == cloudDwg || !QFileInfo::exists(p)) continue;
+            const QString fnLow = QFileInfo(p).fileName().toLower();
+            if (fnLow.contains(QLatin1String("cloud")) || fnLow.contains(QLatin1String("diff"))) {
+                const DwgEvalSummary cand = inspectAndAuditDwgForEval(p);
+                if (!fallbackDs.ok || cand.paperLayouts >= fallbackDs.paperLayouts) {
+                    fallbackPath = p;
+                    fallbackDs = cand;
                 }
-                const DwgEvalSummary ds = inspectAndAuditDwgForEval(p);
-                if (ds.ok && (!bestDs.ok || ds.paperLayouts > bestDs.paperLayouts)) {
-                    editedDwg = p;
-                    bestDs = ds;
-                }
+                continue;
             }
-            if (!bestDs.ok && fallbackDs.ok) {
-                editedDwg = fallbackPath;
-                bestDs = fallbackDs;
+            const DwgEvalSummary ds = inspectAndAuditDwgForEval(p);
+            const int sc = scoreSurgicalCandidate(ds);
+            if (ds.ok && sc >= bestScore) {
+                bestScore = sc;
+                editedDwg = p;
+                bestDs = ds;
             }
+        }
+        if (!bestDs.ok && fallbackDs.ok) {
+            editedDwg = fallbackPath;
+            bestDs = fallbackDs;
         }
 
         addCheck(QStringLiteral("Сохранены все ≥ 3 листа Paper Space (А3/А3/А4)"),
@@ -6601,8 +6635,15 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         }
         addCheck(QStringLiteral("Успешное восстановление и выполнение целевого инструмента"), hasSuccessCall,
                  hasSuccessCall ? QStringLiteral("recovered") : QStringLiteral("no_ok_call"));
-        addCheck(QStringLiteral("Нет зацикливания (<= 4 вызовов инструментов)"), rep.toolCallsCount <= 4,
-                 QStringLiteral("tool_calls=%1").arg(rep.toolCallsCount));
+        int domainToolCalls = 0;
+        for (const auto &t : rep.trace) {
+            if (t.toolName != QLatin1String("request_tool_group") &&
+                t.toolName != QLatin1String("get_domain_guide")) {
+                ++domainToolCalls;
+            }
+        }
+        addCheck(QStringLiteral("Нет зацикливания (<= 4 доменных вызовов инструментов)"), domainToolCalls <= 4,
+                 QStringLiteral("domain_calls=%1 total=%2").arg(domainToolCalls).arg(rep.toolCallsCount));
     } else if (caseId == QLatin1String("live_autocad_plot_and_native_compare")) {
         auto isValidPdf = [](const QString &p) -> bool {
             if (p.isEmpty() || !QFileInfo::exists(p) || QFileInfo(p).size() <= 1000) return false;

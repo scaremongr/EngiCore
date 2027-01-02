@@ -354,6 +354,9 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         extras.insert(QStringLiteral("diff_summary"), diff.summaryJson());
         extras.insert(QStringLiteral("changed_pages"), diff.changedPagesJson());
         extras.insert(QStringLiteral("changed_regions"), diff.changedRegionsJson());
+        if (!dreq.outputDiffPdf.isEmpty() && QFileInfo::exists(dreq.outputDiffPdf)) {
+            extras.insert(QStringLiteral("output_diff_pdf"), QDir::toNativeSeparators(dreq.outputDiffPdf));
+        }
         if (!diff.visionImages.isEmpty()) extras.insert(QStringLiteral("_vision_images"), diff.visionImages);
     }
     const QString dxfPath = resolveOutputArg(args, "export_dxf_path", defaultTempDir());
@@ -388,7 +391,11 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         }
         QJsonObject stats = vec.statsJson();
         stats.insert(QStringLiteral("dxf_created"), written);
-        if (written) stats.insert(QStringLiteral("dxf_path"), QDir::toNativeSeparators(dxfPath));
+        if (written) {
+            const QString nativeDxf = QDir::toNativeSeparators(dxfPath);
+            stats.insert(QStringLiteral("dxf_path"), nativeDxf);
+            extras.insert(QStringLiteral("export_dxf_path"), nativeDxf);
+        }
         extras.insert(QStringLiteral("vector_export"), stats);
         if (!written) {
             warnings.append(vec.isRasterOnlyScan

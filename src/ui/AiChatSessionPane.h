@@ -565,6 +565,7 @@ private:
     QHash<QString, QString> mActiveTwinDraftByTargetPath; // Latest local project_twin.json draft in Plan Mode
     AiWorkspaceOverlay mWorkspaceOverlay; // Universal virtual workspace draft overlay (W3-04)
     AiTurnFileRollbackJournal mLastTurnFileJournal; // Per-turn file rollback journal for Autonomous mode (S2-06)
+    bool stagesLocalFolderWrites() const;
     void syncWorkspaceOverlayConfig();
     void updateUndoTurnBarUi();
     QString resolveLocalToolFilePath(const QString &rawPath) const;
@@ -591,8 +592,8 @@ private:
     QPushButton *mAttachActionsBtn = nullptr;
     QMenu *mAttachActionsMenu = nullptr;
     QPushButton *mRegisterCorrBtn = nullptr;
-    QPushButton *mReviewDocsBtn = nullptr;
-    QGridLayout *mAttachChipsLayout = nullptr;
+    QPushButton *mClearAttachBtn = nullptr;
+    QLayout *mAttachChipsLayout = nullptr;
     bool mAttachBarCollapsed = false;
     QList<AiAttachedDoc> mAttachedDocs;
     QStringList mAttachedLocalFiles;

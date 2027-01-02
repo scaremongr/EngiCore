@@ -1266,15 +1266,26 @@ QString AiEditSelfVerificationGate::extractTargetPathForTool(const QString &tool
                                                              const QJsonObject &rawToolResult)
 {
     const QJsonObject resObj = rawToolResult.value(QStringLiteral("result")).toObject();
-    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("pdf_album_path"),
+    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("output_diff_pdf"),
+                             QStringLiteral("diff_pdf_path"), QStringLiteral("export_dxf_path"),
+                             QStringLiteral("dxf_path"), QStringLiteral("pdf_album_path"),
                              QStringLiteral("booklet_pdf_path"), QStringLiteral("output_pdf"),
                              QStringLiteral("staged_target_path"), QStringLiteral("output_xlsx"),
-                             QStringLiteral("output_docx"), QStringLiteral("output_dwg"),
-                             QStringLiteral("file_path")}) {
+                             QStringLiteral("output_docx"), QStringLiteral("output_dwg")}) {
         const QString v = resObj.value(k).toString().trimmed();
         if (!v.isEmpty()) return v;
     }
-    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("output_pdf"),
+    const QString nestedDiffPdf = resObj.value(QStringLiteral("diff_summary")).toObject()
+                                      .value(QStringLiteral("output_diff_pdf")).toString().trimmed();
+    if (!nestedDiffPdf.isEmpty()) return nestedDiffPdf;
+    const QString nestedDxf = resObj.value(QStringLiteral("vector_export")).toObject()
+                                  .value(QStringLiteral("dxf_path")).toString().trimmed();
+    if (!nestedDxf.isEmpty()) return nestedDxf;
+    const QString resFilePath = resObj.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!resFilePath.isEmpty()) return resFilePath;
+
+    for (const QString &k : {QStringLiteral("output_path"), QStringLiteral("output_diff_pdf"),
+                             QStringLiteral("export_dxf_path"), QStringLiteral("output_pdf"),
                              QStringLiteral("output_xlsx"), QStringLiteral("output_docx"),
                              QStringLiteral("output_dwg"), QStringLiteral("file_path"),
                              QStringLiteral("dwg_path"), QStringLiteral("input_path"),

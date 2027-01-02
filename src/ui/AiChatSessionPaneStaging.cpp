@@ -212,13 +212,13 @@ void AiChatSessionPane::updateTwinStatusUi()
         }
     }
     if (mTwinCheckSyncBtn) {
-        mTwinCheckSyncBtn->setVisible(!mAttachBarCollapsed && !mAttachedLocalFolders.isEmpty());
+        mTwinCheckSyncBtn->setVisible(!mAttachBarCollapsed && hasTwin);
     }
     if (mTwinProjectTeamBtn) {
         mTwinProjectTeamBtn->setVisible(!mAttachBarCollapsed && hasTwin);
     }
     if (mAttachTwinRowWidget) {
-        mAttachTwinRowWidget->setVisible(!mAttachBarCollapsed && (hasTwin || !mAttachedLocalFolders.isEmpty()));
+        mAttachTwinRowWidget->setVisible(!mAttachBarCollapsed && hasTwin);
     }
     emit projectTwinStatusChanged(summary, tip, hasTwin, allInSync, firstFolder);
 }
@@ -2266,9 +2266,18 @@ QString AiChatSessionPane::buildAttachedFolderTwinDigestBlock(const QString &fol
         .arg(digest.markdown);
 }
 
+bool AiChatSessionPane::stagesLocalFolderWrites() const
+{
+    if (mExecutionMode != AiExecutionMode::PlanStaging) {
+        return false;
+    }
+    const bool hasHostDms = AiHostRegistry::hasCustomHost() && AiHostRegistry::host()->hasHostDomainGuide();
+    return !hasHostDms;
+}
+
 void AiChatSessionPane::syncWorkspaceOverlayConfig()
 {
-    const AiWorkspaceOverlayMode oMode = (mExecutionMode == AiExecutionMode::PlanStaging)
+    const AiWorkspaceOverlayMode oMode = stagesLocalFolderWrites()
         ? AiWorkspaceOverlayMode::PlanStaging
         : AiWorkspaceOverlayMode::Autonomous;
     mWorkspaceOverlay.configure(oMode, mAttachedLocalFolders, AiCadOfficeEngine::defaultTempDir());
@@ -3613,7 +3622,7 @@ void AiChatSessionPane::updateUndoTurnBarUi()
 {
     if (!mBusy) mLastTurnFileJournal.recordTurnFinished(); // also after a cancelled tool
     if (!mUndoTurnBar || !mUndoTurnLabel || !mUndoTurnFilesBtn) return;
-    const bool show = (mExecutionMode != AiExecutionMode::PlanStaging) && mLastTurnFileJournal.hasRollbackableChanges();
+    const bool show = !stagesLocalFolderWrites() && mLastTurnFileJournal.hasRollbackableChanges();
     mUndoTurnBar->setVisible(show);
     mUndoTurnFilesBtn->setVisible(show);
     if (show) {
