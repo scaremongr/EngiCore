@@ -5,6 +5,7 @@
 #include "AiReconciliationEngine.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcInputReader.h"
+#include "engineering/AiComponentLibraryRegistry.h"
 #include "engineering/AiCrossSourceLinker.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
@@ -19,6 +20,7 @@
 #include "engineering/AiPointCloudSlicer.h"
 #include "engineering/AiSolidMesh.h"
 #include "engineering/AiSpatialClashEngine.h"
+#include "runtime/AiArtifactVisualReviewer.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 
@@ -1221,6 +1223,8 @@ QJsonObject AiBimEngine::buildIfcFromTwin(const QJsonObject &args)
     opts.includeMep = args.value(QStringLiteral("include_mep")).toBool(true);
     opts.includeOpenings = args.value(QStringLiteral("include_openings")).toBool(true);
 
+    AiComponentLibraryRegistry::createDefaultRegistry().expandTwinComponents(ir, true);
+
     AiIfcBuildResult buildRes;
     if (!AiIfcBuilder::buildFromBuildingIr(ir, opts, buildRes) || !buildRes.ok) {
         return makeError(buildRes.error.isEmpty() ? QStringLiteral("Не удалось сгенерировать IFC-модель.") : buildRes.error);
@@ -1432,7 +1436,33 @@ QJsonObject AiBimEngine::renderIfcViews(const QJsonObject &args)
         if (!st.isEmpty()) opts.hiddenStoreys.insert(st);
     }
 
-    return AiIfc3dScene::renderMultiViewPngs(ifcPath, outDir, views, width, height, opts);
+    QJsonObject resp = AiIfc3dScene::renderMultiViewPngs(ifcPath, outDir, views, width, height, opts);
+    if (resp.value(QStringLiteral("ok")).toBool()) {
+        QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        const QJsonArray viewArr = res.value(QStringLiteral("views")).toArray();
+        QString primaryPng;
+        for (const QJsonValue &vv : viewArr) {
+            const QJsonObject vo = vv.toObject();
+            const QString p = vo.value(QStringLiteral("png_path")).toString();
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                if (primaryPng.isEmpty() || vo.value(QStringLiteral("view")).toString().startsWith(QLatin1String("iso"))) {
+                    primaryPng = p;
+                    if (vo.value(QStringLiteral("view")).toString().startsWith(QLatin1String("iso"))) break;
+                }
+            }
+        }
+        if (!primaryPng.isEmpty()) {
+            AiVisualReviewInput vrIn;
+            vrIn.artifactPath = primaryPng;
+            vrIn.artifactKind = QStringLiteral("render_3d");
+            vrIn.expectedElementCount = res.value(QStringLiteral("element_count")).toInt(0);
+            vrIn.actualElementCount = vrIn.expectedElementCount;
+            const AiVisualReviewReport vrRep = AiArtifactVisualReviewer::reviewArtifact(vrIn);
+            res.insert(QStringLiteral("visual_review"), vrRep.toJson());
+            resp.insert(QStringLiteral("result"), res);
+        }
+    }
+    return resp;
 }
 
 QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)

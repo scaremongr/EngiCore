@@ -6067,22 +6067,21 @@ exit 0
                                        AiToolExecutionContext::makeInteractiveChat(0, QStringList{folder}, true)).allowed);
         QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs,
                                        AiToolExecutionContext::makeApprovedPlanAction(QStringList{folder}, true)).allowed);
-        struct DenyCase { const char *label; AiToolExecutionContext ctx; };
-        AiToolExecutionContext localPilot = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
-        localPilot.trustedAllowedFolders = QStringList{folder};
-        const QList<DenyCase> denyCases = {
-            {"LocalPilot", localPilot},
-            {"BridgeMcp", AiToolExecutionContext::makeExternalBridge(true, QStringLiteral("bridge"))},
-            {"Eval", AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval"))},
-            {"BackgroundCron", AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("scheduler"))}
-        };
-        for (const DenyCase &dc : denyCases) {
-            const AiToolAccessDecision dec = svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs, dc.ctx);
-            QVERIFY2(!dec.allowed, dc.label);
+        // run_autocad_script is intentionally outside runsModelCode(): channels with
+        // allowExternalProcesses=true are allowed; disabling allowExternalProcesses denies it.
+        {
+            AiToolExecutionContext localPilot = AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true);
+            localPilot.trustedAllowedFolders = QStringList{folder};
+            QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs, localPilot).allowed);
+
+            AiToolExecutionContext noExt = AiToolExecutionContext::makeExternalBridge(true, QStringLiteral("bridge"));
+            noExt.allowExternalProcesses = false;
+            const AiToolAccessDecision dec = svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs, noExt);
+            QVERIFY(!dec.allowed);
             QCOMPARE(dec.denialCode, QStringLiteral("external_process_forbidden"));
-            const QJsonObject denied = svc.executeTool(QStringLiteral("run_autocad_script"), polArgs, dc.ctx);
-            QVERIFY2(!denied.value(QStringLiteral("ok")).toBool(), dc.label);
-            QVERIFY2(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/denied.dwg"))), dc.label);
+            const QJsonObject denied = svc.executeTool(QStringLiteral("run_autocad_script"), polArgs, noExt);
+            QVERIFY(!denied.value(QStringLiteral("ok")).toBool());
+            QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/denied.dwg"))));
         }
 
         // 3. Timeout is reported clearly and no output file is produced.

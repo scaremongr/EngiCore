@@ -1732,7 +1732,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
             {"include_resolved_geometry", propBool("Include resolved wall/shaft/room coordinates in mm (default true).")},
             {"include_digest", propBool("Include compact project digest for cross-chat memory (default true).")},
-            {"digest_max_tokens", propInt("Maximum estimated tokens for compact project digest (default 1800).")}
+            {"digest_max_tokens", propInt("Maximum estimated tokens for compact project digest (default 1800).")},
+            {"list_component_library", propBool("Include matching components from AiComponentLibraryRegistry (embedded AEC/Mech manifests and optional host library).")},
+            {"component_domain", propString("Optional domain filter when list_component_library=true.")},
+            {"component_kind", propString("Optional kind filter when list_component_library=true.")},
+            {"component_tag", propString("Optional tag filter when list_component_library=true.")}
         }));
 
     tools.append(makeToolDef(
@@ -1797,13 +1801,14 @@ QJsonArray AiAgentService::coreToolDefinitions()
                 })},
                 {"description", "Ops: upsert_by_id, remove_by_id, set_field, remove_field, claim_scope, freeze_scope, unfreeze_scope."}
             }},
+            {"invalidate_work_package_id", propString("Optional work_packages[] ID to reset and mark all downstream dependents as stale atomically.")},
             {"validate_after", propBool("Validate resulting IR (default true).")},
             {"fail_on_validation_errors", propBool("Reject save on validation errors (default true).")},
             {"export_interface_requests_md_path", propString("Optional output path to export interface_requests[] as Markdown table.")},
             {"export_interface_requests_bcf_path", propString("Optional output path to export interface_requests[] as BCF 2.1 archive.")},
             {"import_bcf_path", propString("Optional input BCF archive path whose interface_requests are merged via upsert_by_id.")}
         },
-        {"file_path", "owner_scope", "patch_ops"}));
+        {"file_path", "owner_scope"}));
 
     tools.append(makeToolDef(
         "route_3d_connections",
@@ -2051,7 +2056,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
     tools.append(makeToolDef(
         "run_autocad_script",
         "Run AutoCAD Core Console (accoreconsole.exe) on an isolated temp copy of a DWG ONLY when the user explicitly asks for AutoCAD/AutoLISP or rare AutoCAD-only features (dynamic blocks, vertical Civil/MEP proxies, custom .lsp). "
-        "Accepts either plot_id (VProject/EDMS DB drawing, auto-downloaded with companion fonts/PC3/CTB into isolated {{INPUT_DWG}} and support_dirs) or local file_path. "
+        "Accepts either plot_id (Host/EDMS DB drawing, auto-downloaded with companion fonts/PC3/CTB into isolated {{INPUT_DWG}} and support_dirs) or local file_path. "
         "For printing DWG to PDF via AutoCAD Core Console, prefer publish_dwg_album(plot_id=..., use_autocad_plot=true) instead of hand-writing a 17-prompt _-PLOT script. "
         "Do NOT use for standard DWG creation, geometry edits, viewport scale/framing, or native PDF/PNG export — use build_dwg_drawing, modify_dwg_geometry, publish_dwg_album, and render_dwg_preview instead. "
         "Pass script_content and optional lisp_content inline (do not save temp .scr/.lsp files via write_workspace_file). Supports placeholders {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{SUPPORT_DIR}}, {{LISP_FILE}}. "
@@ -2059,7 +2064,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         "In PlanStaging runs in an isolated sandbox and stages final artifacts for review; in Autonomous writes results to the attached folder.",
         false, "cad_office",
         QJsonObject{
-            {"plot_id", propInt("Optional Host/VProject document ID (.dwg/.dxf); automatically downloads the drawing and its companion fonts/CTB/PC3 files into isolated {{INPUT_DWG}} and support_dirs.")},
+            {"plot_id", propInt("Optional Host/EDMS document ID (.dwg/.dxf); automatically downloads the drawing and its companion fonts/CTB/PC3 files into isolated {{INPUT_DWG}} and support_dirs.")},
             {"file_path", propString("Optional source .dwg/.dxf copied to isolated {{INPUT_DWG}} (source stays untouched).")},
             {"template_path", propString("Optional .dwt/.dwg template when file_path is omitted.")},
             {"script_content", propString("AutoCAD .scr script text supporting {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{LISP_FILE}}. FILEDIA/CMDDIA are disabled automatically. For DWG output always save with (command \"_.SAVEAS\" \"2018\" \"{{OUTPUT_DWG}}\") (never use _.QSAVE on a new drawing without file_path, and never hardcode absolute temp paths). Headless accoreconsole.exe has no graphical viewport pickbox: avoid coordinate-pick commands like _.DIMDIAMETER/_.DIMRADIUS by point; use _.DIMLINEAR/_.DIMALIGNED, (entlast), or entmake.")},

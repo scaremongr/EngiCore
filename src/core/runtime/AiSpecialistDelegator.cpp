@@ -811,6 +811,52 @@ AiProjectTeamReport AiSpecialistDelegator::runProjectTeam(const AiProjectTeamReq
         if (!twinDir.isEmpty() && !readRoots.contains(twinDir)) readRoots << twinDir;
     }
 
+    const QString teamCkDir = (!report.projectRootDir.isEmpty())
+        ? QDir(report.projectRootDir).filePath(QStringLiteral(".engicore_checkpoints"))
+        : QString();
+    auto syncTeamWorkPackage = [&](const AiProjectTeamTaskSpec &task,
+                                   const QString &newStatus,
+                                   const QString &summaryText) {
+        if (request.twinFilePath.isEmpty() || !QFileInfo::exists(request.twinFilePath)) return;
+        AiBuildingIr wpIr;
+        if (!AiBuildingIr::loadFromFile(request.twinFilePath, wpIr, nullptr) || wpIr.workPackages.isEmpty()) return;
+        const QString discLow = task.disciplineCode.trimmed().toLower();
+        const QString taskLow = task.taskId.trimmed().toLower();
+        bool changed = false;
+        AiWorkPackageSpec matchedPkg;
+        for (AiWorkPackageSpec &wp : wpIr.workPackages) {
+            const QString idLow = wp.id.trimmed().toLower();
+            const QString scopeLow = wp.ownerScope.trimmed().toLower();
+            const bool match = (!taskLow.isEmpty() && idLow == taskLow) ||
+                               (!discLow.isEmpty() && (idLow.contains(discLow) || scopeLow.contains(discLow)));
+            if (!match) continue;
+            wp.status = newStatus;
+            wp.lastIrSha256 = wpIr.computeModelSha256();
+            matchedPkg = wp;
+            changed = true;
+            break;
+        }
+        if (!changed) return;
+        wpIr.saveToFile(request.twinFilePath, nullptr);
+        if (!teamCkDir.isEmpty() && newStatus != QLatin1String("running")) {
+            AiRunCheckpointStore store(teamCkDir);
+            AiRunCheckpoint ck;
+            ck.runId = QStringLiteral("wp_%1").arg(matchedPkg.id);
+            ck.sessionId = QStringLiteral("project_team");
+            ck.channel = QStringLiteral("project_team");
+            ck.state = (newStatus == QLatin1String("verified")) ? AiAgentRunState::Completed : AiAgentRunState::Failed;
+            ck.decisions = QStringList{
+                QStringLiteral("package_id=%1").arg(matchedPkg.id),
+                QStringLiteral("owner_scope=%1").arg(matchedPkg.ownerScope),
+                QStringLiteral("status=%1").arg(newStatus),
+                QStringLiteral("ir_sha256=%1").arg(matchedPkg.lastIrSha256)
+            };
+            ck.finalAnswer = summaryText;
+            ck.savedAtUtcMs = QDateTime::currentMSecsSinceEpoch();
+            store.saveCheckpointAtomic(ck, nullptr);
+        }
+    };
+
     QStringList priorDisciplineSummaries;
     const int total = report.plan.size();
     for (int idx = 0; idx < total; ++idx) {
@@ -843,6 +889,7 @@ AiProjectTeamReport AiSpecialistDelegator::runProjectTeam(const AiProjectTeamReq
             break;
         }
 
+        syncTeamWorkPackage(task, QStringLiteral("running"), QString());
         if (callbacks.onSpecialistStarted) {
             callbacks.onSpecialistStarted(task, idx, total);
         }
@@ -878,6 +925,8 @@ AiProjectTeamReport AiSpecialistDelegator::runProjectTeam(const AiProjectTeamReq
 
         report.proposals.append(prop);
         report.totalBlockedWriteAttempts += prop.blockedWriteAttempts;
+        syncTeamWorkPackage(task, prop.ok ? QStringLiteral("verified") : QStringLiteral("needs_fix"),
+                            prop.ok ? prop.summary : prop.error);
         if (prop.ok) {
             ++report.completedDisciplines;
             report.totalFindings += prop.findingsCount;

@@ -572,6 +572,8 @@ private:
     void updateUndoTurnBarUi();
     QString resolveLocalToolFilePath(const QString &rawPath) const;
     QString resolveActiveTwinDraftForArgs(const QJsonObject &args) const;
+    QString findActiveWorkspaceTwinPath() const;
+    void refreshStageProgressFromWorkspace();
     QString activeDwgDraftPathForPlot(int plotId) const;
     int findTrackedDraftPlotIdByPath(const QString &filePath) const;
 

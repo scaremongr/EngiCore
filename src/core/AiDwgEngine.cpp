@@ -7,6 +7,7 @@
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
+#include "runtime/AiArtifactVisualReviewer.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -2773,6 +2774,16 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
         {"images", renderedMeta},
         {"_vision_images", visionImages}
     };
+    if (!renderedImgPaths.isEmpty() && QFileInfo::exists(renderedImgPaths.first())) {
+        AiVisualReviewInput vrIn;
+        vrIn.artifactPath = renderedImgPaths.first();
+        vrIn.artifactKind = QStringLiteral("sheet_2d");
+        if (args.value(QStringLiteral("quality_report")).isObject()) {
+            vrIn.qualityReport = args.value(QStringLiteral("quality_report")).toObject();
+        }
+        const AiVisualReviewReport vrRep = AiArtifactVisualReviewer::reviewArtifact(vrIn);
+        out.insert(QStringLiteral("visual_review"), vrRep.toJson());
+    }
     const QJsonObject okResp = makeOk(out);
     if (!previewCacheKey.isEmpty() && !useAutoCadPlot) {
         QMutexLocker lk(&dwgPreviewCacheMutex());

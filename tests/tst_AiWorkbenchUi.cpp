@@ -348,6 +348,7 @@ private slots:
     void testS603PreviewPaneStlLiveReload();
     void testW8StandaloneQualityMonitoringUserJourneyAndVisualAudit();
     void testW9R303DomainNeutralStageProgressPanelLightDarkAndWatchdog();
+    void testW9StageProgressPanelLiveSyncInChatPane();
 
 private:
     TestHost m_host;
@@ -1741,6 +1742,71 @@ void tst_AiWorkbenchUi::testW9R303DomainNeutralStageProgressPanelLightDarkAndWat
         QVERIFY(!pane->stageProgressPanel()->isVisible());
         win.close();
     }
+}
+
+void tst_AiWorkbenchUi::testW9StageProgressPanelLiveSyncInChatPane()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString briefDir = tmp.filePath(QStringLiteral("00_Brief"));
+    QDir().mkpath(briefDir);
+    const QString twinPath = QDir(briefDir).filePath(QStringLiteral("project_twin.json"));
+
+    AiBuildingIr ir;
+    ir.schemaVersion = 1;
+    ir.domain = QStringLiteral("mech_assembly_v1");
+    ir.project.code = QStringLiteral("UI-SYNC");
+    ir.project.name = QStringLiteral("Stage Sync Test");
+    AiWorkPackageSpec p1;
+    p1.id = QStringLiteral("pkg_frame");
+    p1.title = QStringLiteral("Frame");
+    p1.ownerScope = QStringLiteral("frame");
+    p1.status = QStringLiteral("verified");
+    AiWorkPackageSpec p2;
+    p2.id = QStringLiteral("pkg_docs");
+    p2.title = QStringLiteral("Docs");
+    p2.ownerScope = QStringLiteral("docs");
+    p2.dependsOn = {QStringLiteral("pkg_frame")};
+    p2.status = QStringLiteral("verified");
+    ir.workPackages = {p1, p2};
+    QVERIFY(ir.saveToFile(twinPath));
+
+    AiStandaloneMainWindow win;
+    win.resize(960, 720);
+    win.show();
+    QTest::qWait(30);
+    AiChatSessionPane *pane = win.chatDock()->activeSessionPane();
+    QVERIFY(pane != nullptr);
+    QVERIFY(pane->stageProgressPanel() != nullptr);
+    QVERIFY(!pane->stageProgressPanel()->isVisible());
+
+    pane->attachLocalFolders(QStringList{tmp.path()});
+    QTest::qWait(40);
+    QCOMPARE(pane->stageProgressPanel()->packageCount(), 2);
+    QVERIFY(pane->stageProgressPanel()->isVisible());
+
+    emit pane->stageProgressPanel()->restartStageRequested(QStringLiteral("pkg_frame"));
+    QTest::qWait(30);
+
+    AiBuildingIr after;
+    QVERIFY(AiBuildingIr::loadFromFile(twinPath, after));
+    QCOMPARE(after.workPackages.at(0).status, QStringLiteral("stale"));
+    QCOMPARE(after.workPackages.at(1).status, QStringLiteral("stale"));
+    bool foundPrefill = false;
+    for (QPlainTextEdit *ed : pane->findChildren<QPlainTextEdit *>()) {
+        if (ed->toPlainText().contains(QStringLiteral("pkg_frame"))) {
+            foundPrefill = true;
+            ed->clear();
+        }
+    }
+    for (QTextEdit *ed : pane->findChildren<QTextEdit *>()) {
+        if (ed->toPlainText().contains(QStringLiteral("pkg_frame"))) {
+            foundPrefill = true;
+            ed->clear();
+        }
+    }
+    QVERIFY(foundPrefill);
+    win.close();
 }
 
 QTEST_MAIN(tst_AiWorkbenchUi)

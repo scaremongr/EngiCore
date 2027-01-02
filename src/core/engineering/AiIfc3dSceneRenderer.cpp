@@ -2438,7 +2438,7 @@ QJsonObject AiIfc3dScene::renderMultiViewPngs(const QString &ifcPath,
 
     AiIfc3dScene scene;
     QString err;
-    if (!scene.loadFromIfcFile(ifcPath, &err)) {
+    if (!scene.loadModelFile(ifcPath, &err)) {
         return makeErr(err);
     }
 

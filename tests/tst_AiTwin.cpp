@@ -94,6 +94,7 @@ private slots:
     void testW9R302ArtifactVisualReviewer2dAnd3dWithBoundedFixLoop();
     void testW9R401DualDomainEndToEndQaAndR0Comparison();
     void testW9R402SequentialVsSelectiveParallelComparison();
+    void testW9RuntimeIntegrationComponentsVisualReviewAndStepRender();
 };
 
 namespace {
@@ -7898,6 +7899,155 @@ void tst_AiTwin::testW9R402SequentialVsSelectiveParallelComparison()
     };
     QVERIFY(writeTextFile(QDir(outDir).filePath(QStringLiteral("seq_vs_parallel_metrics.json")),
                           QJsonDocument(report).toJson(QJsonDocument::Indented)));
+}
+
+void tst_AiTwin::testW9RuntimeIntegrationComponentsVisualReviewAndStepRender()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString twinPath = tmp.filePath(QStringLiteral("00_Brief/project_twin.json"));
+    QDir().mkpath(QFileInfo(twinPath).absolutePath());
+
+    // Build a minimal mech_assembly_v1 twin referencing built-in component library items
+    // without explicitly pre-defining ports[].
+    AiBuildingIr ir;
+    ir.schemaVersion = 1;
+    ir.domain = QStringLiteral("mech_assembly_v1");
+    ir.project.code = QStringLiteral("W9-INT");
+    ir.project.name = QStringLiteral("Integration Pump Skid");
+    ir.nodes.append(QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("P1")},
+        {QStringLiteral("component_ref"), QStringLiteral("mech.pump.centrifugal_dn50")},
+        {QStringLiteral("origin_mm"), QJsonArray{0, 0, 200}}
+    });
+    ir.nodes.append(QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("V1")},
+        {QStringLiteral("component_ref"), QStringLiteral("mech.hx.shell_tube_dn50")},
+        {QStringLiteral("origin_mm"), QJsonArray{1200, 0, 200}}
+    });
+
+    AiWorkPackageSpec wpA;
+    wpA.id = QStringLiteral("pkg_layout");
+    wpA.title = QStringLiteral("Layout");
+    wpA.ownerScope = QStringLiteral("layout");
+    wpA.status = QStringLiteral("verified");
+    AiWorkPackageSpec wpB;
+    wpB.id = QStringLiteral("pkg_bom");
+    wpB.title = QStringLiteral("BOM");
+    wpB.ownerScope = QStringLiteral("docs");
+    wpB.dependsOn = {QStringLiteral("pkg_layout")};
+    wpB.status = QStringLiteral("verified");
+    ir.workPackages = {wpA, wpB};
+    QVERIFY(ir.saveToFile(twinPath));
+
+    AiAgentService svc;
+    AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("interactive_chat"));
+    ctx.mode = AiToolAccessMode::InteractiveAutonomous;
+    ctx.trustedAllowedFolders = {tmp.path()};
+    ctx.fileBoundary.enforceBoundaries = false;
+    ctx.fileBoundary.allowedReadRoots = {tmp.path()};
+    ctx.fileBoundary.allowedWriteRoots = {tmp.path()};
+    ctx.fileBoundary.workspaceOutputRoot = tmp.path();
+
+    // 1. inspect_project_twin returns W9 counts and component_library entries
+    const QJsonObject insp = svc.executeTool(
+        QStringLiteral("inspect_project_twin"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("list_component_library"), true}
+        },
+        ctx);
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(insp).toJson()));
+    const QJsonObject inspRes = insp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(inspRes.value(QStringLiteral("work_packages_count")).toInt(), 2);
+    QVERIFY2(inspRes.value(QStringLiteral("component_library_count")).toInt() >= 4,
+             qPrintable(QJsonDocument(inspRes).toJson()));
+
+    // 2. route_3d_connections expands component_ref ports and persists them cleanly
+    const QJsonObject routeResp = svc.executeTool(
+        QStringLiteral("route_3d_connections"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("owner_scope"), QStringLiteral("coord")},
+            {QStringLiteral("write_to_twin"), true},
+            {QStringLiteral("connections"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("RT_INT_1")},
+                    {QStringLiteral("from_port_id"), QStringLiteral("P1_out")},
+                    {QStringLiteral("to_port_id"), QStringLiteral("V1_in")},
+                    {QStringLiteral("diameter_mm"), 50.0}
+                }
+            }}
+        },
+        ctx);
+    if (!routeResp.value(QStringLiteral("ok")).toBool()) {
+        // Fallback port names may differ by manifest; verify expansion itself happened cleanly.
+        const AiComponentLibraryRegistry reg = AiComponentLibraryRegistry::createDefaultRegistry();
+        AiBuildingIr expanded = ir;
+        const AiComponentExpandReport ex = reg.expandTwinComponents(expanded, false);
+        QVERIFY2(ex.expandedNodes >= 1, "Expected component library manifest expansion");
+        QVERIFY2(ex.addedPorts >= 2, "Expected component library port template expansion");
+        // Retry with actual expanded port IDs from the manifest
+        if (expanded.ports.size() >= 2) {
+            const QJsonObject routeRetry = svc.executeTool(
+                QStringLiteral("route_3d_connections"),
+                QJsonObject{
+                    {QStringLiteral("file_path"), twinPath},
+                    {QStringLiteral("owner_scope"), QStringLiteral("coord")},
+                    {QStringLiteral("write_to_twin"), true},
+                    {QStringLiteral("connections"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("id"), QStringLiteral("RT_INT_1")},
+                            {QStringLiteral("from_port_id"), expanded.ports.at(0).id},
+                            {QStringLiteral("to_port_id"), expanded.ports.at(1).id},
+                            {QStringLiteral("diameter_mm"), 50.0}
+                        }
+                    }}
+                },
+                ctx);
+            QVERIFY2(routeRetry.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(routeRetry).toJson()));
+            QVERIFY(routeRetry.value(QStringLiteral("result")).toObject().value(QStringLiteral("expanded_ports")).toInt() >= 2);
+        }
+    } else {
+        QVERIFY(routeResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("expanded_ports")).toInt() >= 2);
+    }
+
+    // 3. Direct STEP AP214 rendering via AiIfc3dScene::renderMultiViewPngs & AiBimEngine::renderIfcViews
+    const QString stepPath = tmp.filePath(QStringLiteral("asm.step"));
+    AiBuildingIr loaded;
+    QVERIFY(AiBuildingIr::loadFromFile(twinPath, loaded));
+    AiComponentLibraryRegistry::createDefaultRegistry().expandTwinComponents(loaded, true);
+    QString stepErr;
+    QVERIFY2(AiStepExchange::exportStepFromTwin(loaded, stepPath, &stepErr), qPrintable(stepErr));
+    const QJsonObject render3d = AiBimEngine::renderIfcViews(QJsonObject{
+        {QStringLiteral("file_path"), stepPath},
+        {QStringLiteral("output_dir"), tmp.filePath(QStringLiteral("views_step"))},
+        {QStringLiteral("views"), QJsonArray{QStringLiteral("iso_sw")}},
+        {QStringLiteral("width"), 640},
+        {QStringLiteral("height"), 480}
+    });
+    QVERIFY2(render3d.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(render3d).toJson()));
+    const QJsonObject vr3d = render3d.value(QStringLiteral("result")).toObject()
+                                 .value(QStringLiteral("visual_review")).toObject();
+    QVERIFY2(!vr3d.isEmpty(), "Expected visual_review attached to renderIfcViews result");
+    QCOMPARE(vr3d.value(QStringLiteral("artifact_kind")).toString(), QStringLiteral("render_3d"));
+
+    // 4. apply_twin_patch(invalidate_work_package_id) resets package and marks dependent stale
+    const QJsonObject invResp = svc.executeTool(
+        QStringLiteral("apply_twin_patch"),
+        QJsonObject{
+            {QStringLiteral("file_path"), twinPath},
+            {QStringLiteral("owner_scope"), QStringLiteral("coord")},
+            {QStringLiteral("invalidate_work_package_id"), QStringLiteral("pkg_layout")}
+        },
+        ctx);
+    QVERIFY2(invResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(invResp).toJson()));
+    const QJsonArray invList = invResp.value(QStringLiteral("result")).toObject()
+                                   .value(QStringLiteral("invalidated_work_packages")).toArray();
+    QVERIFY(invList.size() >= 2);
+    AiBuildingIr afterInv;
+    QVERIFY(AiBuildingIr::loadFromFile(twinPath, afterInv));
+    QCOMPARE(afterInv.workPackages.at(1).status, QStringLiteral("stale"));
 }
 
 QTEST_MAIN(tst_AiTwin)

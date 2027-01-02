@@ -2,6 +2,7 @@
 
 #include "AiHostBridge.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QHash>
@@ -641,6 +642,18 @@ AiComponentLibraryRegistry AiComponentLibraryRegistry::createDefaultRegistry()
     const QString rel = QStringLiteral("contracts/v1/component_library");
     if (QDir(rel).exists()) {
         reg.loadManifestDirectory(rel, nullptr);
+        return reg;
+    }
+    if (QCoreApplication::instance()) {
+        QDir probe(QCoreApplication::applicationDirPath());
+        for (int depth = 0; depth < 4; ++depth) {
+            const QString cand = probe.filePath(rel);
+            if (QDir(cand).exists()) {
+                reg.loadManifestDirectory(cand, nullptr);
+                break;
+            }
+            if (!probe.cdUp()) break;
+        }
     }
     return reg;
 }

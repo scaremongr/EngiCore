@@ -718,7 +718,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     });
     configureCompactTable(
         mCompareTable,
-        {300, 105, 95, 95, 95, 130, 80, 82, 115},
+        {300, 105, 95, 95, 95, 150, 80, 82, 115},
         {
             tr("Общий кейс, присутствующий в обоих сравниваемых прогонах"),
             tr("Категория кейса"),

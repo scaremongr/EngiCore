@@ -2497,6 +2497,23 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
         return delta;
     }
 
+    if (type == QLatin1String("message") &&
+        obj.value(QStringLiteral("role")).toString() == QLatin1String("assistant")) {
+        const QString content = obj.value(QStringLiteral("content")).toString();
+        if (!content.isEmpty()) {
+            const bool isDelta = obj.value(QStringLiteral("delta")).toBool(false);
+            if (isDelta) {
+                sawTextDelta = true;
+                accumulatedText.append(content);
+                delta.textDelta = filterStreamingToolTags(content);
+            } else if (!sawTextDelta) {
+                accumulatedText.append(content);
+                delta.textDelta = filterStreamingToolTags(content);
+            }
+        }
+        return delta;
+    }
+
     // 3. Unified result / error events across CLIs
     if (type == QLatin1String("result")) {
         if (obj.contains(QStringLiteral("usage")) && obj.value(QStringLiteral("usage")).isObject()) {

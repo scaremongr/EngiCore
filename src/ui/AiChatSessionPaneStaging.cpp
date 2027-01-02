@@ -220,6 +220,7 @@ void AiChatSessionPane::updateTwinStatusUi()
     if (mAttachTwinRowWidget) {
         mAttachTwinRowWidget->setVisible(!mAttachBarCollapsed && hasTwin);
     }
+    refreshStageProgressFromWorkspace();
     emit projectTwinStatusChanged(summary, tip, hasTwin, allInSync, firstFolder);
 }
 
@@ -2830,6 +2831,7 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         if (!canonRoot.isEmpty()) {
             mActiveTwinDraftByTargetPath.insert(canonRoot, draftPath);
         }
+        refreshStageProgressFromWorkspace();
 
         QJsonObject stageOrigArgs = tc.arguments;
         stageOrigArgs.insert(QStringLiteral("output_path"), rawTarget);
@@ -3516,6 +3518,7 @@ void AiChatSessionPane::onReviewPlanClicked()
         mWorkspaceOverlay.discardAll();
         mReadToolCache.clear();
         updateStagingBar();
+        refreshStageProgressFromWorkspace();
         if (mQualityObserver) mQualityObserver->onPlanDiscarded();
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
         appendSystemNote(tr("План изменений отклонён. Изменения %1 не сохранялись.")
@@ -3597,6 +3600,7 @@ void AiChatSessionPane::onDiscardPlanClicked()
     mWorkspaceOverlay.discardAll();
     mReadToolCache.clear();
     updateStagingBar();
+    refreshStageProgressFromWorkspace();
     if (mQualityObserver) mQualityObserver->onPlanDiscarded();
     mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
     appendSystemNote(tr("Черновик плана очищен. Изменения %1 не сохранялись.")
@@ -3822,10 +3826,12 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
                 mActiveTwinDraftByTargetPath.clear();
                 mInjectedFolderTwinSig.clear();
                 mAttachedFolderTwinStatus.clear();
+                refreshStageProgressFromWorkspace();
             }
         } else if (act.toolName == QLatin1String("propagate_project_changes")) {
             mInjectedFolderTwinSig.clear();
             mAttachedFolderTwinStatus.clear();
+            refreshStageProgressFromWorkspace();
         }
         out.resultObj = res.value("result").toObject();
         const int savedPlotId = out.resultObj.value("new_plot_id").toInt(

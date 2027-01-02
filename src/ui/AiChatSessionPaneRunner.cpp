@@ -2438,6 +2438,13 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (selfGuard->stagesLocalFolderWrites()) {
                     selfGuard->syncOverlayDraftsToStagedActions();
                 }
+                if (tName == QLatin1String("save_project_twin") ||
+                    tName == QLatin1String("apply_twin_patch") ||
+                    tName == QLatin1String("route_3d_connections") ||
+                    tName == QLatin1String("build_project_package_from_twin") ||
+                    tName == QLatin1String("propagate_project_changes")) {
+                    selfGuard->refreshStageProgressFromWorkspace();
+                }
                 if (tName != QLatin1String("ask_user_options")) {
                     const QJsonObject tArgs = ev.payload.value(QStringLiteral("args")).toObject();
                     const QJsonObject tRes = ev.payload.value(QStringLiteral("result")).toObject();
@@ -2642,6 +2649,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     AiScopedGuiOperation guiOp(QStringLiteral("ui_save_session_async"), selfGuard->mCurrentSessionId);
                     selfGuard->saveCurrentSession();
                 }
+                selfGuard->refreshStageProgressFromWorkspace();
                 selfGuard->maybeTriggerBackgroundKnowledgeUpdate(answerText);
             } else if (ev.kind == QLatin1String("failed") ||
                        ev.kind == QLatin1String("cancelled") ||
@@ -5302,6 +5310,7 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
         if (selfGuard->mAgentTelemetryBar) {
             selfGuard->mAgentTelemetryBar->updateSpecialistStarted(disp, task.title);
         }
+        selfGuard->refreshStageProgressFromWorkspace();
     };
     callbacks.onSpecialistCompleted = [&](const AiProjectTeamTaskSpec &task, const AiSpecialistProposal &prop, int, int) {
         if (prop.ok) doneTaskIds.insert(task.taskId);
@@ -5311,6 +5320,7 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
             selfGuard->mAgentTelemetryBar->updateDependencyPlan(makeTeamPlanJson());
             selfGuard->mAgentTelemetryBar->updateSpecialistCompleted(prop.toJson());
         }
+        selfGuard->refreshStageProgressFromWorkspace();
     };
 
     const AiProjectTeamReport report = AiSpecialistDelegator().runProjectTeam(req, mService, tx, nullptr, callbacks);
@@ -5352,6 +5362,7 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
     }
 
     setBusy(false);
+    refreshStageProgressFromWorkspace();
     refreshContextBudgetIndicator();
     updateIdleStatusLabel();
     scheduleSessionSave(60);

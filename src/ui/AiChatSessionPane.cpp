@@ -32,8 +32,10 @@
 #include "AiToolCancellation.h"
 #include "AiTranscriptRenderer.h"
 #include "AiWebTools.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "security/AiOutboundEgressGate.h"
 #include "security/AiSecurityAuditCenter.h"
+#include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 
 #include <QApplication>
@@ -1155,6 +1157,42 @@ void AiChatSessionPane::setupUi()
     mStageProgressPanel = new AiStageProgressPanel(container);
     mStageProgressPanel->hide();
     root->addWidget(mStageProgressPanel);
+    connect(mStageProgressPanel, &AiStageProgressPanel::restartStageRequested,
+            this, [this](const QString &packageId) {
+        const QString twinPath = findActiveWorkspaceTwinPath();
+        if (twinPath.isEmpty() || !QFileInfo::exists(twinPath)) {
+            appendSystemNote(tr("Не найден активный <code>project_twin.json</code> для перезапуска стадии «%1».")
+                                 .arg(packageId.toHtmlEscaped()), true);
+            return;
+        }
+        AiBuildingIr ir;
+        QString loadErr;
+        if (!AiBuildingIr::loadFromFile(twinPath, ir, &loadErr)) {
+            appendSystemNote(tr("Ошибка чтения <code>project_twin.json</code>: %1")
+                                 .arg(loadErr.toHtmlEscaped()), true);
+            return;
+        }
+        const QStringList invalidated = AiSpecialistDelegator::invalidateWorkPackageAndDependents(ir, packageId);
+        if (invalidated.isEmpty()) {
+            appendSystemNote(tr("Стадия «%1» не найдена в <code>work_packages[]</code>.")
+                                 .arg(packageId.toHtmlEscaped()), true);
+            return;
+        }
+        QString saveErr;
+        if (!ir.saveToFile(twinPath, &saveErr)) {
+            appendSystemNote(tr("Не удалось сохранить обновлённый <code>project_twin.json</code>: %1")
+                                 .arg(saveErr.toHtmlEscaped()), true);
+            return;
+        }
+        mStageProgressPanel->setFromTwin(ir);
+        appendSystemNote(tr("↻ Стадия «%1» сброшена; помечены устаревшими: %2.")
+                             .arg(packageId.toHtmlEscaped(), invalidated.join(QStringLiteral(", ")).toHtmlEscaped()));
+        if (!mBusy && mInputEdit && mInputEdit->toPlainText().trimmed().isEmpty()) {
+            mInputEdit->setPlainText(
+                tr("Перезапусти стадию work_packages '%1' поверх актуального project_twin.json и обнови зависимые пакеты (%2).")
+                    .arg(packageId, invalidated.join(QStringLiteral(", "))));
+        }
+    });
     connect(mQualityBar, &AiQualityBar::mutePromptBarRequested, this, [this]() {
         mShowQualityFeedbackBar = false;
         emit qualityBarVisibilityChanged(false);
@@ -2844,6 +2882,7 @@ void AiChatSessionPane::resetConversation()
     updateStagingBar();
     updateDeliverablesBar();
     updateAttachmentsBar();
+    refreshStageProgressFromWorkspace();
     hideQuickChoices();
     updateIdleStatusLabel();
     mWelcomeCardsVisible = false;
@@ -3483,6 +3522,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     if (!mAttachedLocalFolders.isEmpty()) {
         checkAttachedFolderTwinSync(false);
     }
+    refreshStageProgressFromWorkspace();
     hideQuickChoices();
     updateIdleStatusLabel();
     mWelcomeCardsVisible = false;
@@ -3503,6 +3543,47 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
             break;
         }
     }
+}
+
+QString AiChatSessionPane::findActiveWorkspaceTwinPath() const
+{
+    for (auto it = mActiveTwinDraftByTargetPath.constBegin(); it != mActiveTwinDraftByTargetPath.constEnd(); ++it) {
+        if (!it.value().isEmpty() && QFileInfo::exists(it.value())) {
+            return it.value();
+        }
+    }
+    for (const QString &folder : mAttachedLocalFolders) {
+        const QString c1 = QDir(folder).filePath(QStringLiteral("00_Brief/project_twin.json"));
+        if (QFileInfo::exists(c1)) return c1;
+        const QString c2 = QDir(folder).filePath(QStringLiteral("project_twin.json"));
+        if (QFileInfo::exists(c2)) return c2;
+    }
+    for (const QString &fp : mAttachedLocalFiles) {
+        const QString low = QFileInfo(fp).fileName().toLower();
+        if (low.contains(QLatin1String("project_twin")) && low.endsWith(QLatin1String(".json")) && QFileInfo::exists(fp)) {
+            return fp;
+        }
+    }
+    return QString();
+}
+
+void AiChatSessionPane::refreshStageProgressFromWorkspace()
+{
+    if (!mStageProgressPanel) return;
+    const QString twinPath = findActiveWorkspaceTwinPath();
+    if (twinPath.isEmpty()) {
+        mStageProgressPanel->clearPackages();
+        mStageProgressPanel->hide();
+        return;
+    }
+    AiBuildingIr ir;
+    if (!AiBuildingIr::loadFromFile(twinPath, ir, nullptr) || ir.workPackages.isEmpty()) {
+        mStageProgressPanel->clearPackages();
+        mStageProgressPanel->hide();
+        return;
+    }
+    mStageProgressPanel->setFromTwin(ir);
+    mStageProgressPanel->show();
 }
 
 void AiChatSessionPane::rebuildSessionsMenu()
